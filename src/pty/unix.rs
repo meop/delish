@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::proto::{Size, Spawn};
 
@@ -25,6 +25,33 @@ pub struct Control {
     child: Mutex<Option<Child>>,
     done: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+}
+
+/// every command not yet waited on, by the pid that leads its session, for the server's stop to hang up
+static LIVE: Mutex<Vec<(i32, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// what the server's stop does to every command it still runs: the hangup a closed terminal gives, to a command on a
+/// pty and to one on pipes alike, which no terminal hangs up; then, after `wait`, a kill for those that ignore it.
+/// one already waited on is left alone: its pid may be another process's by then
+pub fn hang_up_all(wait: Duration) {
+    let live = |sig| {
+        let mut left = 0;
+        for (pid, done) in LIVE.lock().unwrap().iter() {
+            if !done.load(Ordering::SeqCst) {
+                if let Some(sig) = sig {
+                    unsafe { libc::kill(-pid, sig) };
+                }
+                left += 1;
+            }
+        }
+        left
+    };
+    live(Some(libc::SIGHUP));
+    let until = Instant::now() + wait;
+    while live(None) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    live(Some(libc::SIGKILL));
 }
 
 fn winsize(size: Size) -> libc::winsize {
@@ -121,6 +148,11 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     let ctty = ttys.iter().position(|&t| t).map(|fd| fd as i32);
     unsafe {
         cmd.pre_exec(move || {
+            // the server blocks its stop signals for the thread that takes them: a command starts with none blocked,
+            // so a closed terminal's hangup reaches it
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -155,6 +187,8 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
         None => master.as_ref().map(File::try_clone).transpose()?,
     });
     let pid = child.id() as i32;
+    let done = Arc::new(AtomicBool::new(false));
+    LIVE.lock().unwrap().push((pid, done.clone()));
     Ok((
         readers,
         writer,
@@ -162,7 +196,7 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
             master,
             pid,
             child: Mutex::new(Some(child)),
-            done: Arc::new(AtomicBool::new(false)),
+            done,
             stop,
         },
     ))
@@ -234,6 +268,7 @@ impl Control {
             .ok_or_else(|| io::Error::other("already waited"))?;
         let status = child.wait()?;
         self.done.store(true, Ordering::SeqCst);
+        LIVE.lock().unwrap().retain(|(pid, _)| *pid != self.pid);
         Ok(status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))

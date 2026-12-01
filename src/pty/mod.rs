@@ -15,6 +15,8 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 
+#[cfg(unix)]
+pub use os::hang_up_all;
 pub use os::{Control, Reader, Writer};
 
 /// the command's outputs (the terminal, and stdout when it is a pipe), its input and its control

@@ -114,6 +114,10 @@ link starts without a new connection or handshake. Nested logins go as far as th
   output to a file is byte for byte, with no `\r` before each `\n`, and stderr comes back on the client's stderr. The
   streams that are terminals share the command's pty, whose bytes come back on the client's terminal; with none, there
   is no pty at all (and on Windows no ConPTY), as with `ssh -T`.
+- A `delishd` that is stopped (`SIGTERM`, as systemd and launchd stop it, `SIGINT` or `SIGHUP`) hangs up every command
+  it runs before it exits: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give
+  it, then a kill two seconds later for one that ignores it. A job that put itself beyond its terminal (`nohup`,
+  `setsid`) is left running, as a closed terminal leaves it.
 - When the command has exited, its terminal is closed after at most two seconds, as sshd closes a session's: a
   background job still holding it gets the hangup a closed window gives, rather than keeping the session open.
 - A client that goes away takes its command with it, as a closed terminal does. A client in an ssh login whose

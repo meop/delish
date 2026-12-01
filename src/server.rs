@@ -37,6 +37,8 @@ fn rotate(path: &std::path::Path, limit: u64) {
 
 pub fn serve() -> io::Result<()> {
     session_check()?;
+    #[cfg(unix)]
+    stop_on_signal()?;
     let listener = sock::listen()?;
     log(&format!(
         "listening on {} (pid {})",
@@ -57,6 +59,35 @@ pub fn serve() -> io::Result<()> {
             Err(e) => log(&format!("accept: {e}")),
         }
     }
+    Ok(())
+}
+
+/// a stop (systemd's when the desktop session ends, launchd's, a ^C) hangs up every command first, and only then
+/// exits: a command on pipes has no terminal for the kernel to hang up, and would run on without its server. the
+/// signals are blocked before any thread starts, so only this one takes them
+#[cfg(unix)]
+fn stop_on_signal() -> io::Result<()> {
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    };
+    let r = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r));
+    }
+    thread::spawn(move || {
+        let mut sig = 0;
+        unsafe { libc::sigwait(&set, &mut sig) };
+        log(&format!(
+            "stopping on signal {sig}: hanging up every command"
+        ));
+        crate::pty::hang_up_all(std::time::Duration::from_secs(2));
+        std::process::exit(0);
+    });
     Ok(())
 }
 

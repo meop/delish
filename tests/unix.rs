@@ -258,3 +258,61 @@ fn a_delishd_says_once_that_another_version_is_installed_and_keeps_running() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+fn alive(pid: i32) -> bool {
+    // a zombie still answers kill: one that is a zombie has ended all the same
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+    match stat {
+        Some(s) => !s
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z'),
+        None => (unsafe { libc::kill(pid, 0) }) == 0,
+    }
+}
+
+#[test]
+fn a_stopped_server_hangs_up_a_command_on_pipes_and_one_that_ignores_the_hangup() {
+    use std::io::{BufRead, BufReader};
+    let mut s = server("stop");
+    let client = |script: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_delish"))
+            .args(["run", "--", "sh", "-c", script])
+            .env("HOME", &s.home)
+            .env("DELISH_SOCKET", s.home.join("s.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(c.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (c, line.trim().parse::<i32>().unwrap())
+    };
+    // no terminal anywhere, so nothing but the server can end them
+    let (mut quiet, quiet_pid) = client("echo $$; exec sleep 300");
+    let (mut stubborn, stubborn_pid) = client("trap '' HUP; echo $$; while :; do sleep 1; done");
+    assert!(alive(quiet_pid) && alive(stubborn_pid));
+
+    unsafe { libc::kill(s.child.id() as i32, libc::SIGTERM) };
+    let status = s.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "a stop is not a failure");
+    let end = Instant::now() + Duration::from_secs(5);
+    while (alive(quiet_pid) || alive(stubborn_pid)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !alive(quiet_pid),
+        "a quiet command on pipes outlived its server"
+    );
+    assert!(
+        !alive(stubborn_pid),
+        "a command ignoring the hangup outlived its server"
+    );
+    let _ = quiet.wait();
+    let _ = stubborn.wait();
+}
