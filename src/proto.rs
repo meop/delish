@@ -26,9 +26,11 @@ pub const STDERR: u8 = 15;
 pub const LINK: u8 = 16;
 /// client → its own server, first: run a session on another host, over that server's link to it
 pub const REMOTE: u8 = 17;
+/// client → its own server, first: take back a session on another host that a server before this one carried
+pub const RESUME: u8 = 18;
 
 /// the frames and their payloads; a change to either is a new protocol
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_FRAME: u32 = 16 << 20;

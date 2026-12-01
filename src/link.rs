@@ -21,28 +21,89 @@ use crate::sock::Stream;
 /// how much a client may type ahead of what the other end has acknowledged
 const IN_CAP: usize = 1 << 20;
 
-/// what `delish <host>` asks its own server for: the host, by name or address, and the session's spawn
+/// what `delish <host>` asks its own server for: the session, by an id the client chose, so that it can ask a later
+/// server for it back; the host, by name or address; and the session's spawn
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
+    pub sid: Sid,
     pub host: String,
     pub spawn: Vec<u8>,
 }
 
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("short {what}"))
+}
+
+/// a sid, then a host's name, from the front of b; the rest follows
+fn sid_and_host<'a>(b: &'a [u8], what: &str) -> io::Result<(Sid, String, &'a [u8])> {
+    let sid: Sid = b.get(..16).ok_or_else(|| bad(what))?.try_into().unwrap();
+    let len =
+        u32::from_le_bytes(b.get(16..20).ok_or_else(|| bad(what))?.try_into().unwrap()) as usize;
+    let host = b.get(20..20 + len).ok_or_else(|| bad(what))?;
+    let host = String::from_utf8(host.to_vec()).map_err(|_| bad(what))?;
+    Ok((sid, host, &b[20 + len..]))
+}
+
+fn put_sid_and_host(sid: &Sid, host: &str) -> Vec<u8> {
+    let mut b = sid.to_vec();
+    b.extend_from_slice(&(host.len() as u32).to_le_bytes());
+    b.extend_from_slice(host.as_bytes());
+    b
+}
+
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = (self.host.len() as u32).to_le_bytes().to_vec();
-        b.extend_from_slice(self.host.as_bytes());
+        let mut b = put_sid_and_host(&self.sid, &self.host);
         b.extend_from_slice(&self.spawn);
         b
     }
 
     pub fn decode(b: &[u8]) -> io::Result<Self> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "short remote request");
-        let len = u32::from_le_bytes(b.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
-        let host = b.get(4..4 + len).ok_or_else(bad)?;
+        let (sid, host, rest) = sid_and_host(b, "remote request")?;
         Ok(Request {
-            host: String::from_utf8(host.to_vec()).map_err(|_| bad())?,
-            spawn: b[4 + len..].to_vec(),
+            sid,
+            host,
+            spawn: rest.to_vec(),
+        })
+    }
+}
+
+/// what a client whose server went away asks the next one for: its session back. `received` is how much of the
+/// session's output it has; `kept` is the input it sent from offset `base` on, which the host may not have yet
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub sid: Sid,
+    pub host: String,
+    pub received: u64,
+    pub base: u64,
+    pub kept: Vec<u8>,
+}
+
+impl Resume {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = put_sid_and_host(&self.sid, &self.host);
+        b.extend_from_slice(&self.received.to_le_bytes());
+        b.extend_from_slice(&self.base.to_le_bytes());
+        b.extend_from_slice(&self.kept);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> io::Result<Self> {
+        let (sid, host, rest) = sid_and_host(b, "resume")?;
+        let num = |at: usize| -> io::Result<u64> {
+            Ok(u64::from_le_bytes(
+                rest.get(at..at + 8)
+                    .ok_or_else(|| bad("resume"))?
+                    .try_into()
+                    .unwrap(),
+            ))
+        };
+        Ok(Resume {
+            sid,
+            host,
+            received: num(0)?,
+            base: num(8)?,
+            kept: rest[16..].to_vec(),
         })
     }
 }
@@ -97,7 +158,9 @@ fn links() -> &'static Mutex<HashMap<String, Arc<Link>>> {
     L.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn link_for(host: keys::Host) -> Arc<Link> {
+/// the link to host, started if there is none. `resuming`: a session there is known to be alive, so a link that cannot
+/// connect at first keeps trying, as one that has been up does
+fn link_for(host: keys::Host, resuming: bool) -> Arc<Link> {
     let key = host.name.clone();
     let mut all = links().lock().unwrap();
     if let Some(l) = all.get(&key)
@@ -107,7 +170,10 @@ fn link_for(host: keys::Host) -> Arc<Link> {
     }
     let l = Arc::new(Link {
         host,
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            up_once: resuming,
+            ..State::default()
+        }),
         changed: Condvar::new(),
     });
     all.insert(key.clone(), l.clone());
@@ -172,6 +238,14 @@ impl Link {
                 Err(e) => {
                     if !self.state.lock().unwrap().up_once {
                         self.fail_all(&format!("{}: {e}", self.host.name));
+                        return;
+                    }
+                    // the host is there and nothing listens: its sessions lived in the delishd that did
+                    if e.kind() == io::ErrorKind::ConnectionRefused {
+                        self.fail_all(&format!(
+                            "delishd on {} is not running, so the session ended with it: {e}",
+                            self.host.name
+                        ));
                         return;
                     }
                     log(&format!("link to {}: {e}", self.host.name));
@@ -332,6 +406,16 @@ impl Link {
                     c.input.ack(f.offset);
                 }
                 (mux::ATTACHED, Some(c)) => {
+                    if f.offset < c.input.base() {
+                        self.state.lock().unwrap().clients.remove(&f.sid);
+                        c.input.close();
+                        let _ = send(&w, mux::CLOSE, &f.sid, 0, &[]);
+                        c.fail(&format!(
+                            "{}: input typed before the session was lost was lost with it, so it was ended",
+                            self.host.name
+                        ));
+                        continue;
+                    }
                     c.input.rewind(f.offset);
                     self.sender(f.sid, c, generation, w.clone());
                 }
@@ -345,6 +429,14 @@ impl Link {
                 }
                 (mux::PING, _) => {
                     let _ = send(&w, mux::PONG, &mux::NO_SID, 0, &[]);
+                }
+                (mux::BYE, _) => {
+                    self.fail_all(&format!(
+                        "{}: {}",
+                        self.host.name,
+                        String::from_utf8_lossy(&f.payload)
+                    ));
+                    break;
                 }
                 _ => {}
             }
@@ -401,15 +493,46 @@ pub fn serve_client(mut stream: Stream, payload: &[u8]) -> io::Result<()> {
             ),
         );
     };
-    let link = link_for(host);
-    let sid = mux::new_sid();
-    let client = Arc::new(Client {
+    let client = Client {
         stream: Mutex::new(stream.try_clone()?),
         output: Mutex::new(Inbox::default()),
         input: Outbox::new(IN_CAP),
         spawn: req.spawn,
         confirmed: AtomicBool::new(false),
-    });
+    };
+    carry_client(stream, link_for(host, false), req.sid, client)
+}
+
+/// a client whose server went away, asking this one for its session back: taken back over this server's link, from
+/// what of its output the client has, with the input it kept, of which the host takes what it lacks
+pub fn serve_resume(mut stream: Stream, payload: &[u8]) -> io::Result<()> {
+    let r = match Resume::decode(payload) {
+        Ok(r) => r,
+        Err(e) => return proto::write_frame(&mut stream, proto::ERROR, e.to_string().as_bytes()),
+    };
+    let Some(host) = resolve(&r.host) else {
+        let msg = format!("{} is no longer a known host", r.host);
+        return proto::write_frame(&mut stream, proto::ERROR, msg.as_bytes());
+    };
+    log(&format!("resuming a session on {}", host.name));
+    let client = Client {
+        stream: Mutex::new(stream.try_clone()?),
+        output: Mutex::new(Inbox {
+            received: r.received,
+        }),
+        input: Outbox::resumed(IN_CAP, r.base, r.kept),
+        spawn: Vec::new(),
+        confirmed: AtomicBool::new(true),
+    };
+    carry_client(stream, link_for(host, true), r.sid, client)
+}
+
+fn carry_client(mut stream: Stream, link: Arc<Link>, sid: Sid, client: Client) -> io::Result<()> {
+    if link.state.lock().unwrap().clients.contains_key(&sid) {
+        let msg = "that session is already being carried";
+        return proto::write_frame(&mut stream, proto::ERROR, msg.as_bytes());
+    }
+    let client = Arc::new(client);
     link.add(sid, client.clone());
 
     // the client's frames, as bytes, on their way to the session; a client that goes ends its session
@@ -430,9 +553,24 @@ mod tests {
     #[test]
     fn a_remote_request_round_trips() {
         let r = Request {
+            sid: [5; 16],
             host: "glass".into(),
             spawn: vec![1, 2, 3],
         };
         assert_eq!(Request::decode(&r.encode()).unwrap(), r);
+    }
+
+    #[test]
+    fn a_resume_round_trips_and_a_short_one_is_refused() {
+        let r = Resume {
+            sid: [9; 16],
+            host: "glass".into(),
+            received: 1 << 40,
+            base: 77,
+            kept: b"ls\r".to_vec(),
+        };
+        let b = r.encode();
+        assert_eq!(Resume::decode(&b).unwrap(), r);
+        assert!(Resume::decode(&b[..b.len() - 3 - 9]).is_err());
     }
 }

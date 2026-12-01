@@ -25,6 +25,8 @@ pub const CLOSE: u8 = 7;
 /// either way, no session: a link that hears nothing for a while is taken for dead
 pub const PING: u8 = 8;
 pub const PONG: u8 = 9;
+/// remote → local, no session: that server is stopping, and every session it ran ends with it; the payload says why
+pub const BYE: u8 = 10;
 
 pub type Sid = [u8; 16];
 pub const NO_SID: Sid = [0; 16];
@@ -124,6 +126,23 @@ impl Outbox {
             changed: Condvar::new(),
             cap,
         }
+    }
+
+    /// a stream taken over part way: everything before base was acknowledged long ago, and kept is what came after
+    /// it, which the other side may not have yet
+    pub fn resumed(cap: usize, base: u64, kept: Vec<u8>) -> Self {
+        let out = Outbox::new(cap);
+        {
+            let mut k = out.kept.lock().unwrap();
+            k.acked = base;
+            k.pending = kept;
+        }
+        out
+    }
+
+    /// the offset of the first byte still kept: the other side having less than this is a gap
+    pub fn base(&self) -> u64 {
+        self.kept.lock().unwrap().acked
     }
 
     /// appends bytes, waiting while the unacknowledged ones fill the cap; false once the stream is closed
@@ -276,6 +295,16 @@ mod tests {
         out.rewind(3);
         assert_eq!(out.take(10, Duration::ZERO), Some((3, b"def".to_vec())));
         out.ack(6);
+        assert!(out.drained());
+    }
+
+    #[test]
+    fn a_resumed_outbox_sends_what_the_other_side_lacks_from_where_it_says() {
+        let out = Outbox::resumed(1024, 100, b"wxyz".to_vec());
+        assert_eq!(out.base(), 100);
+        out.rewind(102);
+        assert_eq!(out.take(10, Duration::ZERO), Some((102, b"yz".to_vec())));
+        out.ack(104);
         assert!(out.drained());
     }
 

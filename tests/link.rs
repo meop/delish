@@ -117,6 +117,15 @@ fn key_of(root: &std::path::Path, d: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+fn server(root: &std::path::Path, d: &str, env: &[(&str, &str)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_delishd"))
+        .env("HOME", root.join(d))
+        .env("DELISH_SOCKET", root.join(d).join("s.sock"))
+        .envs(env.iter().copied())
+        .spawn()
+        .unwrap()
+}
+
 /// `a` trusts `b` at the relay, and `b` authorizes `a`, each with the other's key, as an operator would
 fn hosts(name: &str, env: &[(&str, &str)]) -> Hosts {
     let root = std::env::temp_dir().join(format!("delish-link-{name}-{}", std::process::id()));
@@ -135,14 +144,7 @@ fn hosts(name: &str, env: &[(&str, &str)]) -> Hosts {
             .status
             .success()
     );
-    let server = |d: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_delishd"));
-        cmd.env("HOME", root.join(d))
-            .env("DELISH_SOCKET", root.join(d).join("s.sock"))
-            .envs(env.iter().copied());
-        cmd.spawn().unwrap()
-    };
-    let (a, b) = (server("a"), server("b"));
+    let (a, b) = (server(&root, "a", env), server(&root, "b", env));
     for d in ["a", "b"] {
         assert!(wait_for(|| root.join(d).join("s.sock").exists(), 5));
     }
@@ -178,6 +180,12 @@ impl Hosts {
 
     fn launches(&self) -> usize {
         self.relay.launches()
+    }
+
+    /// a server gone, by the signal: SIGTERM as systemd stops it, SIGKILL as a crash leaves it
+    fn stop(c: &mut Child, sig: i32) {
+        unsafe { libc::kill(c.id() as i32, sig) };
+        let _ = c.wait();
     }
 }
 
@@ -365,4 +373,111 @@ fn ping_reports_the_host_and_an_unknown_one_is_named() {
     let out = delish(&h.root, "a", &["nowhere.example", "true"]);
     assert_eq!(out.status.code(), Some(255));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a known host"));
+}
+
+#[test]
+fn a_session_outlives_its_own_server_and_the_next_one_takes_it_back() {
+    use std::io::Write;
+    for (name, sig) in [
+        ("resume-term", libc::SIGTERM),
+        ("resume-kill", libc::SIGKILL),
+    ] {
+        let mut h = hosts(name, &[]);
+        let mut client = h
+            .client(
+                "i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo $i; sleep 0.05; done; cat; exit 3",
+            )
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = client.stdin.take().unwrap();
+        stdin.write_all(b"before\n").unwrap();
+        assert!(wait_for(|| h.launches() > 0, 5));
+        std::thread::sleep(Duration::from_millis(700));
+        Hosts::stop(&mut h.a, sig);
+        std::thread::sleep(Duration::from_millis(500));
+        stdin.write_all(b"while it was away\n").unwrap();
+        h.a = server(&h.root, "a", &[]);
+        std::thread::sleep(Duration::from_millis(500));
+        stdin.write_all(b"after\n").unwrap();
+        drop(stdin);
+        let out = client.wait_with_output().unwrap();
+        let mut want: String = (1..=50).map(|i| format!("{i}\n")).collect();
+        want.push_str("before\nwhile it was away\nafter\n");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{name}");
+        assert_eq!(out.status.code(), Some(3), "{name}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("is back"), "{name}: {said}");
+        assert_eq!(
+            h.launches(),
+            2,
+            "{name}: the next server did not take the session back over a link of its own"
+        );
+    }
+}
+
+#[test]
+fn a_session_whose_server_does_not_come_back_within_the_grace_ends_with_why() {
+    let mut h = hosts("noreturn", &[]);
+    let client = h
+        .client("sleep 60")
+        .env("DELISH_LINK_GRACE", "2")
+        .spawn()
+        .unwrap();
+    assert!(wait_for(|| h.launches() > 0, 5));
+    std::thread::sleep(Duration::from_millis(300));
+    Hosts::stop(&mut h.a, libc::SIGKILL);
+    let started = Instant::now();
+    let out = client.wait_with_output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(255));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("no delishd came back"), "{said}");
+}
+
+#[test]
+fn a_host_whose_delishd_stops_ends_its_sessions_at_once_with_why() {
+    let mut h = hosts("bye", &[]);
+    let client = h.client("sleep 60").spawn().unwrap();
+    assert!(wait_for(|| h.launches() > 0, 5));
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    Hosts::stop(&mut h.b, libc::SIGTERM);
+    let out = client.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the session waited out its grace for a server that stopped"
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    // the hangup's exit code, or the server's word that it stopped, whichever arrived first
+    assert!(
+        out.status.code() == Some(129) || said.contains("stopped"),
+        "{:?} {said}",
+        out.status
+    );
+}
+
+#[test]
+fn a_host_whose_delishd_is_gone_refuses_and_its_sessions_end_at_once() {
+    let mut h = hosts("refused", &[]);
+    // straight to b, not through the relay, so that a server gone is a refused connection
+    let b_key = key_of(&h.root, "b");
+    let b_at = listening(&h.root, "b").unwrap().to_string();
+    assert!(
+        delish(&h.root, "a", &["trust", "b.example", &b_at, &b_key])
+            .status
+            .success()
+    );
+    let client = h.client("sleep 60").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let started = Instant::now();
+    Hosts::stop(&mut h.b, libc::SIGKILL);
+    let out = client.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the session waited out its grace for a server that is gone"
+    );
+    assert_eq!(out.status.code(), Some(255));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not running"), "{said}");
 }

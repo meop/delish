@@ -164,6 +164,19 @@ fn open(sid: Sid, payload: &[u8], link: u64, w: &Writer) {
     attach(&h, sid, link, w);
 }
 
+fn link_writers() -> &'static Mutex<HashMap<u64, Writer>> {
+    static W: OnceLock<Mutex<HashMap<u64, Writer>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// this server is stopping: every link from another server hears why, and ends its sessions at once rather than
+/// waiting out its grace for a server that is not coming back with them
+pub fn bye(msg: &str) {
+    for w in link_writers().lock().unwrap().values() {
+        let _ = send(w, mux::BYE, &mux::NO_SID, 0, msg.as_bytes());
+    }
+}
+
 /// a link from another server: its sessions' frames until it ends, when they are detached, not ended
 /// the caller has the reader time out after DEAD_AFTER without a frame
 pub fn serve(mut reader: impl io::Read, w: Writer) -> io::Result<()> {
@@ -181,6 +194,7 @@ pub fn serve(mut reader: impl io::Read, w: Writer) -> io::Result<()> {
             }
         });
     }
+    link_writers().lock().unwrap().insert(link, w.clone());
     log("a link opened");
     while let Ok(Some(f)) = mux::read(&mut reader) {
         let found = hosted().lock().unwrap().get(&f.sid).cloned();
@@ -233,6 +247,7 @@ pub fn serve(mut reader: impl io::Read, w: Writer) -> io::Result<()> {
         }
     }
     alive.store(false, Ordering::SeqCst);
+    link_writers().lock().unwrap().remove(&link);
     for h in hosted().lock().unwrap().values() {
         let mut attached = h.link.lock().unwrap();
         if attached.as_ref().map(|(n, _)| *n) == Some(link) {

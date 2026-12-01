@@ -86,6 +86,9 @@ fn stop_on_signal() -> io::Result<()> {
             "stopping on signal {sig}: hanging up every command"
         ));
         crate::pty::hang_up_all(std::time::Duration::from_secs(2));
+        crate::hosted::bye(
+            "its delishd stopped, as it does when its desktop session ends, and the session ended with it",
+        );
         std::process::exit(0);
     });
     Ok(())
@@ -102,6 +105,7 @@ fn handle(mut stream: Stream) -> io::Result<()> {
             }
         },
         Some((proto::REMOTE, payload)) => return crate::link::serve_client(stream, &payload),
+        Some((proto::RESUME, payload)) => return crate::link::serve_resume(stream, &payload),
         // `delish status` connects and goes: nothing to run, and nothing wrong
         None => return Ok(()),
         Some(_) => {

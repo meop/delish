@@ -92,6 +92,16 @@ link starts without a new connection or handshake. Nested logins go as far as th
 - A link outlives its last session by `DELISH_LINK_IDLE` (600 seconds), so the next starts at once.
 - A client that goes away (its terminal closed) ends its session on the host at once, as with `ssh -t`.
 - A link that cannot start the first time (the host unreachable, a key refused) ends its sessions at once, with why.
+- A host's `delishd` that stops (its desktop session ended, a restart) ends the sessions it ran, so their links hear so
+  and end them at once, with why, rather than waiting out the grace; and one that is gone without a word (a crash), once
+  its host refuses the connection, as a host with nothing listening does.
+- A session outlives this machine's own `delishd`. When it goes away mid-session (the desktop session ended or crashed,
+  a restart after an upgrade), a `delish <host>` still running, in an ssh login or another terminal that survived, says
+  so, waits for the next `delishd`, and has it take the session back from the host, which kept it for its grace: what
+  the command wrote meanwhile arrives, and what was typed meanwhile is sent, each once. It waits up to
+  `DELISH_LINK_GRACE` (in the client's environment, 600 seconds unless set) and checks for a new server a few times a
+  second at first, then every two seconds. A `delish` that went with the desktop (its terminal was in it) has nothing
+  left to take the session back; the host ends it after its grace.
 
 ## How it works
 
@@ -100,7 +110,8 @@ link starts without a new connection or handshake. Nested logins go as far as th
   It serves every connection at once, a thread for each, and never forks itself: each connection gets a pty of its own
   and one child process on it, the command or the interactive login shell — to the server they are the same, run until
   it exits. A session from another host reaches it over that host's server's link. If `delishd` exits, every session it
-  runs ends with it, as a terminal's tabs do; run zellij or tmux inside a session that has to outlive a restart.
+  runs ends with it, as a terminal's tabs do; run zellij or tmux inside a session that has to outlive a restart. The
+  sessions it carries to other hosts do not: they run there, and the next `delishd` takes them back (Links, above).
 - `delishd` listens on a unix socket at `~/.delish/delishd.sock` (`%USERPROFILE%` on Windows), in a directory only its
   user can open (a directory `DELISH_SOCKET` moves it to is left as it is). It logs to `~/.delish/delishd.log`, which
   names each command's program but never its arguments, and starts again past a megabyte, the last one kept as
@@ -165,10 +176,10 @@ and a client then hears that the server closed the connection before answering. 
 
 To roll a new version out: install it on each machine, by whatever put delish there, then restart its server with the
 command above; `delish status` says which still run an older one. A restart ends every session the server runs, the one
-it was typed in too, so have the service manager do it (`systemctl`, `launchctl kickstart`, a process started apart from
-the session on Windows), which finishes the restart even when the session that asked for it ends. A client and a server
-on different protocols stop at once and say which to update, and so do two servers: a new protocol means every machine's
-delish, at once.
+it was typed in too (a `delish <host>` session it carries is taken back by the next one), so have the service manager do
+it (`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart
+even when the session that asked for it ends. A client and a server on different protocols stop at once and say which to
+update, and so do two servers: a new protocol means every machine's delish, at once.
 
 ## Building
 
