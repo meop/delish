@@ -265,7 +265,7 @@ impl Link {
             }
             let jitter = Duration::from_millis(u64::from(mux::new_sid()[0]) * 2);
             thread::sleep(backoff + jitter);
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
 

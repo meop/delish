@@ -81,10 +81,11 @@ The server reaches a host over a **link**: one connection to that host's `delish
 server has there. Thirty sessions to a host are one connection, not thirty, and a session to a host that already has a
 link starts without a new connection or handshake. Nested logins go as far as they like.
 
-- A link that drops comes back by itself, trying again after half a second, then a second, two, four, up to thirty, and
-  its sessions carry on where they were: both ends keep what they sent until the other says it arrived, and send it
-  again on the new link, so nothing is lost or seen twice. A session's command that writes faster than a link carries
-  it, or while it is down, is paused, as a slow terminal pauses it, rather than losing output.
+- A link that drops comes back by itself, trying again after half a second, then a second, two, four, and every five, so
+  a session is back within seconds of the network, and carries on where it was: both ends keep what they sent until the
+  other says it arrived, and send it again on the new link, so nothing is lost or seen twice. A session's command that
+  writes faster than a link carries it, or while it is down, is paused, as a slow terminal pauses it, rather than losing
+  output.
 - A link that hears nothing for 45 seconds is taken for dropped, which a connection that went away without closing (a
   laptop asleep, a network gone) needs. One down for longer than its grace (`DELISH_LINK_GRACE`, 600 seconds, in the
   server's environment) ends its sessions with why; on the host, a session left with no link for that long ends as a
