@@ -242,24 +242,8 @@ mod tests {
     use super::*;
 
     const COMMANDS: &[&str] = &[
-        "open",
-        "attach",
-        "detach",
-        "close",
-        "list",
-        "ls",
-        "run",
-        "shell",
-        "status",
-        "key",
-        "hosts",
-        "trust",
-        "forget",
-        "peers",
-        "authorize",
-        "revoke",
-        "ping",
-        "route",
+        "open", "attach", "detach", "close", "list", "ls", "run", "shell", "status", "key", "peer",
+        "unpeer", "peers", "ping", "route",
     ];
 
     #[test]

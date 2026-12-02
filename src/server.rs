@@ -198,38 +198,37 @@ impl Server {
         })
     }
 
-    /// a host's name: as `hosts` or `authorized` names it, this machine's own, or the start of its key
+    /// a host's name: as `peers` names it, this machine's own, or the start of its key
     fn name_of(&self, key: &Key) -> String {
         if *key == self.me {
             return self.name.clone();
         }
-        if let Some(h) = keys::hosts().into_iter().find(|h| h.key == *key) {
-            return h.name;
-        }
-        if let Some(p) = keys::authorized().into_iter().find(|p| p.key == *key) {
+        if let Some(p) = keys::peers().into_iter().find(|p| p.key == *key) {
             return p.name;
         }
         keys::show(key).chars().take(10).collect()
     }
 
-    /// a host as a client names it: `.`, this machine's name, a name in `hosts`, or a key
+    /// a host as a client names it: `.`, this machine's name, a peer's name, or a peer's key
     fn host_key(&self, host: Option<&str>) -> Result<Key, String> {
         match host {
             None | Some(".") => Ok(self.me),
             Some(h) if h == self.name => Ok(self.me),
-            Some(h) => keys::hosts()
+            Some(h) => keys::peers()
                 .into_iter()
                 .find(|x| x.name == h)
                 .map(|x| x.key)
                 .or_else(|| keys::parse(h))
-                .ok_or_else(|| format!("no host named {h} (delish hosts lists them)")),
+                .ok_or_else(|| format!("no peer named {h} (delish peers lists them)")),
         }
     }
 
-    fn authorized(&self, who: Who) -> bool {
+    /// whether a request is from a client here or a peer: the gate lets only peers connect, and a peer taken out of
+    /// `peers` since is no peer of a connection still up
+    fn peer(&self, who: Who) -> bool {
         match who {
             Who::Local => true,
-            Who::Remote(k) => keys::authorized().iter().any(|p| p.key == k),
+            Who::Remote(k) => keys::peers().iter().any(|p| p.key == k),
         }
     }
 
@@ -254,15 +253,11 @@ impl Server {
         let refuse = |w: &mut W, why: String| msg::write(w, &Msg::Error(why));
         match first {
             Msg::Open { .. } | Msg::Attach { .. } | Msg::Close { .. } | Msg::Detach { .. }
-                if !self.authorized(who) =>
+                if !self.peer(who) =>
             {
                 refuse(
                     &mut w,
-                    format!(
-                        "{} may not run sessions on {}: delish authorize its key there",
-                        self.by(who),
-                        self.name
-                    ),
+                    format!("{} is not a peer of {}", self.by(who), self.name),
                 )
             }
             Msg::Open {
@@ -767,10 +762,10 @@ impl Server {
             .collect())
     }
 
-    /// the hosts in `hosts` the graph has no route to
+    /// the peers the graph has no route to
     fn unreachable(&self) -> Vec<(String, String)> {
         let dir = self.dir.lock().unwrap();
-        keys::hosts()
+        keys::peers()
             .into_iter()
             .filter(|h| h.key != self.me && dir.route(&self.me, &h.key).is_none())
             .map(|h| (h.name, "no route".to_string()))
@@ -909,15 +904,11 @@ impl Server {
         net.set_routes(next);
     }
 
-    /// every key in `hosts` and `authorized`, read again at most every two seconds
+    /// this host's key and every peer's, read again at most every two seconds
     fn known_keys(&self) -> HashSet<Key> {
         let mut known = self.known.lock().unwrap();
         if known.0.elapsed() > Duration::from_secs(2) {
-            known.1 = keys::hosts()
-                .into_iter()
-                .map(|h| h.key)
-                .chain(keys::authorized().into_iter().map(|p| p.key))
-                .collect();
+            known.1 = keys::peers().into_iter().map(|p| p.key).collect();
             known.1.insert(self.me);
             known.0 = Instant::now();
         }
@@ -936,13 +927,13 @@ impl Policy for Server {
     }
 
     fn dial(&self) -> Vec<(Key, Vec<std::net::SocketAddr>)> {
-        keys::hosts()
+        keys::peers()
             .into_iter()
-            .filter(|h| h.key != self.me)
-            .map(|h| {
+            .filter(|p| p.key != self.me)
+            .map(|p| {
                 (
-                    h.key,
-                    h.address.as_deref().map(keys::resolve).unwrap_or_default(),
+                    p.key,
+                    p.address.as_deref().map(keys::resolve).unwrap_or_default(),
                 )
             })
             .collect()

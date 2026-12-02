@@ -14,12 +14,9 @@ pub const USAGE: &str = "usage: delish open [-e <char>] [name][@host] [command..
        delish status
        delish --version
        delish key
-       delish hosts
-       delish trust <name> <key> [address[:port]]
-       delish forget <name>
+       delish peer <name> <key> [address[:port]]
+       delish unpeer <name or key>
        delish peers
-       delish authorize <key> <name>
-       delish revoke <name or key>
        delish ping <host>
 
 -e <char> (or DELISH_ESCAPE) is the escape character, -e none for none; a host of . is this machine";
@@ -74,7 +71,7 @@ pub enum Command {
     Status,
     Version,
     Help,
-    /// `key`, `hosts`, `trust`, `forget`, `peers`, `authorize`, `revoke` or `ping`
+    /// `key`, `peer`, `unpeer`, `peers` or `ping`
     Manage {
         command: String,
         args: Vec<String>,
@@ -126,12 +123,10 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         "status" => no_arguments("status", rest, Command::Status),
         "-V" | "--version" => no_arguments("--version", rest, Command::Version),
         "-h" | "--help" => Ok(Command::Help),
-        c @ ("key" | "hosts" | "trust" | "forget" | "peers" | "authorize" | "revoke" | "ping") => {
-            Ok(Command::Manage {
-                command: c.to_string(),
-                args: rest.to_vec(),
-            })
-        }
+        c @ ("key" | "peer" | "unpeer" | "peers" | "ping") => Ok(Command::Manage {
+            command: c.to_string(),
+            args: rest.to_vec(),
+        }),
         _ => shorthand(args, escape_env),
     }
 }
@@ -708,16 +703,7 @@ mod tests {
 
     #[test]
     fn the_manage_words_keep_the_rest_as_arguments() {
-        for c in [
-            "key",
-            "hosts",
-            "trust",
-            "forget",
-            "peers",
-            "authorize",
-            "revoke",
-            "ping",
-        ] {
+        for c in ["key", "peer", "unpeer", "peers", "ping"] {
             assert_eq!(
                 ok(&format!("{c} a -b")),
                 Command::Manage {

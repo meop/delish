@@ -445,3 +445,44 @@ fn the_login_shell_runs_a_command_with_its_exact_output_and_exit_code() {
     assert_eq!(out.stdout, b"a\nb\n");
     assert_eq!(out.stderr, b"err\n");
 }
+
+fn peers_of(s: &Server) -> String {
+    let out = delish(s).arg("peers").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn peer_adds_replaces_by_name_or_key_and_unpeer_removes_by_name_or_key() {
+    let s = server("peers");
+    let key = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public().to_string();
+    let peer = |args: &[&str]| delish(&s).arg("peer").args(args).output().unwrap();
+    let unpeer = |which: &str| delish(&s).args(["unpeer", which]).output().unwrap();
+    assert_eq!(peers_of(&s), "");
+    assert!(peer(&["glass", &key(1)]).status.success());
+    assert!(peer(&["felt", &key(2), "felt.lan:7392"]).status.success());
+    assert_eq!(
+        peers_of(&s),
+        format!("glass {}\nfelt {} felt.lan:7392\n", key(1), key(2))
+    );
+    assert!(peer(&["glass", &key(3)]).status.success(), "same name");
+    assert!(peer(&["metal", &key(2)]).status.success(), "same key");
+    assert_eq!(
+        peers_of(&s),
+        format!("glass {}\nmetal {}\n", key(3), key(2))
+    );
+    let bad = peer(&["my host", &key(4)]);
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad));
+    let bad = peer(&["wood", &key(4), "a b"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad));
+    let bad = peer(&["wood", "not-a-key"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad));
+    assert!(unpeer("glass").status.success(), "by name");
+    assert!(unpeer(&key(2)).status.success(), "by key");
+    assert_eq!(peers_of(&s), "");
+    assert_eq!(unpeer("glass").status.code(), Some(2));
+    for gone in ["hosts", "trust", "forget", "authorize", "revoke"] {
+        let out = delish(&s).arg(gone).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{gone} is still a command");
+    }
+}

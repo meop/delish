@@ -38,12 +38,13 @@ const KEEPALIVE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
 const DIAL_EVERY: Duration = Duration::from_secs(5);
 
-/// what the rest of `delishd` decides for the network: who is trusted, where hosts are, and what to do with what
-/// arrives
+/// what the rest of `delishd` decides for the network: who is trusted, which peers are anchors, and what to do with
+/// what arrives
 pub trait Policy: Send + Sync + 'static {
-    /// a key this host knows (in `hosts` or `authorized`): only these connect, gossip, or are routed for
+    /// a key this host knows (its own or a peer's): only these connect, gossip, or are routed for
     fn known(&self, key: &Key) -> bool;
-    /// the hosts to keep a connection to, with any addresses `hosts` gives
+    /// the peers to keep a connection to, each with the addresses of its anchor line in `peers`, none for a peer mDNS
+    /// finds or the graph routes to
     fn dial(&self) -> Vec<(Key, Vec<SocketAddr>)>;
     /// a request from `from`, on a stream of its own
     fn request(&self, from: Key, stream: Stream);
@@ -296,7 +297,7 @@ impl Net {
         });
     }
 
-    /// addresses for a host from `hosts`, beside what mDNS finds
+    /// where an anchor is, from its line in `peers`, beside what mDNS finds on this network
     pub fn set_addresses(&self, host: &Key, addrs: &[SocketAddr]) {
         let Ok(id) = PublicKey::from_bytes(host) else {
             return;
@@ -337,7 +338,7 @@ async fn accept(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(Endpoi
 
 async fn dial(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(EndpointId, Bytes)>) {
     loop {
-        // `dial` reads files and resolves names, which block: not on the runtime's few threads
+        // `dial` reads a file and resolves an anchor's name, which block: not on the runtime's few threads
         let hosts = {
             let policy = policy.clone();
             tokio::task::spawn_blocking(move || policy.dial())
@@ -526,7 +527,7 @@ impl EndpointHooks for Gate {
     }
 }
 
-/// every known host can be tried by route, beside any address it has
+/// every known host can be tried by route, beside any address mDNS finds or an anchor gives
 #[derive(Clone)]
 struct RoutedLookup {
     policy: Arc<dyn Policy>,
