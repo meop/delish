@@ -619,7 +619,7 @@ fn on_a_terminal_ctrl_c_while_reconnecting_detaches() {
     );
     let mut t = f.on_terminal(&["open", "ramen"]);
     t.master.write_all(b"x").unwrap();
-    let shown = t.read_until("reconnecting to stone…");
+    let shown = t.read_until("reconnecting to stone…\r\n");
     assert!(shown.contains("reconnecting to stone…\r\n"), "{shown:?}");
     t.master.write_all(&[3]).unwrap();
     let shown = t.read_until("to return");

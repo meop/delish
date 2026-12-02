@@ -307,15 +307,18 @@ fn a_host_taken_from_the_peers_may_no_longer_run_sessions() {
 }
 
 /// a client on a terminal of its own: a pty for its three streams, read with a deadline
+/// what the terminal showed is read as it comes, by a thread of its own: macOS drops what a pty holds once the last
+/// process on it closes it, so output a client writes just before it exits is kept only if it was read at once
 struct Terminal {
     child: Child,
     master: std::fs::File,
-    seen: Vec<u8>,
+    shown: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    from: usize,
 }
 
 impl Graph {
     fn on_terminal(&self, n: &str, args: &[&str]) -> Terminal {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::FromRawFd;
         let (mut m, mut s) = (-1, -1);
         let size = libc::winsize {
             ws_row: 24,
@@ -337,7 +340,20 @@ impl Graph {
         );
         let (master, slave) =
             unsafe { (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(s)) };
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            use std::io::Read;
+            let (mut r, shown) = (master.try_clone().unwrap(), shown.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    shown.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
         let home = self.home(n);
         let child = Command::new(bin("delish"))
             .args(args)
@@ -352,7 +368,8 @@ impl Graph {
         Terminal {
             child,
             master,
-            seen: Vec::new(),
+            shown,
+            from: 0,
         }
     }
 }
@@ -360,26 +377,22 @@ impl Graph {
 impl Terminal {
     /// waits until the terminal has shown `what` since the last wait, and forgets what came before it
     fn wait_for(&mut self, what: &str) {
-        use std::io::Read;
         let end = Instant::now() + Duration::from_secs(20);
-        let mut buf = [0u8; 4096];
         loop {
-            if let Some(at) = String::from_utf8_lossy(&self.seen).find(what) {
-                let cut = String::from_utf8_lossy(&self.seen)[at + what.len()..]
-                    .as_bytes()
-                    .to_vec();
-                self.seen = cut;
-                return;
+            {
+                let shown = self.shown.lock().unwrap();
+                let since = &shown[self.from.min(shown.len())..];
+                if let Some(at) = since.windows(what.len()).position(|w| w == what.as_bytes()) {
+                    self.from += at + what.len();
+                    return;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "the terminal never showed {what:?}; it showed {:?}",
+                    String::from_utf8_lossy(since)
+                );
             }
-            assert!(
-                Instant::now() < end,
-                "the terminal never showed {what:?}; it showed {:?}",
-                String::from_utf8_lossy(&self.seen)
-            );
-            match self.master.read(&mut buf) {
-                Ok(n) if n > 0 => self.seen.extend_from_slice(&buf[..n]),
-                _ => std::thread::sleep(Duration::from_millis(20)),
-            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
