@@ -715,10 +715,10 @@ fn clocks() -> (Duration, Duration) {
     #[cfg(not(target_os = "linux"))]
     {
         static START: OnceLock<(Duration, std::time::SystemTime)> = OnceLock::new();
-        let (awake, wall) = START.get_or_init(|| (awake(), std::time::SystemTime::now()));
+        let (awake_at, wall_at) = START.get_or_init(|| (awake(), std::time::SystemTime::now()));
         (
-            awake().saturating_sub(*awake),
-            wall.elapsed().unwrap_or_default(),
+            awake().saturating_sub(*awake_at),
+            wall_at.elapsed().unwrap_or_default(),
         )
     }
 }
