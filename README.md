@@ -232,8 +232,9 @@ for each request and each attached client, each with QUIC's own flow control.
 Two things find hosts, for two kinds of node, and they work together:
 
 - mDNS finds the peers on this node's network: each `delishd` announces its key and addresses on UDP 5353 and listens
-  for the others', and dials the peers it finds. It never reaches across a router or a NAT. The machines at home need
-  nothing else.
+  for the others', on every network interface it has, and dials the peers it finds. A host on two networks (metal, on
+  the LAN and its guests' network) finds the peers on both. It never reaches across a router or a NAT. The machines at
+  home need nothing else.
 - An anchor's address, on a line in `peers`, lets a node that is off that network reach one peer that is on it: a laptop
   on a WireGuard VPN back to the home LAN, or a host on a routed network. The `delishd` dials the anchor at that
   address, as it dials any peer.

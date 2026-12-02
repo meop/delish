@@ -83,6 +83,7 @@ different protocols do not connect.
 | `src/escape.rs`      | the escapes on a terminal: the escape character right after Enter, then a key                                                                                                                                                                                                                                                                                                           |
 | `src/client.rs`      | every `delish` command but the key files', as a request to this machine's `delishd` on its socket, and the session loop that is an attached session's terminal here: keys through the escapes, resizes, output deduplicated by offset and acknowledged, input kept for a resend, reconnecting and resuming; `list`, `route` and `status` output; exit codes                             |
 | `src/keys.rs`        | `~/.delish`'s `key`, `peers` and `config` (`listen`, `mdns`, `name`): whitespace-separated lines, written whole through a temporary file; keys in iroh's text form, 64 hex characters; an anchor's address on a `peers` line                                                                                                                                                            |
+| `src/lan.rs`         | peers on the same network by mDNS (`_delish._udp`, the key in z-base-32 as the name): advertised and heard on every IPv4 interface that is up, looked at again every 5 s, so a host on two networks finds the peers on both                                                                                                                                                             |
 | `src/manage.rs`      | `delish key`, `peer <name> <key> [address]`, `unpeer`, `peers`: pure functions over the list, tested, and thin commands around them (`ping` is a request to `delishd`, in `client.rs`)                                                                                                                                                                                                  |
 | `src/session.rs`     | one command on its pty or pipes: its output and exit to the hub's sink as a `session::Event`, input, resize, hangup                                                                                                                                                                                                                                                                     |
 | `src/pty/unix.rs`    | `openpty` for the streams the client has a terminal for and none without, the child in its own session with the pty as its controlling terminal; a pipe for each other stream; readers that a stop ends; every command not yet waited on, for the server's stop to hang up                                                                                                              |
@@ -127,10 +128,10 @@ drops what a pty holds once its last user closes it.
   soon as its key is proved, a request from one that is not in it is refused, and a host forwards only between keys it
   knows (its own and its peers'). Two machines work together only when each lists the other.
 - Dependencies stay few: `iroh`, pinned to an exact version because its custom-transport API is unstable (default
-  features off: ring for TLS, no relays), with `iroh-base`, `iroh-mdns-address-lookup`, `noq-udp`, `n0-watcher` and
-  `n0-future` (the types that API is written in), `bytes`, `postcard` and `serde` (the wire format), `tokio` (iroh's
-  runtime, with only the features used), `vt100` (a session's screen), `libc` on unix, `windows-sys` and `uds_windows`
-  on Windows.
+  features off: ring for TLS, no relays), with `iroh-base`, `swarm-discovery` and `netdev` (mDNS on every interface),
+  `noq-udp`, `n0-watcher` and `n0-future` (the types that API is written in), `bytes`, `postcard` and `serde` (the wire
+  format), `tokio` (iroh's runtime, with only the features used), `vt100` (a session's screen), `libc` on unix,
+  `windows-sys` and `uds_windows` on Windows.
 - The command goes in the open request, never as a command line for any shell but the host's login shell.
 - A test that needs a port asks for port 0 and reads the one it got: a free port found and let go can be another
   parallel test's by the time it is bound.

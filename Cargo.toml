@@ -19,8 +19,6 @@ path = "src/bin/delishd.rs"
 # unstable. no relays, no portmapper, no metrics
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath", "unstable-custom-transports"] }
 iroh-base = "=1.5.0"
-# hosts found on the LAN
-iroh-mdns-address-lookup = "0.6.1"
 # the types iroh's custom transport API is written in
 noq-udp = "=1.5.0"
 n0-watcher = "1"
@@ -33,6 +31,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 # a session's screen, redrawn for a client that attaches
 vt100 = "0.18"
 n0-future = "0.3"
+# peers on the same network, by mDNS, on every interface (iroh's own wrapper of it uses only the default one)
+swarm-discovery = "=0.6.6"
+# the interfaces to advertise on, already iroh's
+netdev = "0.48"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

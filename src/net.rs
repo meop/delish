@@ -64,6 +64,9 @@ pub struct Net {
     addresses: MemoryLookup,
     forwarded: std::sync::atomic::AtomicU64,
     reassembly: Mutex<crate::route::Reassembly>,
+    /// each anchor's addresses, from `peers`, and each peer's that mDNS heard: kept apart, given to iroh together
+    anchors: Mutex<HashMap<Key, Vec<SocketAddr>>>,
+    heard: Mutex<HashMap<Key, Vec<SocketAddr>>>,
     /// what every connection is served with, whoever made it
     policy: Arc<dyn Policy>,
     inbox: mpsc::Sender<(EndpointId, Bytes)>,
@@ -129,16 +132,7 @@ impl Net {
         };
         let addresses = MemoryLookup::new();
         let ep = handle.block_on(async {
-            let mut builder = Endpoint::builder(presets::Minimal);
-            if mdns {
-                builder = builder.address_lookup(
-                    iroh_mdns_address_lookup::MdnsAddressLookup::builder()
-                        .service_name("delish")
-                        .build(secret.public())
-                        .map_err(io::Error::other)?,
-                );
-            }
-            builder
+            Endpoint::builder(presets::Minimal)
                 .secret_key(secret)
                 .alpns(vec![ALPN.to_vec()])
                 .transport_config(
@@ -169,6 +163,8 @@ impl Net {
             addresses,
             forwarded: Default::default(),
             reassembly: Mutex::default(),
+            anchors: Mutex::default(),
+            heard: Mutex::default(),
             policy: policy.clone(),
             inbox: tx.clone(),
             this: OnceLock::new(),
@@ -178,6 +174,25 @@ impl Net {
             .spawn(accept(net.clone(), policy.clone(), tx.clone()));
         net.handle.spawn(dial(net.clone(), policy.clone(), tx));
         net.handle.spawn(watch_sleep(net.ep.clone()));
+        if mdns {
+            let port = net
+                .ep
+                .bound_sockets()
+                .iter()
+                .find(|a| a.is_ipv4())
+                .map_or(listen.port(), |a| a.port());
+            let found = Arc::downgrade(&net);
+            crate::lan::start(
+                &net.handle,
+                me,
+                port,
+                Arc::new(move |key, addrs| {
+                    if let Some(net) = found.upgrade() {
+                        net.found(&key, addrs);
+                    }
+                }),
+            );
+        }
         Ok(net)
     }
 
@@ -297,17 +312,46 @@ impl Net {
         });
     }
 
-    /// where an anchor is, from its line in `peers`, beside what mDNS finds on this network
+    /// where an anchor is, from its line in `peers`
     pub fn set_addresses(&self, host: &Key, addrs: &[SocketAddr]) {
+        self.anchors.lock().unwrap().insert(*host, addrs.to_vec());
+        self.publish(host);
+    }
+
+    /// where mDNS heard a peer on this network (none: it went away)
+    fn found(&self, host: &Key, addrs: Vec<SocketAddr>) {
+        self.heard.lock().unwrap().insert(*host, addrs);
+        self.publish(host);
+    }
+
+    /// a host's addresses for iroh: its anchor's and what mDNS heard, together
+    fn publish(&self, host: &Key) {
         let Ok(id) = PublicKey::from_bytes(host) else {
             return;
         };
-        if addrs.is_empty() {
+        let mut all: Vec<SocketAddr> = self
+            .anchors
+            .lock()
+            .unwrap()
+            .get(host)
+            .cloned()
+            .unwrap_or_default();
+        all.extend(
+            self.heard
+                .lock()
+                .unwrap()
+                .get(host)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        all.sort();
+        all.dedup();
+        if all.is_empty() {
             self.addresses.remove_endpoint_info(id);
         } else {
             self.addresses.set_endpoint_info(EndpointAddr::from_parts(
                 id,
-                addrs.iter().map(|a| TransportAddr::Ip(*a)),
+                all.into_iter().map(TransportAddr::Ip),
             ));
         }
     }

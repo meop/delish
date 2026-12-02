@@ -9,6 +9,7 @@ pub mod directory;
 pub mod escape;
 pub mod hub;
 pub mod keys;
+pub mod lan;
 pub mod manage;
 pub mod msg;
 pub mod names;
