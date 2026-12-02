@@ -181,6 +181,10 @@ struct ClientState {
     /// the message that ends this client: it no longer counts as attached
     gone: Option<Msg>,
     woken: bool,
+    /// the screen this client was last drawn, while its terminal is another size than the session's: it gets the
+    /// screen, drawn where each cell belongs, not the raw output, which wraps and moves the cursor for the session's
+    /// width alone
+    drawn: Option<vt100::Screen>,
 }
 
 struct State {
@@ -373,6 +377,7 @@ impl Shared {
             ctl: VecDeque::new(),
             gone: None,
             woken: false,
+            drawn: None,
         });
         self.changed(&mut s);
         drop(s);
@@ -695,6 +700,44 @@ impl Client {
             if let Some(m) = s.clients[i].gone.take() {
                 return Some(self.finish(s, m));
             }
+            // a terminal of another size is drawn the screen; one of the session's size gets its output as it is,
+            // after one redraw when it changes from the one to the other
+            let sized = s.clients[i].size == s.size;
+            if let Some(parser) = s.parser.as_ref().filter(|_| !sized) {
+                let end = s.end;
+                let screen = parser.screen().clone();
+                let settled = s.settled();
+                let c = &mut s.clients[i];
+                let data = match &c.drawn {
+                    Some(prev) if prev.size() == screen.size() => {
+                        if c.next >= end {
+                            if settled {
+                                let code = s.exit.unwrap_or(255);
+                                return Some(self.finish(s, Msg::Exit { code }));
+                            }
+                            s = sh.cv.wait(s).unwrap();
+                            continue;
+                        }
+                        if prev.alternate_screen() == screen.alternate_screen() {
+                            draw_diff(&screen, prev)
+                        } else {
+                            draw(&screen)
+                        }
+                    }
+                    _ => draw(&screen),
+                };
+                c.drawn = Some(screen);
+                c.redraw = false;
+                c.next = end;
+                if data.is_empty() {
+                    continue;
+                }
+                return Some(Msg::Redraw { offset: end, data });
+            }
+            if sized && s.clients[i].drawn.take().is_some() {
+                s.clients[i].redraw = true;
+                continue;
+            }
             if s.clients[i].redraw {
                 let end = s.end;
                 let data = s.parser.as_ref().map(redraw).unwrap_or_default();
@@ -812,6 +855,46 @@ fn redraw(parser: &vt100::Parser) -> Vec<u8> {
         "\x1b[?1049l"
     });
     out.push_str(&screen.state_formatted());
+    out.into_bytes()
+}
+
+/// the screen for a terminal of another size than the session's: cleared, then each row placed where it belongs, so
+/// nothing leans on the terminal wrapping at the session's width; the cursor and input modes after
+fn draw(screen: &vt100::Screen) -> Vec<u8> {
+    let mut out = String::from(if screen.alternate_screen() {
+        "\x1b[?1049h"
+    } else {
+        "\x1b[?1049l"
+    });
+    out.push_str("\x1b[m\x1b[H\x1b[2J");
+    let (_, cols) = screen.size();
+    for (r, row) in screen.rows_formatted(0, cols.get()).enumerate() {
+        out.push_str(&format!("\x1b[{};1H\x1b[m", r + 1));
+        out.push_str(&row);
+    }
+    out.push_str(&screen.input_mode_formatted());
+    out.push_str(&screen.cursor_state_formatted());
+    out.push_str(&screen.attributes_formatted());
+    out.into_bytes()
+}
+
+/// the rows that changed since `prev`, each placed where it belongs; the cursor and input modes after
+fn draw_diff(screen: &vt100::Screen, prev: &vt100::Screen) -> Vec<u8> {
+    let mut out = String::new();
+    let (_, cols) = screen.size();
+    for (r, row) in screen.rows_diff(prev, 0, cols.get()).enumerate() {
+        if !row.is_empty() {
+            out.push_str(&format!("\x1b[{};1H\x1b[m", r + 1));
+            out.push_str(&row);
+        }
+    }
+    out.push_str(&screen.input_mode_diff(prev));
+    let moved = screen.cursor_position() != prev.cursor_position()
+        || screen.hide_cursor() != prev.hide_cursor();
+    if !out.is_empty() || moved {
+        out.push_str(&screen.cursor_state_formatted());
+        out.push_str(&screen.attributes_formatted());
+    }
     out.into_bytes()
 }
 
@@ -977,6 +1060,102 @@ mod tests {
             }
         }
         g
+    }
+
+    /// what a terminal of `size` shows after these messages
+    fn shown(size: Size, msgs: &[Msg]) -> vt100::Parser {
+        let mut t = vt100::Parser::new(nz(size.rows), nz(size.cols), 0);
+        for m in msgs {
+            t.process(data(m));
+        }
+        t
+    }
+
+    #[test]
+    fn a_larger_terminal_shows_the_screen_cell_for_cell_as_the_session_wraps_it() {
+        let h = hub();
+        let line = "a".repeat(200);
+        let s = h
+            .open(
+                "a".into(),
+                gated(&format!(
+                    "printf '{line}Z'; read g; printf '{}Y'; read h",
+                    "b".repeat(100)
+                )),
+            )
+            .unwrap();
+        let big_size = Size {
+            rows: 30,
+            cols: 120,
+        };
+        let mut small = attach(&s);
+        let mut big = s.attach(big_size, None, false).unwrap();
+        let mut small_seen = ready(&mut small);
+        small.input(0, b"\n");
+        small_seen.extend(until_has(&mut small, b"Z"));
+        let big_seen = until_has(&mut big, b"Z");
+        let (small_t, big_t) = (shown(SMALL, &small_seen), shown(big_size, &big_seen));
+        let rows =
+            |t: &vt100::Parser, cols: u16| t.screen().rows(0, cols).take(4).collect::<Vec<_>>();
+        // the gate's "R", then the 200 a's, wrapped at 80
+        let want = vec![
+            "R".to_string() + &"a".repeat(79),
+            "a".repeat(80),
+            "a".repeat(41) + "Z",
+            String::new(),
+        ];
+        assert_eq!(rows(&small_t, 80), want);
+        assert_eq!(
+            rows(&big_t, 120),
+            want,
+            "the larger terminal wrapped differently"
+        );
+        // more output, which the larger terminal gets as the rows that changed
+        small.input(1, b"\n");
+        small_seen.extend(until_has(&mut small, b"Y"));
+        let mut big_all = big_seen;
+        big_all.extend(until_has(&mut big, b"Y"));
+        let (small_t, big_t) = (shown(SMALL, &small_seen), shown(big_size, &big_all));
+        let rows =
+            |t: &vt100::Parser, cols: u16| t.screen().rows(0, cols).take(5).collect::<Vec<_>>();
+        assert_eq!(rows(&big_t, 120), rows(&small_t, 80));
+        // the b's go on from the Z, wrapped at 80 too
+        assert_eq!(rows(&small_t, 80)[3], "b".repeat(62) + "Y");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_terminal_that_becomes_the_sessions_size_gets_its_output_as_it_is_again() {
+        let h = hub();
+        let s = h
+            .open(
+                "a".into(),
+                gated("read x; printf 'first'; read y; printf 'second'; read z; printf 'third'; read w"),
+            )
+            .unwrap();
+        let big_size = Size {
+            rows: 30,
+            cols: 120,
+        };
+        let mut small = attach(&s);
+        let mut big = s.attach(big_size, None, false).unwrap();
+        ready(&mut small);
+        small.input(0, b"\n");
+        small.input(1, b"\n");
+        until_has(&mut big, b"first");
+        small.detach();
+        until("the session to take the larger size", || {
+            s.size() == big_size
+        });
+        big.input(0, b"\n");
+        until_has(&mut big, b"second");
+        big.input(1, b"\n");
+        let last = until_has(&mut big, b"third");
+        assert!(
+            last.iter().all(|m| matches!(m, Msg::Output { .. })),
+            "once its size is the session's, its output comes as it is: {last:?}"
+        );
+        s.close("test");
     }
 
     #[test]
