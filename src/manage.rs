@@ -1,12 +1,9 @@
-//! `delish key`, `hosts`, `trust`, `forget`, `peers`, `authorize`, `revoke` and `ping`: what is in `~/.delish`, kept
-//! by hand, or by whatever distributes it.
+//! `delish key`, `hosts`, `trust`, `forget`, `peers`, `authorize` and `revoke`: what is in `~/.delish`, kept by hand,
+//! or by whatever distributes it.
 
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
 
 use crate::keys::{self, Host, Key, Peer};
-use crate::proto::{self, Hello};
 
 fn word(what: &str, s: &str) -> Result<String, String> {
     if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '#') {
@@ -17,21 +14,23 @@ fn word(what: &str, s: &str) -> Result<String, String> {
 }
 
 fn key(s: &str) -> Result<Key, String> {
-    keys::parse_key(s)
+    keys::parse(s)
         .ok_or_else(|| format!("{s:?} is not a delish key: `delish key` on its host prints one"))
 }
 
-/// the hosts with this one added, or put in place of the one by its name
+/// the hosts with this one added, or put in place of the one by its name; its address is only for a host mDNS does
+/// not find
 pub fn trusted(
     mut hosts: Vec<Host>,
     name: &str,
-    address: &str,
     k: &str,
+    address: Option<&str>,
 ) -> Result<Vec<Host>, String> {
+    crate::names::valid(name)?;
     let host = Host {
-        name: word("a name", name)?,
-        address: word("an address", address)?,
+        name: name.to_string(),
         key: key(k)?,
+        address: address.map(|a| word("an address", a)).transpose()?,
     };
     match hosts.iter_mut().find(|h| h.name == host.name) {
         Some(h) => *h = host,
@@ -62,7 +61,7 @@ pub fn authorized(mut peers: Vec<Peer>, k: &str, name: &str) -> Result<Vec<Peer>
 
 /// every key under that name, or the one key it names
 pub fn revoked(mut peers: Vec<Peer>, which: &str) -> Result<Vec<Peer>, String> {
-    let k = keys::parse_key(which);
+    let k = keys::parse(which);
     let before = peers.len();
     peers.retain(|p| p.name != which && Some(p.key) != k);
     if peers.len() == before {
@@ -88,9 +87,9 @@ fn done(r: Result<io::Result<()>, String>) -> i32 {
 pub fn run(command: &str, args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match (command, a.as_slice()) {
-        ("key", []) => match keys::mine() {
-            Ok((_, public)) => {
-                println!("{}", keys::encode(&public));
+        ("key", []) => match keys::public() {
+            Ok(public) => {
+                println!("{}", keys::show(&public));
                 0
             }
             Err(e) => {
@@ -100,18 +99,24 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         },
         ("hosts", []) => {
             for h in keys::hosts() {
-                println!("{} {} {}", h.name, h.address, keys::encode(&h.key));
+                match h.address {
+                    Some(a) => println!("{} {} {a}", h.name, keys::show(&h.key)),
+                    None => println!("{} {}", h.name, keys::show(&h.key)),
+                }
             }
             0
         }
         ("peers", []) => {
             for p in keys::authorized() {
-                println!("{} {}", keys::encode(&p.key), p.name);
+                println!("{} {}", keys::show(&p.key), p.name);
             }
             0
         }
-        ("trust", [name, address, k]) => {
-            done(trusted(keys::hosts(), name, address, k).map(|h| keys::write_hosts(&h)))
+        ("trust", [name, k]) => {
+            done(trusted(keys::hosts(), name, k, None).map(|h| keys::write_hosts(&h)))
+        }
+        ("trust", [name, k, address]) => {
+            done(trusted(keys::hosts(), name, k, Some(address)).map(|h| keys::write_hosts(&h)))
         }
         ("forget", [name]) => done(forgotten(keys::hosts(), name).map(|h| keys::write_hosts(&h))),
         ("authorize", [k, name]) => {
@@ -120,51 +125,10 @@ pub fn run(command: &str, args: &[String]) -> i32 {
         ("revoke", [which]) => {
             done(revoked(keys::authorized(), which).map(|p| keys::write_authorized(&p)))
         }
-        ("ping", [host]) => ping(host),
         _ => {
-            eprintln!("{}", crate::USAGE);
+            eprintln!("{}", crate::cli::USAGE);
             2
         }
-    }
-}
-
-/// connect to a host's server, each side proving its key, and say what answered and how quickly
-fn ping(name: &str) -> i32 {
-    let Some(host) = crate::link::resolve(name) else {
-        eprintln!("delish: {name} is not a known host");
-        return 2;
-    };
-    match reach(&host) {
-        Ok((hello, took)) => {
-            println!(
-                "{} answered: delishd {}, protocol {}, in {} ms",
-                host.name,
-                hello.version,
-                hello.protocol,
-                took.as_millis()
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("delish: {}: {e}", host.name);
-            1
-        }
-    }
-}
-
-fn reach(host: &Host) -> io::Result<(Hello, Duration)> {
-    let address = keys::with_port(&host.address);
-    let started = Instant::now();
-    let a = address.to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, format!("no address for {address}"))
-    })?;
-    let tcp = TcpStream::connect_timeout(&a, Duration::from_secs(5))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let (private, _) = keys::mine()?;
-    let (mut reader, _writer, _) = crate::noise::initiate(tcp, &private, |k| *k == host.key)?;
-    match proto::read_frame(&mut reader)? {
-        Some((proto::HELLO, payload)) => Ok((Hello::decode(&payload)?, started.elapsed())),
-        _ => Err(io::Error::other("its server did not say hello")),
     }
 }
 
@@ -173,26 +137,45 @@ mod tests {
     use super::*;
 
     fn some_key(n: u8) -> String {
-        keys::encode(&[n; 32])
+        keys::show(iroh::SecretKey::from_bytes(&[n; 32]).public().as_bytes())
     }
 
     #[test]
-    fn trusting_a_name_again_replaces_its_address_and_key() {
-        let h = trusted(vec![], "glass", "glass.lan", &some_key(1)).unwrap();
-        let h = trusted(h, "felt", "metal.lan:7392", &some_key(2)).unwrap();
-        let h = trusted(h, "glass", "192.168.0.30", &some_key(3)).unwrap();
+    fn trusting_a_name_again_replaces_its_key_and_address() {
+        let h = trusted(vec![], "glass", &some_key(1), Some("glass.lan")).unwrap();
+        let h = trusted(h, "felt", &some_key(2), Some("metal.lan:7392")).unwrap();
+        let h = trusted(h, "glass", &some_key(3), None).unwrap();
         assert_eq!(h.len(), 2);
-        assert_eq!((h[0].address.as_str(), h[0].key), ("192.168.0.30", [3; 32]));
+        assert_eq!(h[0].address, None);
+        assert_eq!(keys::show(&h[0].key), some_key(3));
+        assert_eq!(h[1].address.as_deref(), Some("metal.lan:7392"));
         assert_eq!(forgotten(h, "glass").unwrap().len(), 1);
     }
 
     #[test]
     fn what_cannot_be_written_back_is_refused() {
-        assert!(trusted(vec![], "my host", "glass.lan", &some_key(1)).is_err());
-        assert!(trusted(vec![], "glass", "glass.lan#x", &some_key(1)).is_err());
-        assert!(trusted(vec![], "glass", "glass.lan", "not-a-key").is_err());
+        assert!(trusted(vec![], "my host", &some_key(1), None).is_err());
+        assert!(trusted(vec![], "", &some_key(1), None).is_err());
+        assert!(trusted(vec![], "glass", &some_key(1), Some("glass.lan#x")).is_err());
+        assert!(trusted(vec![], "glass", &some_key(1), Some("")).is_err());
         assert!(forgotten(vec![], "glass").is_err());
         assert!(revoked(vec![], "glass").is_err());
+    }
+
+    #[test]
+    fn a_key_that_is_not_one_is_refused() {
+        assert!(trusted(vec![], "glass", "not-a-key", None).is_err());
+        assert!(trusted(vec![], "glass", "glass.lan", Some(&some_key(1))).is_err());
+        assert!(
+            trusted(
+                vec![],
+                "glass",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                None
+            )
+            .is_err()
+        );
+        assert!(authorized(vec![], "not-a-key", "stone").is_err());
     }
 
     #[test]

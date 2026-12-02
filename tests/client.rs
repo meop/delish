@@ -1,0 +1,629 @@
+#![cfg(unix)]
+
+//! The client against a server of the test's own, which speaks protocol 7 from a script: what the client asks, in
+//! what order, and what it does with the answers.
+
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
+
+use delish::msg::{self, Msg, Resume, Size};
+
+type Script = Box<dyn FnOnce(&mut UnixStream) + Send>;
+
+struct Fake {
+    dir: PathBuf,
+    done: JoinHandle<()>,
+}
+
+fn script(f: impl FnOnce(&mut UnixStream) + Send + 'static) -> Script {
+    Box::new(f)
+}
+
+/// a server that answers its connections in turn, each from its script, after its hello
+fn fake(name: &str, scripts: Vec<Script>) -> Fake {
+    fake_saying(name, Msg::hello(), scripts)
+}
+
+fn fake_saying(name: &str, hello: Msg, scripts: Vec<Script>) -> Fake {
+    let dir = std::env::temp_dir().join(format!("delish-client-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = UnixListener::bind(dir.join("s.sock")).unwrap();
+    let done = thread::spawn(move || {
+        for s in scripts {
+            let (mut c, _) = listener.accept().unwrap();
+            msg::write(&mut c, &hello).unwrap();
+            s(&mut c);
+        }
+    });
+    Fake { dir, done }
+}
+
+impl Fake {
+    fn delish(&self, args: &[&str], input: Option<&[u8]>) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_delish"))
+            .args(args)
+            .env("HOME", &self.dir)
+            .env("DELISH_SOCKET", self.dir.join("s.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(i) = input {
+            stdin.write_all(i).unwrap();
+        }
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+
+    fn finish(self) {
+        self.done.join().unwrap();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn next(c: &mut UnixStream) -> Msg {
+    msg::read(c).unwrap().expect("the client hung up")
+}
+
+fn attached(c: &mut UnixStream, input: u64) {
+    let m = Msg::Attached {
+        sid: [7; 16],
+        name: "ramen".into(),
+        host: "stone".into(),
+        key: [9; 32],
+        pipes: true,
+        input,
+    };
+    msg::write(c, &m).unwrap();
+}
+
+fn output(offset: u64, data: &str) -> Msg {
+    Msg::Output {
+        offset,
+        stderr: false,
+        data: data.into(),
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn run_opens_on_this_machine_without_a_login_and_ends_with_the_commands_code() {
+    let f = fake(
+        "run",
+        vec![script(|c| {
+            let Msg::Open {
+                name, host, spawn, ..
+            } = next(c)
+            else {
+                panic!("not an open")
+            };
+            assert_eq!((name, host.as_deref()), (None, Some(".")));
+            assert!(!spawn.login && spawn.pipes());
+            assert_eq!(spawn.argv, ["echo", "hi"]);
+            attached(c, 0);
+            msg::write(c, &output(0, "hi\n")).unwrap();
+            let err = Msg::Output {
+                offset: 3,
+                stderr: true,
+                data: b"oops\n".to_vec(),
+            };
+            msg::write(c, &err).unwrap();
+            assert_eq!(
+                next(c),
+                Msg::Input {
+                    offset: 0,
+                    data: b"abc".to_vec()
+                }
+            );
+            assert_eq!(next(c), Msg::Eof);
+            msg::write(c, &Msg::Exit { code: 3 }).unwrap();
+        })],
+    );
+    let out = f.delish(&["run", "--", "echo", "hi"], Some(b"abc"));
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(text(&out.stdout), "hi\n");
+    assert_eq!(text(&out.stderr), "oops\n");
+    f.finish();
+}
+
+#[test]
+fn shell_with_a_command_is_a_login_with_the_command_as_one_argument() {
+    let f = fake(
+        "shell",
+        vec![script(|c| {
+            let Msg::Open { spawn, .. } = next(c) else {
+                panic!("not an open")
+            };
+            assert!(spawn.login);
+            assert_eq!(spawn.argv, ["ls -l"]);
+            attached(c, 0);
+            msg::write(c, &Msg::Exit { code: 0 }).unwrap();
+        })],
+    );
+    assert_eq!(
+        f.delish(&["shell", "-c", "ls -l"], None).status.code(),
+        Some(0)
+    );
+    f.finish();
+}
+
+#[test]
+fn open_with_a_name_and_host_is_a_login_session_there() {
+    let f = fake(
+        "open",
+        vec![script(|c| {
+            let Msg::Open {
+                name, host, spawn, ..
+            } = next(c)
+            else {
+                panic!("not an open")
+            };
+            assert_eq!(
+                (name.as_deref(), host.as_deref()),
+                (Some("gumbo"), Some("glass"))
+            );
+            assert!(spawn.login);
+            assert_eq!(spawn.argv, ["top -b"]);
+            assert_eq!(spawn.cwd, "", "this machine's cwd means nothing on glass");
+            attached(c, 0);
+            msg::write(c, &Msg::Exit { code: 0 }).unwrap();
+        })],
+    );
+    let out = f.delish(&["open", "gumbo@glass", "top", "-b"], None);
+    assert_eq!(out.status.code(), Some(0));
+    f.finish();
+}
+
+#[test]
+fn attach_asks_for_the_name_with_the_terminals_size_and_no_resume() {
+    let f = fake(
+        "attach",
+        vec![script(|c| {
+            let Msg::Attach {
+                name,
+                host,
+                create,
+                exclusive,
+                resume,
+                size,
+                ..
+            } = next(c)
+            else {
+                panic!("not an attach")
+            };
+            assert_eq!((name.as_str(), host), ("ramen", None));
+            assert!(exclusive && resume.is_none());
+            assert_eq!(size, Size { rows: 24, cols: 80 });
+            let (at, spawn) = create.expect("-c");
+            assert_eq!(at.as_deref(), Some("glass"));
+            assert_eq!(spawn.argv, ["pwsh"]);
+            attached(c, 0);
+            msg::write(c, &Msg::Detached { why: "x".into() }).unwrap();
+        })],
+    );
+    let args = ["attach", "-d", "ramen", "-c", "@glass", "pwsh"];
+    let out = f.delish(&args, None);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stderr), "detached from ramen: x\n");
+    f.finish();
+}
+
+#[test]
+fn a_closed_session_exits_129_and_says_by_whom() {
+    let f = fake(
+        "closed",
+        vec![script(|c| {
+            next(c);
+            attached(c, 0);
+            msg::write(c, &Msg::Closed { by: "metal".into() }).unwrap();
+        })],
+    );
+    let out = f.delish(&["run", "x"], None);
+    assert_eq!(out.status.code(), Some(129));
+    assert_eq!(text(&out.stderr), "ramen was closed by metal\n");
+    f.finish();
+}
+
+#[test]
+fn an_error_answer_is_said_and_exits_255() {
+    let f = fake(
+        "error",
+        vec![script(|c| {
+            next(c);
+            msg::write(c, &Msg::Error("no session is named ramen".into())).unwrap();
+        })],
+    );
+    let out = f.delish(&["attach", "ramen"], None);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(text(&out.stderr), "delish: no session is named ramen\n");
+    f.finish();
+}
+
+#[test]
+fn a_client_with_no_server_says_so_and_exits_255() {
+    let out = Command::new(env!("CARGO_BIN_EXE_delish"))
+        .args(["list"])
+        .env("DELISH_SOCKET", "/nonexistent/delish.sock")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(255));
+    assert!(text(&out.stderr).contains("no delishd"), "{:?}", out.stderr);
+}
+
+#[test]
+fn another_protocol_is_refused_with_what_to_update() {
+    let dir = std::env::temp_dir().join(format!("delish-client-proto-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = UnixListener::bind(dir.join("s.sock")).unwrap();
+    let server = thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let old = Msg::Hello {
+            protocol: 6,
+            version: "0.8.0".into(),
+        };
+        msg::write(&mut c, &old).unwrap();
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_delish"))
+        .arg("list")
+        .env("DELISH_SOCKET", dir.join("s.sock"))
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(255));
+    assert!(text(&out.stderr).contains("protocol 6"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_session_whose_stream_drops_is_resumed_with_its_output_and_the_input_it_lacks() {
+    let first = script(|c| {
+        next(c);
+        attached(c, 0);
+        msg::write(c, &output(0, "hello")).unwrap();
+        assert_eq!(
+            next(c),
+            Msg::Input {
+                offset: 0,
+                data: b"abc".to_vec()
+            }
+        );
+    });
+    let second = script(|c| {
+        let Msg::Attach {
+            name,
+            host,
+            create,
+            exclusive,
+            resume,
+            ..
+        } = next(c)
+        else {
+            panic!("not an attach")
+        };
+        assert_eq!(
+            (name.as_str(), host, create, exclusive),
+            ("ramen", None, None, false)
+        );
+        assert_eq!(
+            resume,
+            Some(Resume {
+                sid: [7; 16],
+                host: [9; 32],
+                output: 5
+            })
+        );
+        attached(c, 1);
+        assert_eq!(
+            next(c),
+            Msg::Input {
+                offset: 1,
+                data: b"bc".to_vec()
+            }
+        );
+        assert_eq!(next(c), Msg::Eof);
+        msg::write(c, &output(3, "lo world")).unwrap();
+        msg::write(c, &Msg::Exit { code: 0 }).unwrap();
+    });
+    let f = fake("resume", vec![first, second]);
+    let out = f.delish(&["run", "x"], Some(b"abc"));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stdout), "hello world");
+    assert_eq!(text(&out.stderr), "reconnecting to stone…\nback\n");
+    f.finish();
+}
+
+#[test]
+fn an_error_while_resuming_ends_the_client_with_255() {
+    let first = script(|c| {
+        next(c);
+        attached(c, 0);
+    });
+    let second = script(|c| {
+        next(c);
+        msg::write(c, &Msg::Error("no session is named ramen".into())).unwrap();
+    });
+    let f = fake("resume-error", vec![first, second]);
+    let out = f.delish(&["run", "x"], None);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(
+        text(&out.stderr),
+        "reconnecting to stone…\ndelish: no session is named ramen\n"
+    );
+    f.finish();
+}
+
+#[test]
+fn a_lost_message_resumes_too() {
+    let first = script(|c| {
+        next(c);
+        attached(c, 0);
+        msg::write(
+            c,
+            &Msg::Lost {
+                why: "the link dropped".into(),
+            },
+        )
+        .unwrap();
+        let _ = msg::read(c);
+    });
+    let second = script(|c| {
+        next(c);
+        attached(c, 0);
+        msg::write(c, &Msg::Exit { code: 4 }).unwrap();
+    });
+    let f = fake("lost", vec![first, second]);
+    assert_eq!(f.delish(&["run", "x"], None).status.code(), Some(4));
+    f.finish();
+}
+
+#[test]
+fn close_and_detach_print_the_servers_lines_and_exit_by_whether_all_were_found() {
+    for (ok, code) in [(true, 0), (false, 1)] {
+        let f = fake(
+            "done",
+            vec![script(move |c| {
+                assert_eq!(
+                    next(c),
+                    Msg::Close {
+                        names: vec!["ramen".into(), "x".into()],
+                        detached_on: None
+                    }
+                );
+                let lines = vec!["closed ramen".to_string(), "no session x".to_string()];
+                msg::write(c, &Msg::Done { lines, ok }).unwrap();
+            })],
+        );
+        let out = f.delish(&["close", "ramen", "x"], None);
+        assert_eq!(out.status.code(), Some(code));
+        assert_eq!(text(&out.stdout), "closed ramen\nno session x\n");
+        f.finish();
+    }
+}
+
+#[test]
+fn list_prints_the_table_and_json_prints_an_array() {
+    let sessions = || {
+        script(|c| {
+            assert_eq!(next(c), Msg::List);
+            let e = msg::Entry {
+                sid: [1; 16],
+                name: "ramen".into(),
+                host: [3; 32],
+                command: "zsh -l".into(),
+                cwd: "/x".into(),
+                started: 0,
+                clients: 1,
+                pipes: false,
+            };
+            let unreachable = vec![("acrylic".to_string(), "no route".to_string())];
+            let m = Msg::Sessions {
+                entries: vec![e],
+                unreachable,
+                here: "stone".into(),
+                names: vec![],
+            };
+            msg::write(c, &m).unwrap();
+        })
+    };
+    let f = fake("list", vec![sessions(), sessions()]);
+    let table = text(&f.delish(&["list"], None).stdout);
+    assert!(table.starts_with("NAME"), "{table}");
+    assert!(
+        table.contains("ramen") && table.contains("zsh -l"),
+        "{table}"
+    );
+    assert!(
+        table.ends_with("acrylic  not reachable: no route\n"),
+        "{table}"
+    );
+    let out = f.delish(&["ls", "--json"], None);
+    let json = text(&out.stdout);
+    assert!(json.starts_with("[{\"name\":\"ramen\",\"host\":"), "{json}");
+    assert!(
+        json.ends_with("\"clients\":1,\"pipes\":false}]\n"),
+        "{json}"
+    );
+    assert_eq!(
+        text(&out.stderr),
+        "delish: acrylic not reachable: no route\n"
+    );
+    f.finish();
+}
+
+#[test]
+fn route_and_ping_print_the_hops() {
+    let f = fake(
+        "route",
+        vec![
+            script(|c| {
+                assert_eq!(
+                    next(c),
+                    Msg::Route {
+                        host: "felt".into()
+                    }
+                );
+                let hops = vec![("metal".to_string(), 3), ("felt".to_string(), 12)];
+                msg::write(c, &Msg::Routed { hops }).unwrap();
+            }),
+            script(|c| {
+                assert_eq!(
+                    next(c),
+                    Msg::Ping {
+                        host: "felt".into()
+                    }
+                );
+                let hops = vec![("felt".to_string(), 12)];
+                msg::write(c, &Msg::Routed { hops }).unwrap();
+            }),
+        ],
+    );
+    assert_eq!(
+        text(&f.delish(&["route", "felt"], None).stdout),
+        "metal  3 ms\nfelt  12 ms\n"
+    );
+    assert_eq!(
+        text(&f.delish(&["ping", "felt"], None).stdout),
+        "felt answered in 12 ms\n"
+    );
+    f.finish();
+}
+
+#[test]
+fn status_is_0_for_this_version_and_3_for_another() {
+    let f = fake("status", vec![script(|_| {})]);
+    let out = f.delish(&["status"], None);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text(&out.stdout).contains("is listening on"));
+    f.finish();
+
+    let other = Msg::Hello {
+        protocol: 7,
+        version: "0.0.1".into(),
+    };
+    let f = fake_saying("status-other", other, vec![script(|_| {})]);
+    let out = f.delish(&["status"], None);
+    assert_eq!(out.status.code(), Some(3));
+    f.finish();
+}
+
+/// a client on a terminal: a pty for all three of its streams
+struct OnTerminal {
+    child: std::process::Child,
+    master: std::fs::File,
+}
+
+impl Fake {
+    fn on_terminal(&self, args: &[&str]) -> OnTerminal {
+        use std::os::fd::FromRawFd;
+        let (mut m, mut s) = (-1, -1);
+        let made = unsafe {
+            libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(made, 0);
+        let (master, slave) =
+            unsafe { (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(s)) };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_delish"));
+        cmd.args(args)
+            .env("HOME", &self.dir)
+            .env("DELISH_SOCKET", self.dir.join("s.sock"))
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        OnTerminal {
+            child: cmd.spawn().unwrap(),
+            master,
+        }
+    }
+}
+
+impl OnTerminal {
+    /// what the terminal shows until `until` is in it, or the client is gone
+    fn read_until(&mut self, until: &str) -> String {
+        use std::io::Read;
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        while !text(&seen).contains(until) {
+            match self.master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        text(&seen)
+    }
+}
+
+#[test]
+fn on_a_terminal_keys_are_input_and_the_detach_escape_leaves_the_session_running() {
+    let f = fake(
+        "tty-detach",
+        vec![script(|c| {
+            let Msg::Open { spawn, .. } = next(c) else {
+                panic!("not an open")
+            };
+            assert!(!spawn.pipes());
+            attached(c, 0);
+            msg::write(c, &output(0, "ready")).unwrap();
+            assert_eq!(
+                next(c),
+                Msg::Input {
+                    offset: 0,
+                    data: b"ls\r".to_vec()
+                }
+            );
+            assert_eq!(next(c), Msg::DetachMe);
+        })],
+    );
+    let mut t = f.on_terminal(&["open", "ramen"]);
+    t.read_until("ready");
+    t.master.write_all(b"ls\r").unwrap();
+    t.master.write_all(b"~d").unwrap();
+    let shown = t.read_until("to return");
+    assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    assert!(
+        shown.contains("detached from ramen; delish attach ramen to return"),
+        "{shown:?}"
+    );
+    f.finish();
+}
+
+#[test]
+fn on_a_terminal_ctrl_c_while_reconnecting_detaches() {
+    let f = fake(
+        "tty-ctrl-c",
+        vec![script(|c| {
+            next(c);
+            attached(c, 0);
+            assert_eq!(
+                next(c),
+                Msg::Input {
+                    offset: 0,
+                    data: b"x".to_vec()
+                }
+            );
+        })],
+    );
+    let mut t = f.on_terminal(&["open", "ramen"]);
+    t.master.write_all(b"x").unwrap();
+    let shown = t.read_until("reconnecting to stone…");
+    assert!(shown.contains("reconnecting to stone…\r\n"), "{shown:?}");
+    t.master.write_all(&[3]).unwrap();
+    let shown = t.read_until("to return");
+    assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    assert!(shown.contains("detached from ramen"), "{shown:?}");
+    f.finish();
+}

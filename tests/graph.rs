@@ -1,0 +1,460 @@
+//! Real `delishd`s on this machine, each in a home of its own, trusting each other through the CLI: sessions opened
+//! on another host, found by name across the graph, routed through a host between, and closed from anywhere.
+#![cfg(unix)]
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Graph {
+    root: PathBuf,
+    servers: Vec<(String, Child)>,
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for (n, _) in &self.servers {
+                let log = std::fs::read_to_string(self.home(n).join(".delish/delishd.log"))
+                    .unwrap_or_default();
+                eprintln!("--- {n}'s log\n{log}");
+            }
+        }
+        for (_, c) in &mut self.servers {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn bin(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_delish")).with_file_name(name)
+}
+
+fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Graph {
+    /// hosts named as given, each listening on a port of its own, none trusting any other yet
+    fn new(test: &str, names: &[&str]) -> Graph {
+        let root = std::env::temp_dir().join(format!("delish-graph-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut g = Graph {
+            root,
+            servers: Vec::new(),
+        };
+        for n in names {
+            let home = g.home(n);
+            std::fs::create_dir_all(home.join(".delish")).unwrap();
+            std::fs::write(
+                home.join(".delish/config"),
+                format!("listen 127.0.0.1:0\nmdns off\nname {n}\n"),
+            )
+            .unwrap();
+            let child = Command::new(bin("delishd"))
+                .env("HOME", &home)
+                .env("DELISH_SOCKET", home.join("s.sock"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            g.servers.push((n.to_string(), child));
+        }
+        for n in names {
+            until(&format!("{n} listening"), 10, || g.port(n).is_some());
+        }
+        g
+    }
+
+    fn home(&self, n: &str) -> PathBuf {
+        self.root.join(n)
+    }
+
+    fn port(&self, n: &str) -> Option<SocketAddr> {
+        let log = std::fs::read_to_string(self.home(n).join(".delish/delishd.log")).ok()?;
+        let line = log.lines().find(|l| l.contains("for other hosts"))?;
+        let at = line.find("127.0.0.1:")?;
+        line[at..]
+            .split(|c: char| c == ']' || c == ',' || c.is_whitespace())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    fn delish(&self, n: &str, args: &[&str]) -> Output {
+        self.run(n, args, None)
+    }
+
+    /// `run`, ended with a panic (and so the hosts' logs) if it takes longer than `secs`
+    fn run_within(&self, secs: u64, n: &str, args: &[&str]) -> Output {
+        let home = self.home(n);
+        let mut c = Command::new(bin("delish"))
+            .args(args)
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(secs);
+        while c.try_wait().unwrap().is_none() {
+            if Instant::now() > end {
+                let _ = c.kill();
+                let out = c.wait_with_output().unwrap();
+                panic!("delish {args:?} took over {secs}s: {}", text(&out));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        c.wait_with_output().unwrap()
+    }
+
+    fn run(&self, n: &str, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let home = self.home(n);
+        let mut c = Command::new(bin("delish"))
+            .args(args)
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut i = c.stdin.take().unwrap();
+            if let Some(b) = stdin {
+                i.write_all(b).unwrap();
+            }
+        }
+        c.wait_with_output().unwrap()
+    }
+
+    fn key(&self, n: &str) -> String {
+        let out = self.delish(n, &["key"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// `from` trusts `to`, at its address when `direct`, and `to` lets `from` run sessions
+    fn link(&self, from: &str, to: &str, direct: bool) {
+        let key = self.key(to);
+        let addr = self.port(to).unwrap().to_string();
+        let mut args = vec!["trust", to, &key];
+        if direct {
+            args.push(&addr);
+        }
+        let out = self.delish(from, &args);
+        assert!(
+            out.status.success(),
+            "trust: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let from_key = self.key(from);
+        let out = self.delish(to, &["authorize", &from_key, from]);
+        assert!(
+            out.status.success(),
+            "authorize: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn list(&self, n: &str) -> String {
+        String::from_utf8_lossy(&self.delish(n, &["list"]).stdout).into_owned()
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
+    let g = Graph::new("remote", &["a", "b"]);
+    g.link("a", "b", true);
+    g.link("b", "a", true);
+    let out = g.run(
+        "a",
+        &["open", "@b", "printf 'hello from'; printf ' b'; exit 3"],
+        Some(b""),
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from b");
+}
+
+#[test]
+fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
+    let g = Graph::new("stdin", &["a", "b"]);
+    g.link("a", "b", true);
+    g.link("b", "a", true);
+    let input: Vec<u8> = (0..200_000u32)
+        .flat_map(|i| format!("{i}\n").into_bytes())
+        .collect();
+    let out = g.run("a", &["open", "@b", "wc -l"], Some(&input));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "200000");
+}
+
+#[test]
+fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
+    let g = Graph::new("names", &["a", "b", "c"]);
+    for (x, y) in [
+        ("a", "b"),
+        ("b", "a"),
+        ("b", "c"),
+        ("c", "b"),
+        ("a", "c"),
+        ("c", "a"),
+    ] {
+        g.link(x, y, true);
+    }
+    let home = g.home("a");
+    let mut long = Command::new(bin("delish"))
+        .args(["open", "gumbo@b", "sleep 30"])
+        .env("HOME", &home)
+        .env("DELISH_SOCKET", home.join("s.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("gumbo listed on c", 15, || {
+        g.list("c")
+            .lines()
+            .any(|l| l.starts_with("gumbo") && l.contains(" b "))
+    });
+    let again = g.run("c", &["open", "gumbo@c", "true"], Some(b""));
+    assert_eq!(again.status.code(), Some(255), "{}", text(&again));
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("gumbo is open on b"),
+        "{}",
+        text(&again)
+    );
+
+    let closed = g.delish("c", &["close", "gumbo"]);
+    assert!(closed.status.success(), "{}", text(&closed));
+    let mut status = None;
+    until("the client of the closed session to end", 15, || {
+        status = long.try_wait().unwrap();
+        status.is_some()
+    });
+    assert_eq!(status.unwrap().code(), Some(129));
+    until("gumbo gone from a's list", 15, || {
+        !g.list("a").contains("gumbo")
+    });
+}
+
+#[test]
+fn a_host_is_reached_through_the_one_between_when_it_has_no_address() {
+    let g = Graph::new("route", &["a", "b", "c"]);
+    g.link("a", "b", true);
+    g.link("b", "a", true);
+    g.link("c", "b", true);
+    g.link("b", "c", true);
+    // a knows c's key but not where it is; c lets a run sessions
+    g.link("a", "c", false);
+    until("a has a route to c", 20, || {
+        let out = g.delish("a", &["route", "c"]);
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains('b')
+    });
+    let out = g.run_within(30, "a", &["open", "@c", "printf routed"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "routed");
+}
+
+#[test]
+fn a_host_that_has_not_authorized_another_refuses_its_sessions() {
+    let g = Graph::new("refused", &["a", "b"]);
+    let kb = g.key("b");
+    let addr = g.port("b").unwrap().to_string();
+    assert!(g.delish("a", &["trust", "b", &kb, &addr]).status.success());
+    let ka = g.key("a");
+    // b knows a (it trusts it as a host), but has not authorized it
+    let aaddr = g.port("a").unwrap().to_string();
+    assert!(g.delish("b", &["trust", "a", &ka, &aaddr]).status.success());
+    let out = g.run("a", &["open", "@b", "true"], Some(b""));
+    assert_eq!(out.status.code(), Some(255), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("may not run sessions"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// a client on a terminal of its own: a pty for its three streams, read with a deadline
+struct Terminal {
+    child: Child,
+    master: std::fs::File,
+    seen: Vec<u8>,
+}
+
+impl Graph {
+    fn on_terminal(&self, n: &str, args: &[&str]) -> Terminal {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (mut m, mut s) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut m,
+                    &mut s,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &size,
+                )
+            },
+            0
+        );
+        let (master, slave) =
+            unsafe { (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(s)) };
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let home = self.home(n);
+        let child = Command::new(bin("delish"))
+            .args(args)
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .env("TERM", "xterm-256color")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .unwrap();
+        Terminal {
+            child,
+            master,
+            seen: Vec::new(),
+        }
+    }
+}
+
+impl Terminal {
+    /// waits until the terminal has shown `what` since the last wait, and forgets what came before it
+    fn wait_for(&mut self, what: &str) {
+        use std::io::Read;
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(at) = String::from_utf8_lossy(&self.seen).find(what) {
+                let cut = String::from_utf8_lossy(&self.seen)[at + what.len()..]
+                    .as_bytes()
+                    .to_vec();
+                self.seen = cut;
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "the terminal never showed {what:?}; it showed {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            match self.master.read(&mut buf) {
+                Ok(n) if n > 0 => self.seen.extend_from_slice(&buf[..n]),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    fn type_in(&mut self, keys: &str) {
+        use std::io::Write;
+        self.master.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn exit(&mut self) -> Option<i32> {
+        let mut status = None;
+        until("the client to end", 20, || {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap().code()
+    }
+}
+
+/// a session that answers each line it is given, on a terminal
+const ECHOER: &str = "stty -echo; echo ready; while read l; do echo \"got:$l\"; done";
+
+#[test]
+fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
+    let g = Graph::new("shared", &["a", "b"]);
+    g.link("a", "b", true);
+    g.link("b", "a", true);
+    let mut first = g.on_terminal("a", &["open", "soup@b", ECHOER]);
+    first.wait_for("ready");
+    first.type_in("one\r");
+    first.wait_for("got:one");
+
+    let mut second = g.on_terminal("b", &["attach", "soup"]);
+    second.wait_for("got:one");
+    second.type_in("two\r");
+    second.wait_for("got:two");
+    first.wait_for("got:two");
+
+    first.type_in("\r~d");
+    first.wait_for("detached from soup");
+    assert_eq!(first.exit(), Some(0));
+    until("soup listed with one client", 15, || {
+        g.list("a")
+            .lines()
+            .any(|l| l.starts_with("soup") && l.trim_end().ends_with('1'))
+    });
+
+    let mut again = g.on_terminal("a", &["attach", "soup"]);
+    again.wait_for("got:two");
+    second.type_in("\r~.");
+    assert_eq!(second.exit(), Some(129));
+    again.wait_for("was closed by");
+    assert_eq!(again.exit(), Some(129));
+    until("soup gone", 15, || !g.list("a").contains("soup"));
+}
+
+#[test]
+fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
+    let mut g = Graph::new("resume", &["a", "b"]);
+    g.link("a", "b", true);
+    g.link("b", "a", true);
+    let mut t = g.on_terminal("a", &["open", "stew@b", ECHOER]);
+    t.wait_for("ready");
+    t.type_in("before\r");
+    t.wait_for("got:before");
+
+    // a's delishd dies without a word, and another starts in its place
+    let (_, child) = g.servers.iter_mut().find(|(n, _)| n == "a").unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    t.wait_for("reconnecting");
+    t.type_in("during\r");
+    let home = g.home("a");
+    let next = Command::new(bin("delishd"))
+        .env("HOME", &home)
+        .env("DELISH_SOCKET", home.join("s.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    g.servers.push(("a".into(), next));
+    t.wait_for("back");
+    t.wait_for("got:during");
+    t.type_in("after\r");
+    t.wait_for("got:after");
+    t.type_in("\r~.");
+    assert_eq!(t.exit(), Some(129));
+}

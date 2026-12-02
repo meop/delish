@@ -8,12 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::proto::{self, Size, Spawn};
+use crate::msg::{Size, Spawn};
 use crate::pty;
 use crate::shell;
 
-/// where a session's frames go: OUTPUT and STDERR as they come, EXIT last. an error stops the reader that met it
-pub type Sink = Arc<dyn Fn(u8, &[u8]) -> io::Result<()> + Send + Sync>;
+/// what a session tells its sink: output as it comes, then the exit code, last
+pub enum Event<'a> {
+    Output { stderr: bool, bytes: &'a [u8] },
+    Exit(i32),
+}
+
+/// where a session's events go. an error stops the reader that met it
+pub type Sink = Arc<dyn Fn(Event) -> io::Result<()> + Send + Sync>;
 
 pub struct Session {
     writer: Mutex<pty::Writer>,
@@ -50,15 +56,12 @@ impl Session {
         for mut reader in readers {
             let sink = sink.clone();
             let drained = drained.clone();
-            let kind = if reader.stderr {
-                proto::STDERR
-            } else {
-                proto::OUTPUT
-            };
+            let stderr = reader.stderr;
             thread::spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
                 while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 || sink(kind, &buf[..n]).is_err() {
+                    let bytes = &buf[..n];
+                    if n == 0 || sink(Event::Output { stderr, bytes }).is_err() {
                         break;
                     }
                 }
@@ -83,7 +86,7 @@ impl Session {
                     }
                 }
                 control.stop();
-                let _ = sink(proto::EXIT, &code.to_le_bytes());
+                let _ = sink(Event::Exit(code));
                 code
             })
         };
@@ -106,20 +109,6 @@ impl Session {
 
     pub fn resize(&self, size: Size) {
         let _ = self.control.resize(size);
-    }
-
-    /// one of the client's frames, as the client sent it
-    pub fn apply(&self, kind: u8, payload: &[u8]) {
-        match kind {
-            proto::INPUT => self.input(payload),
-            proto::EOF => self.eof(),
-            proto::RESIZE => {
-                if let Ok(size) = Size::decode(payload) {
-                    self.resize(size);
-                }
-            }
-            _ => {}
-        }
     }
 
     /// what a closed terminal does to the command, unless it has ended: its pid may be another process's by then

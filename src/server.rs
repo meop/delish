@@ -1,15 +1,34 @@
-//! `delishd`: started inside the desktop session, it runs each command a client sends on a pty of its own, so the
-//! command has the session's context — its env, its window server, its token — whoever asked for it.
+//! `delishd`: started inside the desktop session, it serves sessions — a command on a pty of its own, with the
+//! session's env, display and token — to clients on this machine, over its socket, and on every other host in the
+//! graph, over [`crate::net`]. It holds the directory of every host's sessions, announces its own, and answers for the
+//! clients of this machine wherever their sessions are, passing their streams on to the session's host.
 
-use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::proto::{self, Hello, Spawn};
-use crate::session::{Session, Sink};
-use crate::sock::{self, Stream};
+use iroh::{PublicKey, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
 
-/// a line in ~/.delish/delishd.log: the server has no terminal to say it on
+use crate::directory::{Announcement, Directory, Effect};
+use crate::hub::{Hub, Shared};
+use crate::keys;
+use crate::msg::{self, Entry, Key, Msg, Resume, Size, Spawn};
+use crate::net::{Net, Policy, Stream};
+use crate::sock;
+
+/// how long a name is claimed before a session takes it, for a host that has it to object
+const CLAIM_WAIT: Duration = Duration::from_millis(300);
+/// how long another host has to answer a request
+const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(30);
+/// how often the hosts reached directly are looked at, to announce a change in them
+const NEIGHBORS_EVERY: Duration = Duration::from_secs(2);
+/// a host not heard from for this long is taken for gone
+const FORGET_AFTER: Duration = Duration::from_secs(95);
+
 pub fn log(msg: &str) {
     let path = sock::dir().join("delishd.log");
     rotate(&path, LOG_LIMIT);
@@ -18,40 +37,120 @@ pub fn log(msg: &str) {
         .append(true)
         .open(path)
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "{now} {msg}");
+        let _ = writeln!(f, "{} {msg}", unix_secs());
     }
 }
 
 const LOG_LIMIT: u64 = 1 << 20;
 
-/// a log past limit starts again, the one before kept beside it as .1
 fn rotate(path: &std::path::Path, limit: u64) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
 }
 
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// an announcement as it travels: its bytes, and its origin's signature over them, so a hop cannot forge another's
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    body: Vec<u8>,
+    sig: Vec<u8>,
+}
+
+/// who a request came from: a client on this machine, or another host's `delishd` (for a client of its own)
+#[derive(Clone, Copy)]
+enum Who {
+    Local,
+    Remote(Key),
+}
+
+pub struct Server {
+    me: Key,
+    name: String,
+    secret: SecretKey,
+    hub: Arc<Hub>,
+    dir: Mutex<Directory>,
+    /// the latest signed announcement from each host, this one's included, with its seq
+    signed: Mutex<HashMap<Key, (u64, Vec<u8>)>>,
+    /// claims of this host's that another host won
+    lost: Mutex<HashSet<msg::Sid>>,
+    net: OnceLock<Arc<Net>>,
+    wake: (Mutex<bool>, Condvar),
+    known: Mutex<(Instant, HashSet<Key>)>,
+    routes_shown: Mutex<String>,
+    announcing: Mutex<()>,
+}
+
 pub fn serve() -> io::Result<()> {
     session_check()?;
+    let secret = keys::mine()?;
+    let me = *secret.public().as_bytes();
+    let hub = Hub::new(me);
+    let server = Arc::new(Server {
+        me,
+        name: keys::name().unwrap_or_else(this_name),
+        secret: secret.clone(),
+        hub: hub.clone(),
+        dir: Mutex::new(Directory::new(me).starting_at(unix_millis())),
+        signed: Mutex::default(),
+        lost: Mutex::default(),
+        net: OnceLock::new(),
+        wake: (Mutex::new(false), Condvar::new()),
+        known: Mutex::new((Instant::now() - Duration::from_secs(60), HashSet::new())),
+        routes_shown: Mutex::default(),
+        announcing: Mutex::default(),
+    });
+    let _ = SELF.set(server.clone());
     #[cfg(unix)]
-    stop_on_signal()?;
+    stop_on_signal(server.clone())?;
     let listener = sock::listen()?;
     log(&format!(
-        "listening on {} (pid {})",
+        "listening on {} (pid {}) as {}",
         sock::path().display(),
-        std::process::id()
+        std::process::id(),
+        keys::show(&me)
     ));
-    thread::spawn(listen_for_peers);
+    {
+        let s = server.clone();
+        hub.on_change(Box::new(move || s.announce_soon()));
+    }
+    match Net::start(secret, keys::listen(), keys::mdns(), server.clone()) {
+        Ok(net) => {
+            log(&format!("listening on {:?} for other hosts", net.bound()));
+            let _ = server.net.set(net);
+        }
+        Err(e) => log(&format!(
+            "cannot listen for other hosts, so this machine serves only itself: {e}"
+        )),
+    }
+    {
+        let s = server.clone();
+        thread::spawn(move || s.announcer());
+    }
     thread::spawn(crate::upgrade::watch);
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
+                let s = server.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle(stream) {
+                    let w = match stream.try_clone() {
+                        Ok(w) => w,
+                        Err(e) => return log(&format!("connection: {e}")),
+                    };
+                    if let Err(e) = s.request(Who::Local, stream, w) {
                         log(&format!("connection: {e}"));
                     }
                 });
@@ -62,11 +161,871 @@ pub fn serve() -> io::Result<()> {
     Ok(())
 }
 
-/// a stop (systemd's when the desktop session ends, launchd's, a ^C) hangs up every command first, and only then
-/// exits: a command on pipes has no terminal for the kernel to hang up, and would run on without its server. the
-/// signals are blocked before any thread starts, so only this one takes them
+/// this machine's name for the others: its host name, as far as the first dot
+fn this_name() -> String {
+    let raw = {
+        #[cfg(unix)]
+        {
+            let mut buf = [0u8; 256];
+            let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if r == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..end]).into_owned()
+            } else {
+                String::new()
+            }
+        }
+        #[cfg(windows)]
+        {
+            std::env::var("COMPUTERNAME").unwrap_or_default()
+        }
+    };
+    let short = raw.split('.').next().unwrap_or("").to_lowercase();
+    if short.is_empty() {
+        "this machine".into()
+    } else {
+        short
+    }
+}
+
+impl Server {
+    fn net(&self) -> io::Result<&Arc<Net>> {
+        self.net.get().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "this delishd is not listening for other hosts",
+            )
+        })
+    }
+
+    /// a host's name: as `hosts` or `authorized` names it, this machine's own, or the start of its key
+    fn name_of(&self, key: &Key) -> String {
+        if *key == self.me {
+            return self.name.clone();
+        }
+        if let Some(h) = keys::hosts().into_iter().find(|h| h.key == *key) {
+            return h.name;
+        }
+        if let Some(p) = keys::authorized().into_iter().find(|p| p.key == *key) {
+            return p.name;
+        }
+        keys::show(key).chars().take(10).collect()
+    }
+
+    /// a host as a client names it: `.`, this machine's name, a name in `hosts`, or a key
+    fn host_key(&self, host: Option<&str>) -> Result<Key, String> {
+        match host {
+            None | Some(".") => Ok(self.me),
+            Some(h) if h == self.name => Ok(self.me),
+            Some(h) => keys::hosts()
+                .into_iter()
+                .find(|x| x.name == h)
+                .map(|x| x.key)
+                .or_else(|| keys::parse(h))
+                .ok_or_else(|| format!("no host named {h} (delish hosts lists them)")),
+        }
+    }
+
+    fn authorized(&self, who: Who) -> bool {
+        match who {
+            Who::Local => true,
+            Who::Remote(k) => keys::authorized().iter().any(|p| p.key == k),
+        }
+    }
+
+    fn by(&self, who: Who) -> String {
+        match who {
+            Who::Local => self.name.clone(),
+            Who::Remote(k) => self.name_of(&k),
+        }
+    }
+
+    /// one request, from a client here or another host's `delishd`, and for a session, its stream to the end
+    fn request<R: Read + Send + 'static, W: Write + Send + 'static>(
+        self: &Arc<Self>,
+        who: Who,
+        mut r: R,
+        mut w: W,
+    ) -> io::Result<()> {
+        msg::write(&mut w, &Msg::hello())?;
+        let Some(first) = msg::read(&mut r)? else {
+            return Ok(());
+        };
+        let refuse = |w: &mut W, why: String| msg::write(w, &Msg::Error(why));
+        match first {
+            Msg::Open { .. } | Msg::Attach { .. } | Msg::Close { .. } | Msg::Detach { .. }
+                if !self.authorized(who) =>
+            {
+                refuse(
+                    &mut w,
+                    format!(
+                        "{} may not run sessions on {}: delish authorize its key there",
+                        self.by(who),
+                        self.name
+                    ),
+                )
+            }
+            Msg::Open {
+                name,
+                host,
+                spawn,
+                client,
+            } => {
+                let target = match who {
+                    Who::Local => match self.host_key(host.as_deref()) {
+                        Ok(k) => k,
+                        Err(e) => return refuse(&mut w, e),
+                    },
+                    Who::Remote(_) => self.me,
+                };
+                if target != self.me {
+                    return self.pass_on(
+                        target,
+                        Msg::Open {
+                            name,
+                            host: None,
+                            spawn,
+                            client,
+                        },
+                        false,
+                        r,
+                        w,
+                    );
+                }
+                match self.open_here(name, spawn.clone()) {
+                    Ok(shared) => self.attached(who, shared, client, spawn.size, None, false, r, w),
+                    Err(e) => refuse(&mut w, e),
+                }
+            }
+            Msg::Attach {
+                name,
+                host,
+                size,
+                create,
+                exclusive,
+                resume,
+                client,
+            } => {
+                if let (Who::Local, Some(back)) = (who, resume)
+                    && back.host != self.me
+                {
+                    let m = Msg::Attach {
+                        name,
+                        host: None,
+                        size,
+                        create: None,
+                        exclusive,
+                        resume,
+                        client,
+                    };
+                    return self.pass_on(back.host, m, true, r, w);
+                }
+                if let (Who::Local, None) = (who, resume) {
+                    match self.find(&name, host.as_deref(), None) {
+                        Ok(Some(e)) if e.host != self.me => {
+                            let m = Msg::Attach {
+                                name,
+                                host: None,
+                                size,
+                                create: None,
+                                exclusive,
+                                resume,
+                                client,
+                            };
+                            return self.pass_on(e.host, m, false, r, w);
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => match create {
+                            Some((on, spawn)) => {
+                                let target = match self.host_key(on.as_deref()) {
+                                    Ok(k) => k,
+                                    Err(e) => return refuse(&mut w, e),
+                                };
+                                if target != self.me {
+                                    let m = Msg::Open {
+                                        name: Some(name),
+                                        host: None,
+                                        spawn,
+                                        client,
+                                    };
+                                    return self.pass_on(target, m, false, r, w);
+                                }
+                                return match self.open_here(Some(name), spawn.clone()) {
+                                    Ok(shared) => self.attached(
+                                        who, shared, client, spawn.size, None, false, r, w,
+                                    ),
+                                    Err(e) => refuse(&mut w, e),
+                                };
+                            }
+                            None => {
+                                return refuse(
+                                    &mut w,
+                                    format!("no session is named {name} (delish list shows them)"),
+                                );
+                            }
+                        },
+                        Err(e) => return refuse(&mut w, e),
+                    }
+                }
+                let shared = match resume {
+                    Some(r) => self.hub.by_sid(&r.sid),
+                    None => self.hub.by_name(&name),
+                };
+                match (shared, create) {
+                    (Some(shared), _) => self.attached(
+                        who,
+                        shared,
+                        client,
+                        size,
+                        resume.map(|r| r.output),
+                        exclusive,
+                        r,
+                        w,
+                    ),
+                    (None, Some((_, spawn))) if resume.is_none() => {
+                        match self.open_here(Some(name), spawn.clone()) {
+                            Ok(shared) => {
+                                self.attached(who, shared, client, spawn.size, None, false, r, w)
+                            }
+                            Err(e) => refuse(&mut w, e),
+                        }
+                    }
+                    (None, _) => refuse(
+                        &mut w,
+                        format!("no session is named {name} on {}", self.name),
+                    ),
+                }
+            }
+            Msg::List => {
+                let entries = self.dir.lock().unwrap().entries();
+                let mut names: Vec<(Key, String)> = entries
+                    .iter()
+                    .map(|e| (e.host, self.name_of(&e.host)))
+                    .collect();
+                names.sort();
+                names.dedup();
+                let unreachable = self.unreachable();
+                msg::write(
+                    &mut w,
+                    &Msg::Sessions {
+                        entries,
+                        unreachable,
+                        here: self.name.clone(),
+                        names,
+                    },
+                )
+            }
+            Msg::Close { names, detached_on } => {
+                let names = match (who, detached_on) {
+                    (Who::Local, Some(on)) => match self.detached_on(&on) {
+                        Ok(n) => n,
+                        Err(e) => return refuse(&mut w, e),
+                    },
+                    _ => names,
+                };
+                let done = self.each(who, &names, true);
+                msg::write(&mut w, &done)
+            }
+            Msg::Detach { names } => {
+                let done = self.each(who, &names, false);
+                msg::write(&mut w, &done)
+            }
+            Msg::Route { host } => {
+                let answer = match self.host_key(Some(&host)) {
+                    Ok(k) => self.route(&k),
+                    Err(e) => Msg::Error(e),
+                };
+                msg::write(&mut w, &answer)
+            }
+            Msg::Ping { host } => {
+                let answer = match self.host_key(Some(&host)).and_then(|k| {
+                    let rtt = self
+                        .net()
+                        .and_then(|n| n.ping(&k))
+                        .map_err(|e| format!("{host}: {e}"))?;
+                    Ok(Msg::Routed {
+                        hops: vec![(self.name_of(&k), rtt.as_millis() as u32)],
+                    })
+                }) {
+                    Ok(m) => m,
+                    Err(e) => Msg::Error(e),
+                };
+                msg::write(&mut w, &answer)
+            }
+            other => refuse(
+                &mut w,
+                format!("a request delishd does not take: {other:?}"),
+            ),
+        }
+    }
+
+    /// a session by sid (resuming) or by name, and on `host` when given, from the directory
+    fn find(
+        &self,
+        name: &str,
+        host: Option<&str>,
+        resume: Option<&Resume>,
+    ) -> Result<Option<Entry>, String> {
+        let dir = self.dir.lock().unwrap();
+        if let Some(r) = resume {
+            return Ok(dir.entries().into_iter().find(|e| e.sid == r.sid));
+        }
+        let mut found = dir.find(name);
+        drop(dir);
+        if let Some(h) = host {
+            let k = self.host_key(Some(h))?;
+            found.retain(|e| e.host == k);
+        }
+        match found.len() {
+            0 | 1 => Ok(found.pop()),
+            _ => Err(format!(
+                "{} sessions are named {name}: {}",
+                found.len(),
+                found
+                    .iter()
+                    .map(|e| format!("{name}@{}", self.name_of(&e.host)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// a new session here, its name claimed across the graph first
+    fn open_here(&self, name: Option<String>, spawn: Spawn) -> Result<Arc<Shared>, String> {
+        if let Some(n) = &name {
+            crate::names::valid(n)?;
+        }
+        let claim: msg::Sid = rand_sid();
+        // a dish is chosen and claimed under one lock, so two opens at once never choose the same one
+        let name = {
+            let mut dir = self.dir.lock().unwrap();
+            let name = name.unwrap_or_else(|| dir.dish(unix_millis()));
+            if let Err(host) = dir.claim(&name, claim, unix_secs(), Instant::now()) {
+                drop(dir);
+                return Err(format!("{name} is open on {}", self.name_of(&host)));
+            }
+            name
+        };
+        self.announce_now();
+        thread::sleep(CLAIM_WAIT);
+        if self.lost.lock().unwrap().remove(&claim) {
+            self.dir.lock().unwrap().settle(&claim);
+            return Err(format!(
+                "{name} was taken on another host at the same moment"
+            ));
+        }
+        let opened = self.hub.open(name.clone(), spawn);
+        self.dir.lock().unwrap().settle(&claim);
+        let shared = opened?;
+        log(&format!("opened {name}"));
+        self.announce_now();
+        Ok(shared)
+    }
+
+    /// a client attached to a session here: its messages in, the session's out, until either ends
+    #[allow(clippy::too_many_arguments)]
+    fn attached<R: Read + Send + 'static, W: Write + Send + 'static>(
+        self: &Arc<Self>,
+        who: Who,
+        shared: Arc<Shared>,
+        cid: msg::Cid,
+        size: Size,
+        resume: Option<u64>,
+        exclusive: bool,
+        mut r: R,
+        w: W,
+    ) -> io::Result<()> {
+        let client = match shared.attach_as(cid, size, resume, exclusive) {
+            Ok(c) => c,
+            Err(e) => {
+                let mut w = w;
+                return msg::write(&mut w, &Msg::Error(e));
+            }
+        };
+        let w = Arc::new(Mutex::new(w));
+        msg::write(
+            &mut *w.lock().unwrap(),
+            &Msg::Attached {
+                sid: shared.sid(),
+                name: shared.name(),
+                host: self.name.clone(),
+                key: self.me,
+                pipes: shared.pipes(),
+                input: client.input_offset(),
+            },
+        )?;
+        let control = client.waker();
+        let leave = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = {
+            let (w, leave) = (w.clone(), leave.clone());
+            thread::spawn(move || {
+                let mut client = client;
+                while let Some(m) = client.next() {
+                    if msg::write(&mut *w.lock().unwrap(), &m).is_err() {
+                        break;
+                    }
+                }
+                if leave.load(std::sync::atomic::Ordering::SeqCst) {
+                    client.detach();
+                }
+            })
+        };
+        let by = self.by(who);
+        loop {
+            match msg::read(&mut r) {
+                Ok(Some(Msg::Input { offset, data })) => {
+                    let input = control.input(offset, &data);
+                    let _ = msg::write(&mut *w.lock().unwrap(), &Msg::InputAck { input });
+                }
+                Ok(Some(Msg::Resize(size))) => control.resize(size),
+                Ok(Some(Msg::Eof)) => control.eof(),
+                Ok(Some(Msg::OutputAck { output })) => control.ack(output),
+                Ok(Some(Msg::DetachMe)) => {
+                    leave.store(true, std::sync::atomic::Ordering::SeqCst);
+                    control.wake();
+                    break;
+                }
+                Ok(Some(Msg::CloseIt)) => {
+                    log(&format!("{} closed by {by}", shared.name()));
+                    shared.close(&by);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    control.wake();
+                    break;
+                }
+            }
+        }
+        let _ = out.join();
+        Ok(())
+    }
+
+    /// a client's request for a session on another host, passed on to that host's `delishd` over a stream of its own;
+    /// what comes back goes to the client as it is, until a stream breaks: then the client hears it is lost, and
+    /// resumes. A resume that cannot reach the host is lost too, rather than refused, so the client tries again
+    fn pass_on<R: Read + Send + 'static, W: Write + Send + 'static>(
+        &self,
+        host: Key,
+        first: Msg,
+        resuming: bool,
+        mut r: R,
+        mut w: W,
+    ) -> io::Result<()> {
+        let name = self.name_of(&host);
+        let stream = self.net().and_then(|n| n.open(&host)).and_then(|s| {
+            let (mut ur, mut uw) = s.split();
+            // a QUIC stream reaches the other end with its first bytes: the request goes before the hello is read
+            msg::write(&mut uw, &first)?;
+            ur.set_timeout(Some(ANSWER_WITHIN));
+            msg::check_hello(msg::read(&mut ur)?).map_err(io::Error::other)?;
+            ur.set_timeout(None);
+            Ok((ur, uw))
+        });
+        let (mut ur, mut uw) = match stream {
+            Ok(s) => s,
+            Err(e) if resuming => {
+                return msg::write(
+                    &mut w,
+                    &Msg::Lost {
+                        why: format!("{name}: {e}"),
+                    },
+                );
+            }
+            Err(e) => {
+                log(&format!("cannot reach {name}: {e}"));
+                return msg::write(&mut w, &Msg::Error(format!("cannot reach {name}: {e}")));
+            }
+        };
+        let up = thread::spawn(move || {
+            while let Ok(Some(m)) = msg::read(&mut r) {
+                if msg::write(&mut uw, &m).is_err() {
+                    break;
+                }
+            }
+            uw.finish();
+        });
+        let mut ended = false;
+        loop {
+            match msg::read(&mut ur) {
+                Ok(Some(m)) => {
+                    ended = matches!(
+                        m,
+                        Msg::Exit { .. }
+                            | Msg::Closed { .. }
+                            | Msg::Detached { .. }
+                            | Msg::Error(_)
+                    );
+                    if msg::write(&mut w, &m).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if !ended {
+                        let _ = msg::write(
+                            &mut w,
+                            &Msg::Lost {
+                                why: format!("the stream to {name} broke"),
+                            },
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        drop(w);
+        let _ = up.join();
+        Ok(())
+    }
+
+    /// close or detach each named session, here or on its host
+    fn each(&self, who: Who, names: &[String], close: bool) -> Msg {
+        let by = self.by(who);
+        let mut lines = Vec::new();
+        let mut ok = true;
+        for name in names {
+            let here = self.hub.by_name(name);
+            match (here, who) {
+                (Some(s), _) => {
+                    if close {
+                        log(&format!("{name} closed by {by}"));
+                        s.close(&by);
+                        lines.push(format!("closed {name}"));
+                    } else {
+                        s.detach_all(&format!("detached by {by}"));
+                        lines.push(format!("detached every client from {name}"));
+                    }
+                }
+                (None, Who::Remote(_)) => {
+                    ok = false;
+                    lines.push(format!("no session is named {name} on {}", self.name));
+                }
+                (None, Who::Local) => match self.find(name, None, None) {
+                    Ok(Some(e)) => match self.ask(
+                        &e.host,
+                        if close {
+                            Msg::Close {
+                                names: vec![name.clone()],
+                                detached_on: None,
+                            }
+                        } else {
+                            Msg::Detach {
+                                names: vec![name.clone()],
+                            }
+                        },
+                    ) {
+                        Ok(Msg::Done { lines: l, ok: o }) => {
+                            lines.extend(l);
+                            ok &= o;
+                        }
+                        Ok(Msg::Error(e)) | Err(e) => {
+                            ok = false;
+                            lines.push(e);
+                        }
+                        Ok(_) => {}
+                    },
+                    Ok(None) => {
+                        ok = false;
+                        lines.push(format!("no session is named {name}"));
+                    }
+                    Err(e) => {
+                        ok = false;
+                        lines.push(e);
+                    }
+                },
+            }
+        }
+        Msg::Done { lines, ok }
+    }
+
+    /// one request to another host's `delishd`, and its answer
+    fn ask(&self, host: &Key, m: Msg) -> Result<Msg, String> {
+        let name = self.name_of(host);
+        let go = || -> io::Result<Msg> {
+            let (mut r, mut w) = self.net()?.open(host)?.split();
+            msg::write(&mut w, &m)?;
+            r.set_timeout(Some(ANSWER_WITHIN));
+            msg::check_hello(msg::read(&mut r)?).map_err(io::Error::other)?;
+            msg::read(&mut r)?.ok_or_else(|| io::Error::other("no answer"))
+        };
+        go().map_err(|e| format!("{name}: {e}"))
+    }
+
+    /// the names of the sessions with no client, on the hosts named (every host, when none)
+    fn detached_on(&self, hosts: &[String]) -> Result<Vec<String>, String> {
+        let keys: Vec<Key> = hosts
+            .iter()
+            .map(|h| self.host_key(Some(h)))
+            .collect::<Result<_, _>>()?;
+        Ok(self
+            .dir
+            .lock()
+            .unwrap()
+            .entries()
+            .into_iter()
+            .filter(|e| e.clients == 0 && !e.pipes && (keys.is_empty() || keys.contains(&e.host)))
+            .map(|e| e.name)
+            .collect())
+    }
+
+    /// the hosts in `hosts` the graph has no route to
+    fn unreachable(&self) -> Vec<(String, String)> {
+        let dir = self.dir.lock().unwrap();
+        keys::hosts()
+            .into_iter()
+            .filter(|h| h.key != self.me && dir.route(&self.me, &h.key).is_none())
+            .map(|h| (h.name, "no route".to_string()))
+            .collect()
+    }
+
+    fn route(&self, to: &Key) -> Msg {
+        let dir = self.dir.lock().unwrap();
+        let Some(path) = dir.route(&self.me, to) else {
+            return Msg::Error(format!("no route to {}", self.name_of(to)));
+        };
+        let mut prev = self.me;
+        let mut hops = Vec::new();
+        for k in path {
+            let rtt = dir
+                .neighbors_of(&prev)
+                .into_iter()
+                .find(|(n, _)| *n == k)
+                .map_or(0, |(_, r)| r);
+            hops.push((self.name_of(&k), rtt));
+            prev = k;
+        }
+        Msg::Routed { hops }
+    }
+
+    fn announce_soon(&self) {
+        *self.wake.0.lock().unwrap() = true;
+        self.wake.1.notify_one();
+    }
+
+    /// this host's announcement, now: built, signed, kept, and sent to every neighbor
+    fn announce_now(&self) {
+        // one at a time, from numbering to sending: one numbered later is never kept or sent before an earlier one
+        let _one = self.announcing.lock().unwrap();
+        let neighbors = self.net.get().map(|n| n.neighbors()).unwrap_or_default();
+        let (a, effects) =
+            self.dir
+                .lock()
+                .unwrap()
+                .mine(self.hub.entries(), neighbors, Instant::now());
+        self.effects(effects);
+        let body = postcard::to_allocvec(&a).expect("an announcement serializes");
+        let sig = self.secret.sign(&body).to_bytes().to_vec();
+        let bytes = postcard::to_allocvec(&Signed { body, sig }).expect("serializes");
+        self.signed
+            .lock()
+            .unwrap()
+            .insert(self.me, (a.seq, bytes.clone()));
+        if let Some(net) = self.net.get() {
+            net.flood(&bytes, None);
+        }
+        self.reroute();
+    }
+
+    /// announces when woken (a session or a connection changed), when the hosts reached directly change, and every
+    /// 30 seconds regardless
+    fn announcer(self: Arc<Self>) {
+        let mut last = (Instant::now(), Vec::new());
+        loop {
+            {
+                let mut woken = self.wake.0.lock().unwrap();
+                if !*woken {
+                    woken = self.wake.1.wait_timeout(woken, NEIGHBORS_EVERY).unwrap().0;
+                }
+                let neighbors: Vec<Key> = self
+                    .net
+                    .get()
+                    .map(|n| n.neighbors().into_iter().map(|(k, _)| k).collect())
+                    .unwrap_or_default();
+                let due = *woken || neighbors != last.1 || last.0.elapsed() >= ANNOUNCE_EVERY;
+                *woken = false;
+                if !due {
+                    continue;
+                }
+                last = (Instant::now(), neighbors);
+            }
+            let gone = self
+                .dir
+                .lock()
+                .unwrap()
+                .expire(Instant::now(), FORGET_AFTER);
+            if !gone.is_empty() {
+                let mut signed = self.signed.lock().unwrap();
+                for k in &gone {
+                    signed.remove(k);
+                }
+            }
+            self.announce_now();
+        }
+    }
+
+    fn effects(&self, effects: Vec<Effect>) {
+        for e in effects {
+            match e {
+                Effect::Rename { sid, from, to } => {
+                    log(&format!(
+                        "{from} is now {to}: another host had the name first"
+                    ));
+                    self.hub.rename(&sid, to);
+                }
+                Effect::ClaimLost { sid, .. } => {
+                    self.lost.lock().unwrap().insert(sid);
+                }
+            }
+        }
+    }
+
+    /// the next host toward every host not reached directly, from the directory's routes
+    fn reroute(&self) {
+        let Some(net) = self.net.get() else { return };
+        let dir = self.dir.lock().unwrap();
+        let mut next = HashMap::new();
+        for k in self.known_keys() {
+            if let Some(path) = dir.route(&self.me, &k)
+                && path.len() > 1
+            {
+                next.insert(k, path[0]);
+            }
+        }
+        drop(dir);
+        let mut shown: Vec<String> = next
+            .iter()
+            .map(|(to, via)| format!("{} via {}", self.name_of(to), self.name_of(via)))
+            .collect();
+        shown.sort();
+        let shown = shown.join(", ");
+        let mut last = self.routes_shown.lock().unwrap();
+        if *last != shown {
+            log(&format!(
+                "routes: {}",
+                if shown.is_empty() { "none" } else { &shown }
+            ));
+            *last = shown;
+        }
+        drop(last);
+        net.set_routes(next);
+    }
+
+    /// every key in `hosts` and `authorized`, read again at most every two seconds
+    fn known_keys(&self) -> HashSet<Key> {
+        let mut known = self.known.lock().unwrap();
+        if known.0.elapsed() > Duration::from_secs(2) {
+            known.1 = keys::hosts()
+                .into_iter()
+                .map(|h| h.key)
+                .chain(keys::authorized().into_iter().map(|p| p.key))
+                .collect();
+            known.1.insert(self.me);
+            known.0 = Instant::now();
+        }
+        known.1.clone()
+    }
+}
+
+impl Policy for Server {
+    fn known(&self, key: &Key) -> bool {
+        let known = self.known.lock().unwrap();
+        if known.0.elapsed() > Duration::from_secs(2) {
+            drop(known);
+            return self.known_keys().contains(key);
+        }
+        known.1.contains(key)
+    }
+
+    fn dial(&self) -> Vec<(Key, Vec<std::net::SocketAddr>)> {
+        keys::hosts()
+            .into_iter()
+            .filter(|h| h.key != self.me)
+            .map(|h| {
+                (
+                    h.key,
+                    h.address.as_deref().map(keys::resolve).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn request(&self, from: Key, stream: Stream) {
+        // the policy is the server, held in an Arc by the network: one more is made for the request's threads
+        let Some(this) = SELF.get().cloned() else {
+            return;
+        };
+        let (r, w) = stream.split();
+        if let Err(e) = this.request(Who::Remote(from), r, w) {
+            log(&format!("a request from {}: {e}", this.name_of(&from)));
+        }
+    }
+
+    fn announcement(&self, from: Key, bytes: Vec<u8>) {
+        let Ok(signed) = postcard::from_bytes::<Signed>(&bytes) else {
+            return;
+        };
+        let Ok(a) = postcard::from_bytes::<Announcement>(&signed.body) else {
+            return;
+        };
+        let (Ok(origin), Ok(sig)) = (
+            PublicKey::from_bytes(&a.origin),
+            <[u8; 64]>::try_from(signed.sig.as_slice()),
+        ) else {
+            return;
+        };
+        if a.origin == self.me
+            || origin
+                .verify(&signed.body, &Signature::from_bytes(&sig))
+                .is_err()
+        {
+            return;
+        }
+        if self
+            .signed
+            .lock()
+            .unwrap()
+            .get(&a.origin)
+            .is_some_and(|(seq, _)| *seq >= a.seq)
+        {
+            return;
+        }
+        self.signed
+            .lock()
+            .unwrap()
+            .insert(a.origin, (a.seq, bytes.clone()));
+        let effects = self.dir.lock().unwrap().apply(a, Instant::now());
+        self.effects(effects);
+        if let Some(net) = self.net.get() {
+            net.flood(&bytes, Some(&from));
+        }
+        self.reroute();
+    }
+
+    fn link_up(&self, to: Key) {
+        let all: Vec<Vec<u8>> = self
+            .signed
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, b)| b.clone())
+            .collect();
+        if let Some(net) = self.net.get() {
+            net.send_to(&to, all);
+        }
+        self.announce_soon();
+    }
+}
+
+static SELF: OnceLock<Arc<Server>> = OnceLock::new();
+
+fn rand_sid() -> msg::Sid {
+    let k = SecretKey::generate();
+    let mut sid = [0u8; 16];
+    sid.copy_from_slice(&k.to_bytes()[..16]);
+    sid
+}
+
 #[cfg(unix)]
-fn stop_on_signal() -> io::Result<()> {
+fn stop_on_signal(server: Arc<Server>) -> io::Result<()> {
     let set = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -82,126 +1041,20 @@ fn stop_on_signal() -> io::Result<()> {
     thread::spawn(move || {
         let mut sig = 0;
         unsafe { libc::sigwait(&set, &mut sig) };
-        log(&format!(
-            "stopping on signal {sig}: hanging up every command"
-        ));
-        crate::pty::hang_up_all(std::time::Duration::from_secs(2));
-        crate::hosted::bye(
-            "its delishd stopped, as it does when its desktop session ends, and the session ended with it",
-        );
+        log(&format!("stopping on signal {sig}: closing every session"));
+        let by = format!("delishd on {}, which stopped", server.name);
+        for e in server.hub.entries() {
+            if let Some(s) = server.hub.by_sid(&e.sid) {
+                s.close(&by);
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        crate::pty::hang_up_all(Duration::from_secs(2));
         std::process::exit(0);
     });
     Ok(())
 }
 
-fn handle(mut stream: Stream) -> io::Result<()> {
-    proto::write_frame(&mut stream, proto::HELLO, &Hello::ours().encode())?;
-    let spawn = match proto::read_frame(&mut stream)? {
-        Some((proto::SPAWN, payload)) => match Spawn::decode(&payload) {
-            Ok(s) => s,
-            Err(e) => {
-                log(&format!("refused: {e}"));
-                return proto::write_frame(&mut stream, proto::ERROR, e.to_string().as_bytes());
-            }
-        },
-        Some((proto::REMOTE, payload)) => return crate::link::serve_client(stream, &payload),
-        Some((proto::RESUME, payload)) => return crate::link::serve_resume(stream, &payload),
-        // `delish status` connects and goes: nothing to run, and nothing wrong
-        None => return Ok(()),
-        Some(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "first frame is not a spawn",
-            ));
-        }
-    };
-    let out = Arc::new(Mutex::new(stream.try_clone()?));
-    let shutdown = stream.try_clone()?;
-    // the command's end: what it wrote last goes out before its exit code, and the connection closes after
-    let sink: Sink = Arc::new(move |kind, bytes| {
-        proto::write_frame(&mut *out.lock().unwrap(), kind, bytes)?;
-        if kind == proto::EXIT {
-            let _ = shutdown.shutdown(std::net::Shutdown::Both);
-        }
-        Ok(())
-    });
-    let session = match Session::start(spawn, sink) {
-        Ok(s) => s,
-        Err(msg) => {
-            log(&msg);
-            return proto::write_frame(&mut stream, proto::ERROR, msg.as_bytes());
-        }
-    };
-    log(&format!("running {}", session.program));
-
-    // the client's keys and resizes. a client that goes away takes its command with it, as a closed terminal does
-    while let Ok(Some((kind, payload))) = proto::read_frame(&mut stream) {
-        session.apply(kind, &payload);
-    }
-    session.hang_up();
-    let code = session.wait();
-    log(&format!("{} exited {code}", session.program));
-    Ok(())
-}
-
-/// another host's server: its key proved and authorized, then a link to serve
-fn handle_peer(tcp: std::net::TcpStream, private: &crate::keys::Key) -> io::Result<()> {
-    let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let _ = tcp.set_read_timeout(Some(crate::hosted::DEAD_AFTER));
-    let authorized = crate::keys::authorized();
-    let (mut reader, mut writer, key) =
-        crate::noise::respond(tcp, private, |k| authorized.iter().any(|p| &p.key == k))?;
-    let name = authorized
-        .iter()
-        .find(|p| p.key == key)
-        .map_or("?", |p| p.name.as_str())
-        .to_string();
-    proto::write_frame(&mut writer, proto::HELLO, &Hello::ours().encode())?;
-    match proto::read_frame(&mut reader)? {
-        Some((proto::LINK, _)) => {}
-        // `delish ping` proves its key, hears the hello, and goes
-        None => return Ok(()),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a peer's first frame is not a link",
-            ));
-        }
-    }
-    proto::write_frame(&mut writer, proto::LINK, &proto::PROTOCOL.to_le_bytes())?;
-    log(&format!("a link from {name} ({peer})"));
-    crate::hosted::serve(reader, Arc::new(Mutex::new(Box::new(writer))))
-}
-
-/// other hosts' servers, on config's `listen`: a server that cannot listen there still serves this machine
-fn listen_for_peers() {
-    let address = crate::keys::listen();
-    let private = match crate::keys::mine() {
-        Ok((private, _)) => private,
-        Err(e) => return log(&format!("no key, so no links from other hosts: {e}")),
-    };
-    let listener = match std::net::TcpListener::bind(&address) {
-        Ok(l) => l,
-        Err(e) => return log(&format!("cannot listen on {address} for other hosts: {e}")),
-    };
-    let bound = listener.local_addr().map_or(address, |a| a.to_string());
-    log(&format!("listening on {bound} for other hosts"));
-    for conn in listener.incoming() {
-        match conn {
-            Ok(tcp) => {
-                thread::spawn(move || {
-                    if let Err(e) = handle_peer(tcp, &private) {
-                        log(&format!("peer: {e}"));
-                    }
-                });
-            }
-            Err(e) => log(&format!("accept: {e}")),
-        }
-    }
-}
-
-/// what it runs is run as it is: a server started elevated, or as root, would hand that to every command, and one
-/// started outside the desktop session (a windows ssh login is session 0) would hand them none of the session
 #[cfg(unix)]
 fn session_check() -> io::Result<()> {
     if unsafe { libc::geteuid() } == 0 {

@@ -53,15 +53,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: x86_64-pc-windows-msvc
       - name: Format check
         run: cargo fmt --check
       - name: Markdown format check
         uses: dprint/check@v2.6
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Lint (Windows)
-        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
   target:
     name: Target (${{ matrix.artifact }})
@@ -97,9 +94,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
       - name: Install musl tools
         if: runner.os == 'Linux'
         run: sudo apt-get install -y musl-tools
+      - name: Lint
+        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo test --locked --target ${{ matrix.target }}
       - name: Build

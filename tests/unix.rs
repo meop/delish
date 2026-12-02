@@ -3,8 +3,8 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::FromRawFd;
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Server {
@@ -14,26 +14,92 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log =
+                std::fs::read_to_string(self.home.join(".delish/delishd.log")).unwrap_or_default();
+            eprintln!("--- delishd's log\n{log}");
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
 
-fn server(name: &str) -> Server {
-    let home = std::env::temp_dir().join(format!("delish-e2e-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_delishd"))
-        .env("HOME", &home)
-        .env("DELISH_SOCKET", home.join("s.sock"))
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    while !home.join("s.sock").exists() && Instant::now() < end {
+fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// a home of its own, with a config that keeps its `delishd` off the network
+fn home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("delish-e2e-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".delish")).unwrap();
+    std::fs::write(
+        home.join(".delish/config"),
+        format!("listen 127.0.0.1:0\nmdns off\nname {name}\n"),
+    )
+    .unwrap();
+    home
+}
+
+/// `delishd` started and answering on its socket
+fn start(program: &Path, home: &Path, extra: &[(&str, &str)]) -> Child {
+    let mut cmd = Command::new(program);
+    cmd.env("HOME", home)
+        .env("DELISH_SOCKET", home.join("s.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().unwrap();
+    until("delishd listening", 10, || {
+        home.join("s.sock").exists()
+            && std::fs::read_to_string(home.join(".delish/delishd.log"))
+                .is_ok_and(|log| log.contains("for other hosts"))
+    });
+    child
+}
+
+fn server(name: &str) -> Server {
+    let home = home(name);
+    let child = start(Path::new(env!("CARGO_BIN_EXE_delishd")), &home, &[]);
     Server { child, home }
+}
+
+fn delish(s: &Server) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_delish"));
+    c.env("HOME", &s.home)
+        .env("DELISH_SOCKET", s.home.join("s.sock"));
+    c
+}
+
+fn list(s: &Server) -> String {
+    let out = delish(s).arg("list").stdin(Stdio::null()).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// a client that ends on its own, or fails the test
+fn finish(c: &mut Child, what: &str) -> ExitStatus {
+    let mut status = None;
+    until(what, 15, || {
+        status = c.try_wait().unwrap();
+        status.is_some()
+    });
+    status.unwrap()
 }
 
 /// a terminal, for a client stream that is one
@@ -54,12 +120,10 @@ fn terminal() -> (File, File) {
 
 fn run(s: &Server, input: Option<&[u8]>, stderr: Stdio, argv: &[&str]) -> (Output, Duration) {
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_delish"))
+    let mut child = delish(s)
         .arg("run")
         .arg("--")
         .args(argv)
-        .env("HOME", &s.home)
-        .env("DELISH_SOCKET", s.home.join("s.sock"))
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -215,21 +279,10 @@ fn with_stdout_redirected_the_terminals_bytes_go_to_the_clients_stderr() {
 /// program of another version, it logs that once, with what moves it, and keeps running
 #[test]
 fn a_delishd_says_once_that_another_version_is_installed_and_keeps_running() {
-    let home = std::env::temp_dir().join(format!("delish-e2e-upgrade-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    let home = home("upgrade");
     let link = home.join("delishd");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_delishd"), &link).unwrap();
-    let mut child = Command::new(&link)
-        .env("HOME", &home)
-        .env("DELISH_SOCKET", home.join("s.sock"))
-        .env("DELISH_UPGRADE_CHECK", "1")
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    while !home.join("s.sock").exists() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut child = start(&link, &home, &[("DELISH_UPGRADE_CHECK", "1")]);
     let newer = home.join("newer");
     std::fs::write(&newer, "#!/bin/sh\necho 99.0.0\n").unwrap();
     std::fs::set_permissions(&newer, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -278,13 +331,11 @@ fn a_stopped_server_hangs_up_a_command_on_pipes_and_one_that_ignores_the_hangup(
     use std::io::{BufRead, BufReader};
     let mut s = server("stop");
     let client = |script: &str| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_delish"))
+        let mut c = delish(&s)
             .args(["run", "--", "sh", "-c", script])
-            .env("HOME", &s.home)
-            .env("DELISH_SOCKET", s.home.join("s.sock"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -298,21 +349,99 @@ fn a_stopped_server_hangs_up_a_command_on_pipes_and_one_that_ignores_the_hangup(
     let (mut stubborn, stubborn_pid) = client("trap '' HUP; echo $$; while :; do sleep 1; done");
     assert!(alive(quiet_pid) && alive(stubborn_pid));
 
+    let stopped = Instant::now();
     unsafe { libc::kill(s.child.id() as i32, libc::SIGTERM) };
     let status = s.child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "a stop is not a failure");
-    let end = Instant::now() + Duration::from_secs(5);
-    while (alive(quiet_pid) || alive(stubborn_pid)) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    until("both commands to end", 10, || {
+        !alive(quiet_pid) && !alive(stubborn_pid)
+    });
     assert!(
-        !alive(quiet_pid),
-        "a quiet command on pipes outlived its server"
+        stopped.elapsed() >= Duration::from_secs(2),
+        "the command that ignores the hangup ended before the kill"
     );
-    assert!(
-        !alive(stubborn_pid),
-        "a command ignoring the hangup outlived its server"
+    assert_eq!(finish(&mut quiet, "the quiet client").code(), Some(129));
+    assert_eq!(
+        finish(&mut stubborn, "the stubborn client").code(),
+        Some(129)
     );
-    let _ = quiet.wait();
-    let _ = stubborn.wait();
+}
+
+#[test]
+fn a_running_local_session_is_listed_with_its_name_and_pipes() {
+    let s = server("listed");
+    let mut c = delish(&s)
+        .args(["open", "gumbo", "sleep 300"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("gumbo listed", 10, || {
+        list(&s)
+            .lines()
+            .any(|l| l.starts_with("gumbo") && l.contains("sleep 300") && l.contains("(pipes)"))
+    });
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+#[test]
+fn close_ends_a_session_and_its_client_exits_129() {
+    let s = server("close");
+    let mut c = delish(&s)
+        .args(["open", "gumbo", "sleep 300"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("gumbo listed", 10, || list(&s).contains("gumbo"));
+    let closed = delish(&s)
+        .args(["close", "gumbo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", text(&closed));
+    assert_eq!(finish(&mut c, "the client to end").code(), Some(129));
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(said.contains("gumbo was closed"), "{said}");
+    until("gumbo gone", 10, || !list(&s).contains("gumbo"));
+}
+
+#[test]
+fn a_name_already_taken_fails_with_255_and_says_where() {
+    let s = server("taken");
+    let mut first = delish(&s)
+        .args(["open", "gumbo", "sleep 300"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("gumbo listed", 10, || list(&s).contains("gumbo"));
+    let second = delish(&s)
+        .args(["open", "gumbo", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(255), "{}", text(&second));
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(said.contains("gumbo is open on taken"), "{}", text(&second));
+    let _ = first.kill();
+    let _ = first.wait();
+}
+
+#[test]
+fn the_login_shell_runs_a_command_with_its_exact_output_and_exit_code() {
+    let s = server("shell");
+    let out = delish(&s)
+        .args(["shell", "-c", "printf 'a\\nb\\n'; echo err >&2; exit 5"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    assert_eq!(out.stdout, b"a\nb\n");
+    assert_eq!(out.stderr, b"err\n");
 }

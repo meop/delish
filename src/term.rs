@@ -1,7 +1,7 @@
 //! The client's own terminal: its size, and raw mode while a command runs, so every key goes to the command's
 //! terminal as typed and nothing is echoed twice. Raw mode is put back when the guard drops.
 
-use crate::proto::Size;
+use crate::msg::Size;
 
 pub use os::{Raw, is_tty, size, stderr_is_tty, stdout_is_tty};
 

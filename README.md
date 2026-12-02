@@ -1,139 +1,345 @@
 # delish
 
-DEsktop LogIn SHell. Run a command inside your logged-in desktop session from somewhere that is not, like an ssh login,
-with a real terminal streamed between the two.
+DEsktop LogIn SHell. Every machine you own runs `delishd` in its logged-in desktop session. Together they are a private
+graph of your machines, joined by keys, with no ssh, no login and no password. Each `delishd` serves sessions: a login
+shell or a command on a terminal of its own, in the desktop session. Any `delish` on any machine in the graph can open
+one, list them, attach to one that is already running, detach and close it.
+
+delish serves the dishes; it does not cook them. What has to outlive a closed session (tabs, panes, layouts, saved
+conversations) belongs to the tool run in it: zellij, tmux, claude. A session lives in its `delishd`'s memory until it
+is closed or its command exits, and a `delishd` that stops ends every session it serves.
 
 An ssh login is its own session: on Windows it cannot start rustup's symlinked proxies (os error 448), on macOS `utmctl`
 and other Apple Events tools refuse to run, and on Linux the desktop's env (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`) is
-missing. `delishd` runs inside the desktop session, and runs what `delish` sends it there.
+missing. `delishd` runs inside the desktop session, and runs what `delish` sends it there, from this machine or any
+other.
 
 ## Binaries
 
-| Binary    | Purpose                                                                                         |
-| --------- | ----------------------------------------------------------------------------------------------- |
-| `delishd` | the server: started in the desktop session, runs each command on a pty of its own               |
-| `delish`  | the client: `delish run -- <cmd> [args...]` is that command's terminal, and exits with its code |
+| Binary    | Purpose                                                                                             |
+| --------- | --------------------------------------------------------------------------------------------------- |
+| `delishd` | the server: started in the desktop session, serves sessions, each on a pty of its own, to the graph |
+| `delish`  | the client: asks this machine's `delishd`, which reaches the others                                 |
 
-`delish shell [-c <command>]` runs your login shell there instead, so your whole profile loads in the session: on Linux
-and macOS the account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, the shell
-OpenSSH is set to start (`HKLM\SOFTWARE\OpenSSH\DefaultShell`, with its `DefaultShellCommandOption`, `-c` unless set),
-or `cmd.exe` when there is none. It is the shell an ssh login would get, in the desktop session.
+`delish` never dials anything but its own `delishd`, over a socket, from a desktop terminal or from inside an ssh login.
+`delishd` passes what it asks on to the host that has the session.
 
 `delish status` says whether a server is listening, and which version it is: it exits 0 when it is this delish's
 version, 1 with no server, and 3 with another, the case after an upgrade until the server is restarted. `delish
 --version` prints the client's.
 
-A client and a server speak a numbered protocol, and the server says its own and its version first: a pair that do not
-match stops at once and says which side to update, rather than misreading each other.
+A client and its server speak a numbered protocol, and the server says its own and its version first: a pair that do not
+match stops at once and says which side to update, rather than misreading each other. This version is protocol 7.
 
-### Another host's desktop
+## Commands
 
 ```sh
-delish <host> [command]
+delish open [name][@host] [command...]   # a new session, attached; no host: this machine; no name: a dish's
+delish attach name[@host]                # join it, wherever it is: its screen redrawn, then live
+       -c [@host] [command...]           #   open it there if no session has that name
+       -d                                #   detach every other client first, so the size is this one's
+delish detach name...                    # detach every client from it; it keeps running
+delish close name...                     # end it for everyone: the command gets a hangup, every client exits
+delish close --detached [@host...]       # end every session with no client attached
+delish list [@host...] [--json]          # (ls) every session: name, host, command, cwd, age, clients
+delish <host> [command...]               # `open @host [command...]`, as ssh reads
+
+delish run [--] <cmd> [args...]          # this machine, argv as given
+delish shell [-c <command>]              # this machine's login shell
+delish route <host>                      # the path to a host, and each hop's round trip
+delish status | --version
+delish key | hosts | trust | forget | peers | authorize | revoke | ping <host>   # see Keys and hosts
 ```
 
-runs in the host's desktop session: with no command, an interactive login shell there, in this terminal; with one, the
-login shell runs it (the words after the host are joined with spaces, as ssh joins them) and its exit code is this
-one's. The command travels in the frames, not as a command line for anyone's shell, so nothing in it is quoted twice.
+`open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
+of `.` is this machine.
 
-The client asks its own `delishd`, from a desktop terminal or from inside an ssh login, and the server reaches the
-host's `delishd` directly over TCP, on port 7397 unless the host's address names another. Each server proves its key to
-the other, as WireGuard's peers do: Noise's XX handshake, then every byte encrypted with ChaCha20-Poly1305. A host whose
-server proves a key other than the one known for it is refused, and so is a client whose key the host has not
-authorized. No other program is involved: no ssh, no login, no password.
+- A bare word is always a session's name (`gumbo`), and `@host` is always a host: `gumbo@stone` is the session on stone,
+  and `@stone` is stone, for opening a session without a name. The first word after `open` is always the name or host,
+  and the command follows it.
+- `open` with no `@host` opens on this machine. `attach` finds the session wherever it is: you choose the host when you
+  open a session, never when you attach. Two sessions with one name (see Names) make `attach` stop and list them as
+  `gumbo@stone, gumbo@glass`, to be told apart by host.
+- A session opened without a name gets a dish's name that is free across the graph: `ramen`, `gumbo`, `taco`.
+- A command is the words after the name, joined with spaces as ssh joins them, and run by the login shell: `delish stone
+  ls -l | wc -l` runs `ls -l` there. With none, the session is an interactive login shell. The command travels in the
+  messages, not as a command line for anyone's shell, so nothing in it is quoted twice. `delish run` is the exception:
+  its words are the command's argv as given, with no shell. `run` and `shell` open a session on this machine, with no
+  escapes.
+- A host named like one of delish's commands (`run`, `key`, `ping`) is written after `--`.
 
-A host named like one of delish's commands (`run`, `key`, `ping`) is written after `--`.
+`delish shell [-c <command>]` runs your login shell, so your whole profile loads in the session: on Linux and macOS the
+account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, the shell OpenSSH is set to
+start (`HKLM\SOFTWARE\OpenSSH\DefaultShell`, with its `DefaultShellCommandOption`, `-c` unless set), or `cmd.exe` when
+there is none. It is the shell an ssh login would get, in the desktop session. `open` and `<host>` use it too, for a
+command or without one.
 
-### Keys and hosts
+### Pairs
 
-What a server proves and trusts is in `~/.delish` (`%USERPROFILE%\.delish` on Windows), in files of one entry a line,
+- **open / close**: a session's life. Opening starts it; closing ends it for everyone.
+- **attach / detach**: one client's. Attaching joins a session; detaching leaves it running.
+
+`close` and `detach` print one line for each name (`closed ramen`, `detached every client from ramen`) and exit 1 when a
+name was not found. `close --detached` takes hosts written `@host`, and every host with none; it never closes a session
+on pipes.
+
+### Escapes
+
+On a terminal, right after Enter, as ssh's are:
+
+| keys | what it does                                         |
+| ---- | ---------------------------------------------------- |
+| `~d` | detach: the session keeps running, this client exits |
+| `~.` | close: the session ends for every client             |
+| `~s` | this session's name, host and size                   |
+| `~?` | the escapes                                          |
+| `~~` | a literal `~`                                        |
+
+A client whose standard input is not a terminal has no escapes. The end of a terminal's input detaches.
+
+### How a client ends
+
+| what happened                                      | it says                                               | exit code     |
+| -------------------------------------------------- | ----------------------------------------------------- | ------------- |
+| the command exited                                 | nothing                                               | the command's |
+| it detached (`~d`)                                 | `detached from ramen; delish attach ramen to return`  | 0             |
+| another client detached it (`detach`, `attach -d`) | `detached from ramen: detached by metal`              | 0             |
+| the session was closed (`~.`, `close`)             | `ramen was closed by metal`                           | 129           |
+| the host's `delishd` was stopped                   | `ramen was closed by delishd on stone, which stopped` | 129           |
+| renamed after a split healed                       | `this session is now gumbo-2` (and carries on)        | —             |
+| no such session, refused key, cannot start         | `delish: ` and why                                    | 255           |
+| a wrong command line                               | `delish: ` and why, then the usage                    | 2             |
+
+A network that drops, or a machine that sleeps, never ends a client at once: it says `reconnecting to stone…`, then
+`back`, and keeps trying (see Resume). Ctrl-C while it waits detaches. A client that goes away without a word (its
+terminal window closed) is detached, as zellij's is; a session on pipes waits for it (see Pipes).
+
+### List
+
+`list` reads the directory this `delishd` holds, with no round trip, and shows hosts in `hosts` that the graph has no
+route to as one line each, with why. `--json` prints one array of objects (`name`, `host`, `command`, `cwd`, `age` in
+seconds, `clients`, `pipes`) and says the unreachable hosts on stderr.
+
+```
+NAME     HOST   COMMAND                CWD         AGE  CLIENTS
+main     stone  zellij attach -c main  ~/code      2h   2
+ramen    stone  zsh -l                 ~           10m  0
+gumbo    glass  pwsh                   C:\Users\m  1d   1
+taco     felt   cargo test (pipes)     ~/x         1m   1
+acrylic  not reachable: no route
+```
+
+A session on pipes is listed but belongs to the one client that ran it (see Pipes). A host is shown by its name in
+`hosts`; one that is not there is shown as this machine.
+
+### Pipes
+
+Each of the client's stdin, stdout and stderr that is not a terminal (`delish host cmd < in > out 2> err`) is a pipe for
+the command too, as with `ssh` without `-t`. A session with any stream not a terminal is a session **on pipes**:
+
+- Piped input ends when the client's does and is not echoed back; output to a file is byte for byte, with no `\r` before
+  each `\n`; stderr comes back on the client's stderr. The streams that are terminals share the command's pty; with none
+  there is no pty at all (and on Windows no ConPTY), as with `ssh -T`.
+- It has exactly one client, and no other can attach: `attach` says `ramen already has its client`.
+- Its output is never redrawn, as no screen is kept: the client acknowledges what it has, the session keeps the rest,
+  and a command that writes 4 MB ahead of its client is paused, as a slow terminal pauses it, rather than losing output.
+- A client that detaches ends it, and one that goes without a word leaves it waiting 600 seconds for that client to come
+  back (see Resume), then it is closed.
+
+## Keys and hosts
+
+What a `delishd` proves and trusts is in `~/.delish` (`%USERPROFILE%\.delish` on Windows), in files of one entry a line,
 `#` starting a comment, the same on every OS:
 
-| file         | what it holds                                                                                                 |
-| ------------ | ------------------------------------------------------------------------------------------------------------- |
-| `key`        | this machine's private key, made the first time one is needed; only its user can read it, and it never leaves |
-| `hosts`      | `<name> <address[:port]> <key>`: where each host is, and the key its server must prove                        |
-| `authorized` | `<key> <name>`: the keys that may run sessions as this user here                                              |
-| `config`     | `listen <address:port>`: where this server listens for other hosts, every address on 7397 unless set          |
+| file         | what it holds                                                                                                                             |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `key`        | this machine's private key, Ed25519, 64 hex characters, made the first time one is needed; only its user can read it, and it never leaves |
+| `hosts`      | `<name> <key> [address[:port]]`: each host, and the key it must prove; the address only where mDNS cannot find it                         |
+| `authorized` | `<key> <name>`: the keys that may run sessions as this user here                                                                          |
+| `config`     | `listen <address:port>`, `mdns off`, `name <name>`: one setting a line (below)                                                            |
 
 ```sh
 delish key                                   # this machine's public key, to give the other hosts
-delish trust <name> <address[:port]> <key>   # reach <name> there, expecting that key; again to change it
+delish trust <name> <key> [address[:port]]   # reach <name>, expecting that key; again to change it
 delish forget <name>
-delish authorize <key> <name>                # let that machine's server run sessions as you here
+delish authorize <key> <name>                # let that machine's delishd run sessions as you here
 delish revoke <name or key>
 delish hosts                                 # what is trusted
 delish peers                                 # what is authorized
-delish ping <host>                           # connect, both keys proved, and say what answered and how fast
+delish ping <host>                           # connect, both keys proved, and say how fast it answers
 ```
+
+`ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write the
+files. Names are `a-z`, `0-9`, `-`, `_` and `.`, at most 32 characters, and do not start with `-` or `.`.
 
 Public keys are not secrets: `hosts` and `authorized` can be kept in one place and copied to every machine, as an
 `authorized_keys` is. A private key never needs to be copied; a machine's key that is lost is made again, and its new
-public key given out again. The files are read on each connection, so a change takes effect without a restart.
+public key given out again. `hosts` and `authorized` are read as they are needed, so a change takes effect without a
+restart; `config` is read when `delishd` starts.
 
-A server that cannot listen (the port taken, no key) still serves its own machine, and says why in its log. The port has
-to be open to the other hosts: a firewall's inbound rule for it, and on a host reached through a forwarded port (a VM
-behind its host's NAT), that host's address and the forwarded port in `hosts`.
+`hosts` and `authorized` are two decisions. A key in either is **known**: its host may connect, and be routed for and
+announced by. Only a key in `authorized` may open, attach to, close or detach sessions here, and a request from another
+key is refused with `<name> may not run sessions on <host>: delish authorize its key there`. A `delishd` dials the hosts
+in `hosts`, and accepts the known ones: a connection from any other key is closed as soon as its key is proved.
 
-### Links
+`config`:
 
-The server reaches a host over a **link**: one connection to that host's `delishd` that carries every session this
-server has there. Thirty sessions to a host are one connection, not thirty, and a session to a host that already has a
-link starts without a new connection or handshake. Nested logins go as far as they like.
+- `listen <address:port>`: where UDP is listened on, every address on 7397 unless set.
+- `mdns off`: no looking for hosts on the LAN; only `hosts` addresses and routes through other hosts.
+- `name <name>`: what this machine calls itself in what others print (`ramen was closed by stone`). Its host name up to
+  the first dot, in lower case, unless set.
 
-- A link that drops comes back by itself, trying again after half a second, then a second, two, four, and every five, so
-  a session is back within seconds of the network, and carries on where it was: both ends keep what they sent until the
-  other says it arrived, and send it again on the new link, so nothing is lost or seen twice. A session's command that
-  writes faster than a link carries it, or while it is down, is paused, as a slow terminal pauses it, rather than losing
-  output.
-- A link that hears nothing for 45 seconds is taken for dropped, which a connection that went away without closing (a
-  laptop asleep, a network gone) needs. One down for longer than its grace (`DELISH_LINK_GRACE`, 600 seconds, in the
-  server's environment) ends its sessions with why; on the host, a session left with no link for that long ends as a
-  closed terminal ends its command.
-- A link outlives its last session by `DELISH_LINK_IDLE` (600 seconds), so the next starts at once.
-- A client that goes away (its terminal closed) ends its session on the host at once, as with `ssh -t`.
-- A link that cannot start the first time (the host unreachable, a key refused) ends its sessions at once, with why.
-- A host's `delishd` that stops (its desktop session ended, a restart) ends the sessions it ran, so their links hear so
-  and end them at once, with why, rather than waiting out the grace; and one that is gone without a word (a crash), once
-  its host refuses the connection, as a host with nothing listening does.
-- A session outlives this machine's own `delishd`. When it goes away mid-session (the desktop session ended or crashed,
-  a restart after an upgrade), a `delish <host>` still running, in an ssh login or another terminal that survived, says
-  so, waits for the next `delishd`, and has it take the session back from the host, which kept it for its grace: what
-  the command wrote meanwhile arrives, and what was typed meanwhile is sent, each once. It waits up to
-  `DELISH_LINK_GRACE` (in the client's environment, 600 seconds unless set) and checks for a new server a few times a
-  second at first, then every two seconds. A `delish` that went with the desktop (its terminal was in it) has nothing
-  left to take the session back; the host ends it after its grace.
+A `delishd` that cannot listen (the port taken, no key) still serves its own machine, and says why in its log.
+
+## The graph
+
+### Connections
+
+The `delishd`s speak [iroh](https://crates.io/crates/iroh)'s QUIC, dialed by public key, on UDP 7397 unless `config`
+says otherwise. Between two, TLS 1.3 with raw public keys: each proves its key, and the other checks it against `hosts`
+or `authorized`. There are no certificates and no CA, no relays and no discovery service of anyone else's: nothing
+outside your machines is involved.
+
+One connection between two `delishd`s carries everything between them: the announcements of who is where, and a stream
+for each request and each attached client, each with QUIC's own flow control.
+
+- A connection stays up while both ends run: QUIC's keepalive every 10 seconds, which also keeps a NAT's mapping open.
+  One that hears nothing for 30 seconds is down.
+- A `delishd` dials every host in `hosts` that it has no connection with, every 5 seconds, and so a host that comes up
+  later, or a network that comes back, is joined within seconds. The order machines start in does not matter.
+- A machine that sleeps wakes with connections that are gone. `delishd` sees the sleep as a jump in the boot-time clock
+  that the monotonic clock did not (looked at every 2 seconds) and tells the network to look again, rather than waiting
+  out the 30 seconds.
+- `delish ping <host>` and `delish route <host>` say how a host is reached and how fast.
+
+### Finding hosts
+
+A host's addresses come from two places:
+
+- mDNS on the LAN: each `delishd` announces its key and addresses on UDP 5353 and listens for the others'. It finds the
+  hosts on its own network and never reaches across a router or a NAT.
+- the address in `hosts`, a name or an address with an optional port (`glass.lan`, `192.168.1.5:7397`,
+  `[fe80::1]:7397`), for a host mDNS cannot find: on another network, or reached through a forwarded port (a VM behind
+  its host's NAT). It is resolved each time it is dialed.
+
+A host with neither is reached through the hosts between (below), if there are any.
+
+### Routing
+
+A host that is not a neighbor (connected directly) is reached through the hosts between: iroh is given a transport of
+delish's own, whose packets travel as QUIC datagrams on each hop's connection to the next. The two ends hold an ordinary
+connection, the same as a direct one, end to end.
+
+stone and metal are on the LAN; felt is a guest behind metal's NAT. stone and metal find each other by mDNS and connect;
+metal and felt share metal's guest network, find each other by mDNS and connect. stone cannot dial felt, whose address
+is behind the NAT, but felt can dial stone if its `hosts` gives stone's address, which the NAT lets out. If they do not
+connect, felt's announcement reaches stone through metal, and stone reaches felt through metal. Nothing in `hosts` says
+so.
+
+- Each `delishd` announces its neighbors (the hosts it reaches directly, with each one's round trip) and its sessions,
+  signed with its key, to its neighbors, who pass them on. It does so when something changes (neighbors are looked at
+  every 2 seconds) and every 30 seconds; a connection that comes up is sent everything held. A host not heard from for
+  95 seconds is taken for gone. A host announces only itself, so a hop cannot forge another's.
+- Every `delishd` holds the whole graph from these. The route is the shortest path in it: fewest hops, then the lowest
+  sum of round trips, using an edge only when both its ends announce it. On a LAN the graph is whole within a second or
+  two of the last machine starting.
+- A routed packet has a header of the far end's key, the sender's key, a count of hops left, and where its bytes sit in
+  the inner packet. A hop that is not the far end sends it on toward it, with one fewer; at none left it is dropped, so
+  a route has at most 8 hops. A hop keeps no state for what it carries.
+- A packet bigger than a hop's connection carries in one datagram (a path with a small MTU, as a VPN's 1280) goes in
+  pieces, which any later hop can cut smaller again; the far end puts them back together, and drops a packet whose
+  pieces have not all come within two seconds.
+- The ends prove their keys to each other inside, with iroh's own TLS, and encrypt every byte between them: a hop sees
+  only ciphertext, and the far end's `authorized` decides, as for a direct connection.
+- A host forwards only between two keys it knows itself, in its `hosts` or `authorized`: nobody outside your machines
+  routes through yours.
+- iroh keeps every path it has to a host and picks the best: a connection routed through metal moves to a direct path
+  when one appears, and back when it goes, without the connection noticing. When a hop goes away, a connection through
+  it takes another path, or waits for one, as after a network drop.
+- `delish route <host>` prints the hosts on the path from here, each with its round trip from the one before:
+
+```
+$ delish route felt
+metal  3 ms
+felt  12 ms
+$ delish route metal
+metal  3 ms  direct
+```
+
+It says `no route to felt` when the graph has none. iroh's custom transport API is marked unstable, so iroh is pinned to
+an exact version in `Cargo.toml`, and moved on on purpose.
+
+## Sessions
+
+A session is one command on one pty (or on pipes), in its `delishd`, with any number of attached clients (pipes: exactly
+one). Whoever is attached, the command runs on in the desktop session with its env, display and token.
+
+### Names
+
+A session's name is unique across the graph.
+
+1. `open` checks the directory, and refuses a name already there: `gumbo is open on stone`.
+2. Otherwise it announces a claim, and waits 300 ms for an objection from a host that already has the name or claimed it
+   first (`gumbo was taken on another host at the same moment`).
+3. With none, the session starts under the name.
+
+Two hosts can still end up with one name: one opened while the graph was split, both sides unaware. When the halves hear
+each other, every host settles it the same way: the session started first keeps the name, the lower host key when they
+started in the same second, and the other is renamed with the next free `-2`, `-3`, its clients told. `attach gumbo`
+always means one session.
+
+A name is free the moment its session is gone: closed, or its command exited with no client to hear it.
+
+### Output, redraw and size
+
+- A session's output goes to every attached client, and its input comes from any of them, each client's counted apart
+  (by an id the client makes), so two typing at once never take each other's keys for their own.
+- Its screen is kept by a [vt100](https://crates.io/crates/vt100) parser fed every byte of output. A client that
+  attaches gets the screen as it is (not the scrollback) and the modes the program set (alternate screen, cursor, input
+  modes), then live output.
+- A 4 MB window of output is kept, numbered by offset, and each client acknowledges what it has.
+- Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger client sees
+  the screen in its top left corner. `attach -d` detaches the others first, so the size is this one's.
+- With no client attached, a session on a pty keeps running; its output keeps the screen current and is otherwise
+  dropped past the window, so it never pauses.
+- When the command exits, every client gets its exit code, and the terminal is closed after at most two seconds, as sshd
+  closes a session's: a background job still holding it gets the hangup a closed window gives.
+- `close` gives the command the hangup of a closed terminal and ends every client with `129`.
+
+### Resume
+
+A client's stream can die and leave the client: a network down past QUIC's timeout, a machine asleep, a hop gone, this
+machine's `delishd` restarted. The client keeps its session's id, its host's key and the offset of the last output it
+had, and reattaches through its own `delishd` with them, straight to that host, whether or not the directory still lists
+it: first after a quarter of a second, then doubling to every 2 seconds, for as long as it runs. If the gap is still in
+the session's window, it gets exactly what it missed; past it, a redraw, as a new client gets. Its own input not yet
+acknowledged (the last 4 MB of it is kept) is sent again, from the offset the session says it has. A session on pipes
+never redraws: past its window it ends with why.
+
+While the host cannot be reached, the client keeps trying: a machine that slept for hours takes its sessions back when
+it wakes. Only the host saying the session is gone (closed, or its command exited) ends the client, with why, `255`.
 
 ## How it works
 
 - `delishd` is one long-running process per user, started at login inside the desktop session; only a process already
   there can start others with the session's env, display and token, and nothing from an ssh login can start one later.
-  It serves every connection at once, a thread for each, and never forks itself: each connection gets a pty of its own
-  and one child process on it, the command or the interactive login shell — to the server they are the same, run until
-  it exits. A session from another host reaches it over that host's server's link. If `delishd` exits, every session it
-  runs ends with it, as a terminal's tabs do; run zellij or tmux inside a session that has to outlive a restart. The
-  sessions it carries to other hosts do not: they run there, and the next `delishd` takes them back (Links, above).
+  It never forks itself: each session gets a pty of its own and one child process on it, the command or the interactive
+  login shell. Threads serve every connection at once; the network (QUIC, mDNS) runs on a small tokio runtime of its
+  own. If `delishd` exits, every session it runs ends with it, as a terminal's tabs do; run zellij or tmux inside a
+  session that has to outlive a restart.
 - `delishd` listens on a unix socket at `~/.delish/delishd.sock` (`%USERPROFILE%` on Windows), in a directory only its
   user can open (a directory `DELISH_SOCKET` moves it to is left as it is). It logs to `~/.delish/delishd.log`, which
   names each command's program but never its arguments, and starts again past a megabyte, the last one kept as
-  `delishd.log.1`.
-- `delish run` sends the command, its cwd, its terminal size and `TERM`, then relays keys and resizes one way and output
-  the other. Its exit code is the command's.
+  `delishd.log.1`. `list` shows the arguments: every host on it is yours.
+- A client's request is one message to the socket (and the server's `hello` before it), and for a session the messages
+  go both ways until either ends it. Between two `delishd`s the same messages travel on a QUIC stream.
 - The command runs on a pty: `openpty` on Linux and macOS, the console's own ConPTY on Windows. It gets the server's
   environment, which is the desktop session's.
-- Each of the client's stdin, stdout and stderr that is not a terminal (`delish host cmd < in > out 2> err`) is a pipe
-  for the command too, as with `ssh` without `-t`: piped input ends when the client's does and is not echoed back,
-  output to a file is byte for byte, with no `\r` before each `\n`, and stderr comes back on the client's stderr. The
-  streams that are terminals share the command's pty, whose bytes come back on the client's terminal; with none, there
-  is no pty at all (and on Windows no ConPTY), as with `ssh -T`.
-- A `delishd` that is stopped (`SIGTERM`, as systemd and launchd stop it, `SIGINT` or `SIGHUP`) hangs up every command
-  it runs before it exits: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give
-  it, then a kill two seconds later for one that ignores it. A job that put itself beyond its terminal (`nohup`,
-  `setsid`) is left running, as a closed terminal leaves it.
-- When the command has exited, its terminal is closed after at most two seconds, as sshd closes a session's: a
-  background job still holding it gets the hangup a closed window gives, rather than keeping the session open.
-- A client that goes away takes its command with it, as a closed terminal does. A client in an ssh login whose
-  connection drops goes with it over `ssh -t`; without `-t`, sshd leaves the client running, as it does any command.
+- A `delishd` that is stopped (`SIGTERM`, as systemd and launchd stop it, `SIGINT` or `SIGHUP`) closes every session it
+  serves, so their clients hear so (`ramen was closed by delishd on stone, which stopped`), hangs up every command it
+  runs: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give it, then a kill two
+  seconds later for one that ignores it. A job that put itself beyond its terminal (`nohup`, `setsid`) is left running,
+  as a closed terminal leaves it. A `delishd` that is killed outright says nothing, and its clients wait.
 - On Windows a login shell that is a batch file (`shell.bat`) is started through `cmd.exe` with the quoting Rust's
   standard library gives a batch file, so `|`, `&`, `"` and `%` in the command reach the shell as written.
 - `delishd` notices its own upgrades. Every five minutes it asks the program at the path it was started from (the shim
@@ -144,6 +350,8 @@ link starts without a new connection or handshake. Nested logins go as far as th
 - Commands run with the server's rights, never the ssh login's. An administrator's ssh login on Windows is elevated; a
   server started in the desktop session has the user's own, filtered token, so its commands are not. `delishd` refuses
   to start elevated, in session 0 (where a Windows ssh login is), or as root.
+- A request to another host waits at most 15 seconds for its answer, and a connection to it 10 seconds to be made.
+- A key is proved end to end, directly or through hops; `authorized` decides who runs sessions on a host.
 
 ## Notes
 
@@ -154,10 +362,10 @@ link starts without a new connection or handshake. Nested logins go as far as th
 - PowerShell's `-c` exits 1 for any native command that failed, whatever its code: end a remote PowerShell command with
   `; exit $LASTEXITCODE` to pass the code through a Windows host.
 - On macOS, `delishd` runs in the Aqua session, where privacy permissions apply to it: macOS asks once for Local Network
-  access (any command reaching the LAN), and once per app it controls (Automation, e.g. UTM). Installed by ghpm, the
-  permission belongs to the shim, which stays the same file across delish upgrades. A shim stamped again from a newer
-  wedge (`ghpm sync --reinstall`) is a new program to macOS, so it asks again, and the answer reaches a `delishd`
-  started after it: restart it once you have allowed it. Until then it cannot reach another host (`No route to host`).
+  access (`delishd` finding and reaching the other hosts), and once per app it controls (Automation, e.g. UTM).
+  Installed by ghpm, the permission belongs to the shim, which stays the same file across delish upgrades. A shim
+  stamped again from a newer wedge (`ghpm sync --reinstall`) is a new program to macOS, so it asks again, and the answer
+  reaches a `delishd` started after it: restart it once you have allowed it. Until then it cannot reach another host.
 
 ## Starting the server in the session
 
@@ -175,12 +383,31 @@ binary it runs from has to stay until then: macOS's firewall drops every connect
 and a client then hears that the server closed the connection before answering. ghpm keeps a version a program runs from
 (0.17.2 on), and its `tidy` removes it once nothing does.
 
-To roll a new version out: install it on each machine, by whatever put delish there, then restart its server with the
-command above; `delish status` says which still run an older one. A restart ends every session the server runs, the one
-it was typed in too (a `delish <host>` session it carries is taken back by the next one), so have the service manager do
-it (`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart
+A restart ends every session the server runs, the one it was typed in too, so have the service manager do it
+(`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart
 even when the session that asked for it ends. A client and a server on different protocols stop at once and say which to
-update, and so do two servers: a new protocol means every machine's delish, at once.
+update; two `delishd`s on different protocols do not connect at all (the QUIC protocol name is `delish/7`), and show as
+not reachable in `list`.
+
+## Rolling out 0.9
+
+0.9 is protocol 7 and talks to nothing older: no 0.8 `delishd` or `delish` can reach it, nor it them. Do these on every
+machine, at about the same time:
+
+1. Install 0.9.0.
+2. Make the new key: 0.8's `key` is not an Ed25519 key, and 0.9's `delishd` says so and does not start. Remove
+   `~/.delish/key`, then `delish key` makes a new one and prints its public key.
+3. Trust again: `hosts` is now `<name> <key> [address[:port]]` (the key before the address, no longer after), and the
+   keys are new. Run `delish trust` and `delish authorize` for every other machine, with its new key, and an address
+   only where mDNS cannot find the host. Empty the old `hosts` and `authorized` first.
+4. Open the firewall. 0.8 used TCP 7397; 0.9 uses UDP 7397 for the graph and UDP 5353 for mDNS, inbound to `delishd`. On
+   Windows, `delishd`'s rule on private networks goes from TCP 7397 to UDP 7397 and UDP 5353 (Windows' own mDNS rule
+   lets in only its DNS client); with firewalld, `7397/udp` (mDNS is usually open already); with none, nothing to do. A
+   forwarded port for a guest behind a NAT is no longer needed once the graph has proved itself: the guest dials out,
+   and the host in between routes. delish's sync (`wut p s delish`) does this and restarts `delishd`.
+5. Restart `delishd` (see Starting the server in the session).
+
+`delish list` then shows every machine's sessions, and `delish route <host>` how each is reached.
 
 ## Building
 
@@ -188,7 +415,8 @@ update, and so do two servers: a new protocol means every machine's delish, at o
 cargo build --release
 ```
 
-Produces `target/release/delish` and `target/release/delishd`.
+Produces `target/release/delish` and `target/release/delishd`. `delishd` is about 6 MB (5.6 MB built), as iroh, QUIC,
+rustls with ring and tokio are in it; `delish` talks only to its own `delishd` over the socket and is about 0.5 MB.
 
 ## Cross-compile
 
@@ -201,6 +429,9 @@ cargo build --release --target aarch64-apple-darwin
 cargo build --release --target aarch64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc
 ```
+
+ring compiles C, which cannot be built for Windows from Linux without Microsoft's SDK: each target is built where it is
+tested, on its own CI runner.
 
 ## Verifying releases
 

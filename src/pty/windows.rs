@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::proto::{Size, Spawn};
+use crate::msg::{Size, Spawn};
 
 /// a handle closed when dropped; a raw HANDLE is a pointer, so it is not Send without saying so
 struct Owned(HANDLE);

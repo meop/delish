@@ -3,7 +3,7 @@
 
 use std::io;
 
-use crate::proto::Spawn;
+use crate::msg::Spawn;
 
 #[cfg(unix)]
 mod unix;

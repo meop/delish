@@ -1,380 +1,156 @@
-//! `delish run`, `shell` and `<host>`: asks a `delishd` to run a command in its desktop session, and is that
-//! command's terminal here — keys and resizes go there, its output comes back, and its exit code is this one's. The
-//! server is always this user's own, on its socket; another host's sessions go over its links.
+//! `delish`'s commands, every one a request to this machine's own `delishd` on its socket: connect, read its hello,
+//! write the request, read the answer. A request that opens or attaches a session is followed by the session loop,
+//! which is that session's terminal here: keys and resizes in, output out. The server may be another host's
+//! stream away; the client never knows, and never dials anything but its own socket.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::link::{Request, Resume};
-use crate::mux::{self, Frames, Sid};
-use crate::proto::{self, Hello, Size, Spawn};
+use crate::cli::{self, Command};
+use crate::escape::{Action, Escaper};
+use crate::msg::{self, Cid, Entry, Key, Msg, Resume, Sid, Size, Spawn};
 use crate::sock::{self, Stream};
 use crate::term;
 
 const FALLBACK: Size = Size { rows: 24, cols: 80 };
 
-/// how much of a remote session's input is kept for a server that takes the session over: more than its server holds
-/// unacknowledged, and the socket between them
+/// how much sent input is kept for a server that takes the session back: more than it can hold unacknowledged
 const KEEP: usize = 4 << 20;
 
-/// what a server older than the hello does with this protocol's spawn: it cannot read it, and hangs up
-fn older_server(who: &str) -> i32 {
-    eprintln!(
-        "delish: {who}delishd hung up without saying its version, so it is older than this delish {}: update delish there, then restart delishd",
-        proto::VERSION
-    );
+/// the output acknowledged at the latest after this many bytes, or this long
+const ACK_BYTES: u64 = 256 << 10;
+const ACK_AFTER: Duration = Duration::from_secs(1);
+
+/// how much typed or piped input waits for the loop before reading stops, so that a slow session pushes back
+const PENDING: usize = 1 << 20;
+
+/// the longest a request waits for a server's hello: one that is there says it at once
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+
+const CTRL_C: u8 = 3;
+
+/// the code of a client whose session was closed
+const CLOSED: i32 = 129;
+
+fn fail(why: impl std::fmt::Display) -> i32 {
+    eprintln!("delish: {why}");
     255
 }
 
-/// where keys and resizes go. a remote session keeps the input it sent, its last KEEP bytes, so that when its server
-/// goes away the next one can give the host what it lacks; meanwhile what is typed waits there. a local session's
-/// input ends with its server
-struct Up {
-    stream: Option<Box<dyn Write + Send>>,
-    keep: bool,
-    kept: VecDeque<u8>,
-    /// the input offset of kept's first byte
-    base: u64,
-}
-
-impl Up {
-    fn new(stream: Box<dyn Write + Send>, keep: bool) -> Sink {
-        Arc::new(Mutex::new(Up {
-            stream: Some(stream),
-            keep,
-            kept: VecDeque::new(),
-            base: 0,
-        }))
-    }
-
-    /// the first frame, which says what the connection is for: not part of the session's input
-    fn first(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
-        match self.stream.as_mut() {
-            Some(s) => proto::write_frame(s, kind, payload),
-            None => Err(io::ErrorKind::NotConnected.into()),
-        }
-    }
-
-    fn send(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
-        let mut frame = Vec::with_capacity(payload.len() + 5);
-        proto::write_frame(&mut frame, kind, payload)?;
-        if self.keep {
-            self.kept.extend(&frame);
-            if self.kept.len() > KEEP {
-                let cut = self.kept.len() - KEEP;
-                self.kept.drain(..cut);
-                self.base += cut as u64;
-            }
-        }
-        let written = match self.stream.as_mut() {
-            Some(s) => s.write_all(&frame).and_then(|()| s.flush()),
-            None => Err(io::ErrorKind::NotConnected.into()),
-        };
-        if written.is_err() && self.keep {
-            self.stream = None;
-            return Ok(());
-        }
-        written
-    }
-}
-
-type Sink = Arc<Mutex<Up>>;
-
-/// the session's output as it arrives: whole frames out of the bytes, and how many bytes, which is the offset a server
-/// taking the session over resumes it from. a frame cut by a server going away is finished by the next one
-#[derive(Default)]
-struct Down {
-    frames: Frames,
-    received: u64,
-}
-
-/// how a connection to a server ended
-enum Pumped {
-    Exit(i32),
-    Failed(String),
-    /// with no word from the server: it went away
-    Closed,
-}
-
-/// the session's output to this terminal until its exit code, an error, or the server going away
-fn pump(stream: &mut impl Read, d: &mut Down) -> io::Result<Pumped> {
-    let mut stdout = io::stdout().lock();
-    let mut buf = [0u8; 16 << 10];
-    loop {
-        let n = match stream.read(&mut buf) {
-            Ok(0) => return Ok(Pumped::Closed),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(Pumped::Closed),
-        };
-        d.received += n as u64;
-        for (kind, payload) in d.frames.push(&buf[..n]) {
-            match kind {
-                proto::OUTPUT => {
-                    stdout.write_all(&payload)?;
-                    stdout.flush()?;
-                }
-                proto::STDERR => {
-                    let mut stderr = io::stderr().lock();
-                    stderr.write_all(&payload)?;
-                    stderr.flush()?;
-                }
-                proto::EXIT if payload.len() >= 4 => {
-                    return Ok(Pumped::Exit(i32::from_le_bytes([
-                        payload[0], payload[1], payload[2], payload[3],
-                    ])));
-                }
-                proto::ERROR => {
-                    return Ok(Pumped::Failed(
-                        String::from_utf8_lossy(&payload).into_owned(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// the server's hello: None when it speaks this protocol, else the code to stop with, said why. `who` names the
-/// server's host in what it says
-fn hello(stream: &mut impl Read, who: &str) -> io::Result<Option<i32>> {
-    match proto::read_frame(stream)? {
-        Some((proto::HELLO, payload)) => {
-            let hello = Hello::decode(&payload)?;
-            if hello.protocol != proto::PROTOCOL {
-                eprintln!(
-                    "delish: {who}delishd is {} and speaks protocol {}, this delish {} protocol {}: update delish on both machines, then restart delishd",
-                    hello.version,
-                    hello.protocol,
-                    proto::VERSION,
-                    proto::PROTOCOL
-                );
-                return Ok(Some(255));
-            }
-            Ok(None)
-        }
-        Some((proto::ERROR, msg)) => {
-            eprintln!("delish: {who}{}", String::from_utf8_lossy(&msg));
-            Ok(Some(255))
-        }
-        // a server older than the hello runs the command and answers with its output
-        Some(_) => {
-            eprintln!(
-                "delish: {who}delishd is older than this delish {} and says no version: update delish there, then restart delishd",
-                proto::VERSION
+/// this client's id, made once: what the session counts its input by, the same when it resumes
+fn cid() -> Cid {
+    static CID: std::sync::OnceLock<Cid> = std::sync::OnceLock::new();
+    *CID.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut out = [0u8; 16];
+        for (i, half) in out.chunks_mut(8).enumerate() {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
             );
-            Ok(Some(255))
+            h.write_u32(std::process::id());
+            h.write_usize(i);
+            half.copy_from_slice(&h.finish().to_le_bytes());
         }
-        None => Ok(Some(older_server(who))),
-    }
-}
-
-/// `login` runs the user's login shell, interactive or with the one command in argv
-pub fn run(argv: Vec<String>, login: bool) -> i32 {
-    let mut stream = match sock::connect() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "delish: no delishd in this user's desktop session ({}): {e}",
-                sock::path().display()
-            );
-            return 255;
-        }
-    };
-    let cwd = std::env::current_dir()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let s = spawn(argv, login, cwd);
-    let ran = (|| -> io::Result<i32> {
-        let up = Up::new(Box::new(stream.try_clone()?), false);
-        up.lock().unwrap().first(proto::SPAWN, &s.encode())?;
-        if let Some(code) = hello(&mut stream, "")? {
-            return Ok(code);
-        }
-        let raw = take_over(&up, s.size);
-        let pumped = pump(&mut stream, &mut Down::default())?;
-        drop(raw);
-        Ok(match pumped {
-            Pumped::Exit(code) => code,
-            Pumped::Failed(msg) => {
-                eprintln!("delish: {msg}");
-                255
-            }
-            Pumped::Closed => {
-                eprintln!("delish: delishd closed the connection before the command exited");
-                255
-            }
-        })
-    })();
-    ran.unwrap_or_else(|e| {
-        eprintln!("delish: {e}");
-        255
+        out
     })
 }
 
-/// whether this user's server is listening, and is this delish's version: 0 when it is, 1 with no server, 3 with
-/// another version, so a script can tell that a restart is due
-pub fn status() -> i32 {
-    let path = sock::path();
-    let mut stream = match sock::connect() {
-        Ok(s) => s,
-        Err(e) => {
-            println!("no delishd on {}: {e}", path.display());
-            return 1;
-        }
-    };
-    // a server older than the hello says nothing until it is sent a spawn
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let hello = match proto::read_frame(&mut stream) {
-        Ok(Some((proto::HELLO, payload))) => Hello::decode(&payload).ok(),
-        _ => None,
-    };
-    match hello {
-        Some(h) if h.version == proto::VERSION => {
-            println!("delishd {} is listening on {}", h.version, path.display());
-            0
-        }
-        Some(h) => {
-            println!(
-                "delishd {} is listening on {}, and this delish is {}: {}",
-                h.version,
-                path.display(),
-                proto::VERSION,
-                crate::upgrade::MOVE_HINT
-            );
-            3
-        }
-        None => {
-            println!(
-                "a delishd older than this delish {} is listening on {}: {}",
-                proto::VERSION,
-                path.display(),
-                crate::upgrade::MOVE_HINT
-            );
-            3
-        }
-    }
-}
-
-/// the host's login shell, run by the host's server: interactive, or running the command. the cwd here means nothing
-/// there, so the command starts in the user's home. it goes over this user's own server's link to the host, which
-/// holds this machine's key. the session outlives that server: one that goes away (its desktop session ended, or it
-/// was restarted) while the host keeps the session is waited for, and the next one takes the session back
-pub fn remote(host: String, command: Option<String>) -> i32 {
-    let mut stream = match sock::connect() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "delish: no delishd in this user's desktop session ({}) to reach {host} through: {e}",
-                sock::path().display()
-            );
-            return 255;
-        }
-    };
-    let s = spawn(command.into_iter().collect(), true, String::new());
-    let sid = mux::new_sid();
-    let ran = (|| -> io::Result<i32> {
-        let up = Up::new(Box::new(stream.try_clone()?), true);
-        let req = Request {
-            sid,
-            host: host.clone(),
-            spawn: s.encode(),
-        };
-        up.lock().unwrap().first(proto::REMOTE, &req.encode())?;
-        if let Some(code) = hello(&mut stream, "")? {
-            return Ok(code);
-        }
-        let raw = take_over(&up, s.size);
-        let nl = if raw.is_some() { "\r\n" } else { "\n" };
-        let mut d = Down::default();
-        loop {
-            match pump(&mut stream, &mut d)? {
-                Pumped::Exit(code) => return Ok(code),
-                Pumped::Failed(msg) => {
-                    drop(raw);
-                    eprintln!("delish: {msg}");
-                    return Ok(255);
-                }
-                Pumped::Closed => {
-                    eprint!(
-                        "{nl}delish: this machine's delishd went away; waiting for it to come back, to take the session on {host} back{nl}"
-                    );
-                    match resume(&host, sid, &d, &up) {
-                        Ok(next) => {
-                            stream = next;
-                            eprint!("delish: the session on {host} is back{nl}");
-                        }
-                        Err(msg) => {
-                            drop(raw);
-                            eprintln!("delish: {msg}");
-                            return Ok(255);
-                        }
-                    }
-                }
-            }
-        }
-    })();
-    ran.unwrap_or_else(|e| {
-        eprintln!("delish: {e}");
-        255
-    })
-}
-
-/// the next server, once one is listening, asked for the session back. the host keeps a session without its link for
-/// its grace, so a server that comes back later than that is not waited for. a socket that is not there costs a
-/// failed connect, a few a second at first, then one every two seconds
-fn resume(host: &str, sid: Sid, d: &Down, up: &Sink) -> Result<Stream, String> {
-    let until = Instant::now() + crate::hosted::grace();
-    let mut wait = Duration::from_millis(250);
-    while Instant::now() < until {
-        thread::sleep(wait);
-        wait = (wait * 2).min(Duration::from_secs(2));
-        let Ok(mut stream) = sock::connect() else {
-            continue;
-        };
-        match proto::read_frame(&mut stream) {
-            Ok(Some((proto::HELLO, payload))) => match Hello::decode(&payload) {
-                Ok(h) if h.protocol == proto::PROTOCOL => {}
-                Ok(h) => {
-                    return Err(format!(
-                        "the delishd that came back is {} and speaks protocol {}, this delish {} protocol {}, so it cannot take the session on {host} back",
-                        h.version,
-                        h.protocol,
-                        proto::VERSION,
-                        proto::PROTOCOL
-                    ));
-                }
-                Err(_) => continue,
+pub fn run(command: Command) -> i32 {
+    match command {
+        Command::Run { argv } => open(
+            Msg::Open {
+                name: None,
+                host: Some(cli::THIS_MACHINE.into()),
+                spawn: spawn(false, argv, true),
+                client: cid(),
             },
-            _ => continue,
+            None,
+        ),
+        Command::Shell { command } => open(
+            Msg::Open {
+                name: None,
+                host: Some(cli::THIS_MACHINE.into()),
+                spawn: spawn(true, command.into_iter().collect(), true),
+                client: cid(),
+            },
+            None,
+        ),
+        Command::Open {
+            target,
+            command,
+            escape,
+        } => {
+            let local = is_local(target.host.as_deref());
+            open(
+                Msg::Open {
+                    name: target.name,
+                    host: target.host,
+                    spawn: spawn(true, command.into_iter().collect(), local),
+                    client: cid(),
+                },
+                escape,
+            )
         }
-        let mut u = up.lock().unwrap();
-        let r = Resume {
-            sid,
-            host: host.to_string(),
-            received: d.received,
-            base: u.base,
-            kept: u.kept.iter().copied().collect(),
-        };
-        let Ok(writer) = stream.try_clone() else {
-            continue;
-        };
-        if proto::write_frame(&mut stream, proto::RESUME, &r.encode()).is_err() {
-            continue;
+        Command::Attach {
+            name,
+            host,
+            create,
+            exclusive,
+            escape,
+        } => open(
+            Msg::Attach {
+                name,
+                host,
+                size: term::size().unwrap_or(FALLBACK),
+                create: create.map(|(host, command)| {
+                    let local = is_local(host.as_deref());
+                    (host, spawn(true, command.into_iter().collect(), local))
+                }),
+                exclusive,
+                resume: None,
+                client: cid(),
+            },
+            escape,
+        ),
+        Command::List { hosts, json } => list(&hosts, json),
+        Command::Close { names, detached_on } => done(Msg::Close { names, detached_on }),
+        Command::Detach { names } => done(Msg::Detach { names }),
+        Command::Route { host } => route(host),
+        Command::Status => status(),
+        Command::Manage { command, args } if command == "ping" && args.len() == 1 => {
+            ping(args[0].clone())
         }
-        u.stream = Some(Box::new(writer));
-        return Ok(stream);
+        Command::Version | Command::Help | Command::Manage { .. } => {
+            eprintln!("{}", cli::USAGE);
+            2
+        }
     }
-    Err(format!(
-        "no delishd came back within the {}s the session on {host} is kept for",
-        crate::hosted::grace().as_secs()
-    ))
 }
 
-fn spawn(argv: Vec<String>, login: bool, cwd: String) -> Spawn {
+fn is_local(host: Option<&str>) -> bool {
+    matches!(host, None | Some(cli::THIS_MACHINE))
+}
+
+/// what to run. the cwd means something only on this machine: a host elsewhere starts the command in the user's home
+fn spawn(login: bool, argv: Vec<String>, local: bool) -> Spawn {
+    let cwd = if local {
+        std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let env = ["TERM", "COLORTERM"]
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
@@ -391,55 +167,1361 @@ fn spawn(argv: Vec<String>, login: bool, cwd: String) -> Spawn {
     }
 }
 
-/// raw mode when stdin is a terminal, and the threads that send its keys and its resizes. the guard is Some only for
-/// a terminal; for anything else there is nothing to put back
-fn take_over(up: &Sink, size: Size) -> Option<term::Raw> {
+/// a connection to the server that has said hello
+fn connect() -> Result<Stream, i32> {
+    let mut stream = sock::connect().map_err(|e| {
+        fail(format!(
+            "no delishd in this user's desktop session ({}): {e}",
+            sock::path().display()
+        ))
+    })?;
+    let _ = stream.set_read_timeout(Some(HELLO_WITHIN));
+    let hello = msg::read(&mut stream).map_err(|e| fail(format!("delishd's hello: {e}")))?;
+    msg::check_hello(hello).map_err(fail)?;
+    let _ = stream.set_read_timeout(None);
+    Ok(stream)
+}
+
+/// the answer to a request: an error is said and ends the command
+fn ask(request: &Msg) -> Result<(Stream, Msg), i32> {
+    let mut stream = connect()?;
+    msg::write(&mut stream, request).map_err(fail)?;
+    match msg::read(&mut stream).map_err(fail)? {
+        Some(Msg::Error(why)) => Err(fail(why)),
+        Some(answer) => Ok((stream, answer)),
+        None => Err(fail("delishd closed the connection before answering")),
+    }
+}
+
+fn answer(request: &Msg) -> Result<Msg, i32> {
+    ask(request).map(|(_, a)| a)
+}
+
+fn unexpected(m: &Msg) -> i32 {
+    fail(format!(
+        "delishd answered with {m:?}, which this request does not take"
+    ))
+}
+
+fn open(request: Msg, escape: Option<u8>) -> i32 {
+    let (stream, first) = match ask(&request) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    let Msg::Attached {
+        sid,
+        name,
+        host,
+        key,
+        ..
+    } = first
+    else {
+        return unexpected(&first);
+    };
+    session(stream, sid, name, host, key, escape)
+}
+
+fn done(request: Msg) -> i32 {
+    match answer(&request) {
+        Ok(Msg::Done { lines, ok }) => {
+            for l in lines {
+                println!("{l}");
+            }
+            if ok { 0 } else { 1 }
+        }
+        Ok(m) => unexpected(&m),
+        Err(code) => code,
+    }
+}
+
+fn route(host: String) -> i32 {
+    match answer(&Msg::Route { host: host.clone() }) {
+        Ok(Msg::Routed { hops }) => {
+            print!("{}", format_route(&host, &hops));
+            0
+        }
+        Ok(m) => unexpected(&m),
+        Err(code) => code,
+    }
+}
+
+fn ping(host: String) -> i32 {
+    match answer(&Msg::Ping { host: host.clone() }) {
+        Ok(Msg::Routed { hops }) => match hops.last() {
+            Some((name, ms)) => {
+                println!("{name} answered in {ms} ms");
+                0
+            }
+            None => fail(format!("{host} is this machine")),
+        },
+        Ok(m) => unexpected(&m),
+        Err(code) => code,
+    }
+}
+
+/// whether this user's server is listening, and is this delish's version: 0 when it is, 1 with no server, 3 with
+/// another version, so a script can tell that a restart is due
+pub fn status() -> i32 {
+    let path = sock::path();
+    let mut stream = match sock::connect() {
+        Ok(s) => s,
+        Err(e) => {
+            println!("no delishd on {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    match msg::read(&mut stream) {
+        Ok(Some(Msg::Hello { version, .. })) if version == msg::VERSION => {
+            println!("delishd {version} is listening on {}", path.display());
+            0
+        }
+        Ok(Some(Msg::Hello { version, .. })) => {
+            println!(
+                "delishd {version} is listening on {}, and this delish is {}: {}",
+                path.display(),
+                msg::VERSION,
+                crate::upgrade::MOVE_HINT
+            );
+            3
+        }
+        _ => {
+            println!(
+                "a delishd this delish {} cannot read is listening on {}: {}",
+                msg::VERSION,
+                path.display(),
+                crate::upgrade::MOVE_HINT
+            );
+            3
+        }
+    }
+}
+
+fn route_hint(hops: &[(String, u32)]) -> &'static str {
+    if hops.len() == 1 { "  direct" } else { "" }
+}
+
+pub fn format_route(host: &str, hops: &[(String, u32)]) -> String {
+    if hops.is_empty() {
+        return format!("{host} is this machine\n");
+    }
+    hops.iter().fold(String::new(), |mut out, (name, ms)| {
+        let _ = writeln!(out, "{name}  {ms} ms{}", route_hint(hops));
+        out
+    })
+}
+
+// the list
+
+/// what a list needs to know about this machine and the clock
+pub struct Where<'a> {
+    /// every host in `hosts`, by its key
+    pub known: &'a [(String, Key)],
+    /// this machine's name, for an entry whose host is not in `hosts`
+    pub me: &'a str,
+    pub home: &'a str,
+    /// unix seconds
+    pub now: u64,
+}
+
+impl Where<'_> {
+    fn host(&self, key: &Key) -> &str {
+        self.known
+            .iter()
+            .find(|(_, k)| k == key)
+            .map_or(self.me, |(name, _)| name)
+    }
+
+    fn wanted(&self, host: &str, wanted: &[String]) -> bool {
+        wanted.is_empty()
+            || wanted
+                .iter()
+                .any(|w| w == host || (w == cli::THIS_MACHINE && host == self.me))
+    }
+
+    fn age(&self, e: &Entry) -> u64 {
+        self.now.saturating_sub(e.started)
+    }
+}
+
+/// `hosts` is `list`'s filter: no hosts, no filter
+pub fn filter(
+    entries: Vec<Entry>,
+    unreachable: Vec<(String, String)>,
+    hosts: &[String],
+    w: &Where,
+) -> (Vec<Entry>, Vec<(String, String)>) {
+    (
+        entries
+            .into_iter()
+            .filter(|e| w.wanted(w.host(&e.host), hosts))
+            .collect(),
+        unreachable
+            .into_iter()
+            .filter(|(h, _)| w.wanted(h, hosts))
+            .collect(),
+    )
+}
+
+/// `45s`, `10m`, `2h`, `1d`
+pub fn format_age(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
+/// the home directory as `~`, when the path is in it
+pub fn tilde(cwd: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    match cwd.strip_prefix(home) {
+        Some("") if !home.is_empty() => "~".into(),
+        Some(rest) if !home.is_empty() && rest.starts_with(['/', '\\']) => format!("~{rest}"),
+        _ => cwd.into(),
+    }
+}
+
+pub fn format_list(entries: &[Entry], unreachable: &[(String, String)], w: &Where) -> String {
+    let mut rows = vec![["NAME", "HOST", "COMMAND", "CWD", "AGE", "CLIENTS"].map(String::from)];
+    for e in entries {
+        let command = if e.pipes {
+            format!("{} (pipes)", e.command)
+        } else {
+            e.command.clone()
+        };
+        rows.push([
+            e.name.clone(),
+            w.host(&e.host).into(),
+            command,
+            tilde(&e.cwd, w.home),
+            format_age(w.age(e)),
+            e.clients.to_string(),
+        ]);
+    }
+    let widths: Vec<usize> = (0..5)
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0) + 2)
+        .collect();
+    let mut out = String::new();
+    for r in &rows {
+        for (cell, width) in r.iter().zip(&widths) {
+            let _ = write!(out, "{cell:<width$}");
+        }
+        out.push_str(&r[5]);
+        out.push('\n');
+    }
+    for (host, why) in unreachable {
+        let _ = writeln!(
+            out,
+            "{host:<0$}not reachable: {why}",
+            widths[0].max(host.chars().count() + 2)
+        );
+    }
+    out
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// one array: each session's name, host, command, cwd as it is there, age in seconds, clients and whether it is on
+/// pipes
+pub fn json(entries: &[Entry], w: &Where) -> String {
+    let objects: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"name\":{},\"host\":{},\"command\":{},\"cwd\":{},\"age\":{},\"clients\":{},\"pipes\":{}}}",
+                json_string(&e.name),
+                json_string(w.host(&e.host)),
+                json_string(&e.command),
+                json_string(&e.cwd),
+                w.age(e),
+                e.clients,
+                e.pipes
+            )
+        })
+        .collect();
+    format!("[{}]", objects.join(","))
+}
+
+fn list(hosts: &[String], as_json: bool) -> i32 {
+    let (entries, unreachable, here, names) = match answer(&Msg::List) {
+        Ok(Msg::Sessions {
+            entries,
+            unreachable,
+            here,
+            names,
+        }) => (entries, unreachable, here, names),
+        Ok(m) => return unexpected(&m),
+        Err(code) => return code,
+    };
+    // the hosts as this machine's delishd names them, whether or not they are in `hosts`
+    let known: Vec<(String, Key)> = names.into_iter().map(|(k, n)| (n, k)).collect();
+    let (me, home) = (here, sock::home().to_string_lossy().into_owned());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let w = Where {
+        known: &known,
+        me: &me,
+        home: &home,
+        now,
+    };
+    let (entries, unreachable) = filter(entries, unreachable, hosts, &w);
+    if as_json {
+        println!("{}", json(&entries, &w));
+        for (host, why) in &unreachable {
+            eprintln!("delish: {host} not reachable: {why}");
+        }
+    } else {
+        print!("{}", format_list(&entries, &unreachable, &w));
+    }
+    0
+}
+
+// a session's messages
+
+/// the input this client has sent, by offset, and the last of it kept until the session says it has it
+pub struct Outgoing {
+    sent: u64,
+    kept: VecDeque<u8>,
+}
+
+impl Outgoing {
+    pub fn new() -> Outgoing {
+        Outgoing {
+            sent: 0,
+            kept: VecDeque::new(),
+        }
+    }
+
+    /// the offset of the first byte kept
+    fn base(&self) -> u64 {
+        self.sent - self.kept.len() as u64
+    }
+
+    /// input to send: every byte is counted, and the last KEEP of them are kept
+    pub fn input(&mut self, data: &[u8]) -> Msg {
+        let offset = self.sent;
+        self.sent += data.len() as u64;
+        self.kept.extend(data);
+        if self.kept.len() > KEEP {
+            let cut = self.kept.len() - KEEP;
+            self.kept.drain(..cut);
+        }
+        Msg::Input {
+            offset,
+            data: data.to_vec(),
+        }
+    }
+
+    /// the session has all input before `input`
+    pub fn acked(&mut self, input: u64) {
+        let drop = input
+            .saturating_sub(self.base())
+            .min(self.kept.len() as u64);
+        self.kept.drain(..drop as usize);
+    }
+
+    /// the kept input from `from` on, at the offsets it had, for a session that has less than was sent
+    pub fn resend(&self, from: u64) -> Vec<Msg> {
+        let from = from.max(self.base());
+        let skip = (from - self.base()) as usize;
+        let bytes: Vec<u8> = self.kept.iter().skip(skip).copied().collect();
+        bytes
+            .chunks(64 << 10)
+            .enumerate()
+            .map(|(i, c)| Msg::Input {
+                offset: from + (i * (64 << 10)) as u64,
+                data: c.to_vec(),
+            })
+            .collect()
+    }
+
+    pub fn kept(&self) -> usize {
+        self.kept.len()
+    }
+}
+
+impl Default for Outgoing {
+    fn default() -> Self {
+        Outgoing::new()
+    }
+}
+
+/// what the loop does for a message
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    /// a line for the user, on stderr
+    Say(String),
+    /// the session has this much of the input
+    Acked(u64),
+    /// the stream is lost: resume
+    Lost,
+    /// the client ends with this code
+    Done(i32),
+}
+
+/// the session's messages as they arrive: the output this client has, so that a resume gets what it lacks and a
+/// repeat is not written twice, and when it is acknowledged
+pub struct Incoming {
+    name: String,
+    output: u64,
+    acked: u64,
+    unacked_since: Option<Instant>,
+}
+
+impl Incoming {
+    pub fn new(name: String) -> Incoming {
+        Incoming {
+            name,
+            output: 0,
+            acked: 0,
+            unacked_since: None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn output(&self) -> u64 {
+        self.output
+    }
+
+    pub fn handle(&mut self, m: Msg, now: Instant) -> Vec<Step> {
+        match m {
+            Msg::Output {
+                offset,
+                stderr,
+                data,
+            } => {
+                let skip = self.output.saturating_sub(offset).min(data.len() as u64) as usize;
+                self.output = self.output.max(offset + data.len() as u64);
+                if self.output > self.acked {
+                    self.unacked_since.get_or_insert(now);
+                }
+                match (&data[skip..], stderr) {
+                    ([], _) => vec![],
+                    (fresh, true) => vec![Step::Stderr(fresh.to_vec())],
+                    (fresh, false) => vec![Step::Stdout(fresh.to_vec())],
+                }
+            }
+            Msg::Redraw { offset, data } => {
+                self.output = offset;
+                self.acked = offset;
+                self.unacked_since = None;
+                vec![Step::Stdout(data)]
+            }
+            Msg::InputAck { input } => vec![Step::Acked(input)],
+            Msg::Exit { code } => vec![Step::Done(code)],
+            Msg::Closed { by } => vec![
+                Step::Say(format!("{} was closed by {by}", self.name)),
+                Step::Done(CLOSED),
+            ],
+            Msg::Detached { why } => vec![
+                Step::Say(format!("detached from {}: {why}", self.name)),
+                Step::Done(0),
+            ],
+            Msg::Renamed { name } => {
+                let say = format!("this session is now {name}");
+                self.name = name;
+                vec![Step::Say(say)]
+            }
+            Msg::Lost { .. } => vec![Step::Lost],
+            Msg::Error(why) => vec![Step::Say(format!("delish: {why}")), Step::Done(255)],
+            _ => vec![],
+        }
+    }
+
+    /// the acknowledgement to send now, if the output not yet acknowledged has come to ACK_BYTES, or has waited
+    /// ACK_AFTER
+    pub fn ack_due(&mut self, now: Instant) -> Option<Msg> {
+        let waited = self.unacked_since.is_some_and(|s| now >= s + ACK_AFTER);
+        if self.output > self.acked && (self.output - self.acked >= ACK_BYTES || waited) {
+            self.acked = self.output;
+            self.unacked_since = None;
+            return Some(Msg::OutputAck {
+                output: self.output,
+            });
+        }
+        None
+    }
+
+    /// when `ack_due` will be true for what has come so far
+    pub fn ack_by(&self) -> Option<Instant> {
+        self.unacked_since.map(|s| s + ACK_AFTER)
+    }
+
+    /// a resume tells the server what this client has, which acknowledges it
+    pub fn resumed(&mut self) {
+        self.acked = self.output;
+        self.unacked_since = None;
+    }
+}
+
+pub fn detached_from(name: &str) -> String {
+    format!("detached from {name}; delish attach {name} to return")
+}
+
+/// the escapes, one line each
+pub fn help(esc: u8) -> Vec<String> {
+    let e = esc as char;
+    vec![
+        "Escapes, right after Enter:".into(),
+        format!("{e}d  detach: the session keeps running, this client exits"),
+        format!("{e}.  close: the session ends for every client"),
+        format!("{e}s  this session's name, host and size"),
+        format!("{e}?  these escapes"),
+        format!("{e}{e}  a literal {e}"),
+    ]
+}
+
+// the session loop
+
+#[allow(clippy::large_enum_variant)]
+enum Event {
+    /// from the connection of this generation: a message, a clean end, or an error
+    Net(u64, io::Result<Option<Msg>>),
+    Keys(Vec<u8>),
+    KeysEnd,
+    Resized(Size),
+}
+
+fn read_loop(generation: u64, mut stream: Stream, tx: Sender<Event>) {
+    loop {
+        let m = msg::read(&mut stream);
+        let last = !matches!(m, Ok(Some(_)));
+        if tx.send(Event::Net(generation, m)).is_err() || last {
+            break;
+        }
+    }
+}
+
+struct Retry {
+    at: Instant,
+    wait: Duration,
+}
+
+enum Dial {
+    Up(Stream, u64),
+    Again,
+    Fatal(i32),
+}
+
+struct Live {
+    sid: Sid,
+    host: String,
+    /// the session's host, where a resume goes
+    key: Key,
+    size: Size,
+    out: Outgoing,
+    inc: Incoming,
+    keys: Option<Escaper>,
+    escape: Option<u8>,
+    raw: Option<term::Raw>,
+    /// the server's stream: none while the client waits to resume
+    conn: Option<Stream>,
+    generation: u64,
+    down: Option<Retry>,
+    eof: bool,
+    closing: bool,
+    pending: Arc<AtomicUsize>,
+    tx: Sender<Event>,
+}
+
+fn session(
+    stream: Stream,
+    sid: Sid,
+    name: String,
+    host: String,
+    key: Key,
+    escape: Option<u8>,
+) -> i32 {
     let tty = term::is_tty();
     let raw = if tty { term::Raw::enter() } else { None };
+    let size = term::size().unwrap_or(FALLBACK);
+    let (tx, rx) = mpsc::channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let mut live = Live {
+        sid,
+        host,
+        key,
+        size,
+        out: Outgoing::new(),
+        inc: Incoming::new(name),
+        keys: tty.then(|| Escaper::new(escape)),
+        escape,
+        raw,
+        conn: None,
+        generation: 0,
+        down: None,
+        eof: false,
+        closing: false,
+        pending: pending.clone(),
+        tx: tx.clone(),
+    };
+    live.connected(stream);
+    spawn_keys(tx.clone(), pending);
+    if tty {
+        spawn_resizes(tx, size);
+    }
+    loop {
+        let now = Instant::now();
+        let by = [live.inc.ack_by(), live.down.as_ref().map(|r| r.at)]
+            .into_iter()
+            .flatten()
+            .min();
+        let wait = by.map_or(ACK_AFTER, |t| t.saturating_duration_since(now));
+        let end = match rx.recv_timeout(wait) {
+            Ok(ev) => live.event(ev),
+            Err(_) => None,
+        };
+        if let Some(code) = end {
+            return code;
+        }
+        if live.down.as_ref().is_some_and(|r| Instant::now() >= r.at)
+            && let Some(code) = live.resume()
+        {
+            return code;
+        }
+        if let Some(ack) = live.inc.ack_due(Instant::now()) {
+            live.send(&ack);
+        }
+    }
+}
 
-    let keys = up.clone();
+fn spawn_keys(tx: Sender<Event>, pending: Arc<AtomicUsize>) {
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = [0u8; 4096];
         loop {
-            match stdin.read(&mut buf) {
+            while pending.load(Ordering::Relaxed) > PENDING {
+                thread::sleep(Duration::from_millis(2));
+            }
+            match io::Read::read(&mut stdin, &mut buf) {
                 Ok(0) | Err(_) => {
-                    if !tty {
-                        let _ = keys.lock().unwrap().send(proto::EOF, &[]);
-                    }
+                    let _ = tx.send(Event::KeysEnd);
                     break;
                 }
                 Ok(n) => {
-                    if keys.lock().unwrap().send(proto::INPUT, &buf[..n]).is_err() {
+                    pending.fetch_add(n, Ordering::Relaxed);
+                    if tx.send(Event::Keys(buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             }
         }
     });
+}
 
-    // a resize has no portable signal to wait on, so the size is looked at a few times a second
-    if tty {
-        let resizes = up.clone();
-        thread::spawn(move || {
-            let mut last = size;
-            loop {
-                thread::sleep(Duration::from_millis(250));
-                if let Some(now) = term::size()
-                    && now != last
-                {
-                    last = now;
-                    if resizes
-                        .lock()
-                        .unwrap()
-                        .send(proto::RESIZE, &now.encode())
-                        .is_err()
-                    {
-                        break;
+/// a resize has no portable signal to wait on, so the size is looked at a few times a second
+fn spawn_resizes(tx: Sender<Event>, mut last: Size) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(250));
+            if let Some(now) = term::size()
+                && now != last
+            {
+                last = now;
+                if tx.send(Event::Resized(now)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+impl Live {
+    /// a line on stderr, ended as the terminal needs: raw mode does not turn `\n` into a return
+    fn say(&self, line: &str) {
+        let nl = if self.raw.is_some() { "\r\n" } else { "\n" };
+        let mut e = io::stderr().lock();
+        let _ = write!(e, "{line}{nl}");
+        let _ = e.flush();
+    }
+
+    /// the terminal put back, then why this client ends
+    fn die(&mut self, why: impl std::fmt::Display) -> i32 {
+        self.raw = None;
+        fail(why)
+    }
+
+    fn connected(&mut self, stream: Stream) {
+        self.generation += 1;
+        if let Ok(reader) = stream.try_clone() {
+            let (g, tx) = (self.generation, self.tx.clone());
+            thread::spawn(move || read_loop(g, reader, tx));
+            self.conn = Some(stream);
+        }
+    }
+
+    /// a write that fails is not acted on: the stream's reader says it ended, after whatever the server sent before
+    /// it did, which may be the very message that ends this client
+    fn send(&mut self, m: &Msg) {
+        if let Some(conn) = self.conn.as_mut() {
+            let _ = msg::write(conn, m);
+        }
+    }
+
+    fn lose(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        self.generation += 1;
+        if self.down.is_none() {
+            self.say(&format!("reconnecting to {}…", self.host));
+        }
+        self.down = Some(Retry {
+            at: Instant::now() + RETRY.0,
+            wait: RETRY.0,
+        });
+    }
+
+    fn event(&mut self, ev: Event) -> Option<i32> {
+        match ev {
+            Event::Net(g, _) if g != self.generation => None,
+            Event::Net(_, Ok(Some(m))) => {
+                let steps = self.inc.handle(m, Instant::now());
+                self.apply(steps)
+            }
+            Event::Net(..) => {
+                self.lose();
+                None
+            }
+            Event::Resized(size) => {
+                self.size = size;
+                self.send(&Msg::Resize(size));
+                None
+            }
+            Event::Keys(bytes) => {
+                self.pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                self.keys(&bytes)
+            }
+            Event::KeysEnd => {
+                if self.keys.is_some() {
+                    return Some(self.detach());
+                }
+                self.eof = true;
+                self.send(&Msg::Eof);
+                None
+            }
+        }
+    }
+
+    fn apply(&mut self, steps: Vec<Step>) -> Option<i32> {
+        if steps.iter().any(|s| matches!(s, Step::Done(_))) {
+            self.raw = None;
+        }
+        for step in steps {
+            let wrote = match step {
+                Step::Stdout(d) => write_all(&mut io::stdout().lock(), &d),
+                Step::Stderr(d) => write_all(&mut io::stderr().lock(), &d),
+                Step::Say(s) => {
+                    self.say(&s);
+                    Ok(())
+                }
+                Step::Acked(n) => {
+                    self.out.acked(n);
+                    Ok(())
+                }
+                Step::Lost => {
+                    self.lose();
+                    Ok(())
+                }
+                Step::Done(code) => return Some(code),
+            };
+            if let Err(e) = wrote {
+                return Some(self.die(e));
+            }
+        }
+        None
+    }
+
+    fn keys(&mut self, bytes: &[u8]) -> Option<i32> {
+        if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
+            return Some(self.detach());
+        }
+        let Some(escaper) = self.keys.as_mut() else {
+            let m = self.out.input(bytes);
+            self.send(&m);
+            return None;
+        };
+        for action in escaper.feed(bytes) {
+            match action {
+                Action::Send(b) => {
+                    let m = self.out.input(&b);
+                    self.send(&m);
+                }
+                Action::Detach => return Some(self.detach()),
+                Action::Close => {
+                    self.closing = true;
+                    self.send(&Msg::CloseIt);
+                }
+                Action::Status => {
+                    let (n, h, s) = (self.inc.name(), &self.host, self.size);
+                    self.say(&format!("{n} on {h}, {}x{}", s.rows, s.cols));
+                }
+                Action::Help => {
+                    for l in help(self.escape.unwrap_or(b'~')) {
+                        self.say(&l);
                     }
                 }
             }
-        });
+        }
+        None
     }
-    raw
+
+    /// leave the session running, and say how to come back
+    fn detach(&mut self) -> i32 {
+        self.send(&Msg::DetachMe);
+        self.raw = None;
+        eprintln!("{}", detached_from(self.inc.name()));
+        0
+    }
+
+    /// one try at the server, which may be a new one: the same session, from the output this client has
+    fn dial(&self) -> Dial {
+        let Ok(mut s) = sock::connect() else {
+            return Dial::Again;
+        };
+        let _ = s.set_read_timeout(Some(HELLO_WITHIN));
+        match msg::read(&mut s) {
+            Ok(Some(hello @ Msg::Hello { .. })) => {
+                if let Err(e) = msg::check_hello(Some(hello)) {
+                    return Dial::Fatal(fail(e));
+                }
+            }
+            _ => return Dial::Again,
+        }
+        let request = Msg::Attach {
+            name: self.inc.name().to_string(),
+            host: None,
+            size: self.size,
+            create: None,
+            exclusive: false,
+            resume: Some(Resume {
+                sid: self.sid,
+                host: self.key,
+                output: self.inc.output(),
+            }),
+            client: cid(),
+        };
+        if msg::write(&mut s, &request).is_err() {
+            return Dial::Again;
+        }
+        match msg::read(&mut s) {
+            Ok(Some(Msg::Attached { input, .. })) => {
+                let _ = s.set_read_timeout(None);
+                Dial::Up(s, input)
+            }
+            Ok(Some(Msg::Error(why))) => Dial::Fatal(fail(why)),
+            _ => Dial::Again,
+        }
+    }
+
+    /// the retry that is due
+    fn resume(&mut self) -> Option<i32> {
+        match self.dial() {
+            Dial::Fatal(code) => {
+                self.raw = None;
+                Some(code)
+            }
+            Dial::Again => {
+                if let Some(r) = self.down.as_mut() {
+                    r.wait = (r.wait * 2).min(RETRY.1);
+                    r.at = Instant::now() + r.wait;
+                }
+                None
+            }
+            Dial::Up(stream, input) => {
+                self.connected(stream);
+                self.inc.resumed();
+                for m in self.out.resend(input) {
+                    self.send(&m);
+                }
+                if self.eof {
+                    self.send(&Msg::Eof);
+                }
+                if self.closing {
+                    self.send(&Msg::CloseIt);
+                }
+                self.down = None;
+                self.say("back");
+                None
+            }
+        }
+    }
+}
+
+/// the first wait before a retry, and the longest
+const RETRY: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(2));
+
+fn write_all(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    w.write_all(data)?;
+    w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(offset: u64, data: &str) -> Msg {
+        Msg::Input {
+            offset,
+            data: data.as_bytes().to_vec(),
+        }
+    }
+
+    fn output(offset: u64, data: &str) -> Msg {
+        Msg::Output {
+            offset,
+            stderr: false,
+            data: data.as_bytes().to_vec(),
+        }
+    }
+
+    fn stdout(data: &str) -> Step {
+        Step::Stdout(data.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn input_is_numbered_by_every_byte_sent() {
+        let mut o = Outgoing::new();
+        assert_eq!(o.input(b"ab"), input(0, "ab"));
+        assert_eq!(o.input(b"cde"), input(2, "cde"));
+        assert_eq!(o.input(b"f"), input(5, "f"));
+    }
+
+    #[test]
+    fn acknowledged_input_is_dropped_and_the_rest_resent_at_its_offsets() {
+        let mut o = Outgoing::new();
+        for s in ["ab", "cde", "f"] {
+            o.input(s.as_bytes());
+        }
+        o.acked(2);
+        assert_eq!(o.kept(), 4);
+        assert_eq!(o.resend(2), vec![input(2, "cdef")]);
+        assert_eq!(o.resend(4), vec![input(4, "ef")]);
+        assert_eq!(o.resend(6), vec![]);
+    }
+
+    #[test]
+    fn an_acknowledgement_past_what_was_sent_or_behind_what_was_dropped_changes_nothing_wrong() {
+        let mut o = Outgoing::new();
+        o.input(b"abc");
+        o.acked(1);
+        o.acked(0);
+        assert_eq!(o.resend(0), vec![input(1, "bc")]);
+        o.acked(99);
+        assert_eq!(o.kept(), 0);
+        assert_eq!(o.resend(0), vec![]);
+    }
+
+    #[test]
+    fn input_is_kept_to_the_last_four_megabytes_and_offsets_go_on_counting() {
+        let mut o = Outgoing::new();
+        let chunk = vec![7u8; 1 << 20];
+        for _ in 0..5 {
+            o.input(&chunk);
+        }
+        assert_eq!(o.kept(), KEEP);
+        let Msg::Input { offset, .. } = &o.resend(0)[0] else {
+            panic!()
+        };
+        assert_eq!(*offset, 1 << 20);
+        assert_eq!(o.input(b"x"), input(5 << 20, "x"));
+    }
+
+    #[test]
+    fn a_resend_is_cut_into_chunks_whose_offsets_add_up() {
+        let mut o = Outgoing::new();
+        o.input(&vec![1u8; 150 << 10]);
+        let msgs = o.resend(0);
+        assert_eq!(msgs.len(), 3);
+        let mut next = 0;
+        for m in msgs {
+            let Msg::Input { offset, data } = m else {
+                panic!()
+            };
+            assert_eq!(offset, next);
+            next += data.len() as u64;
+        }
+        assert_eq!(next, 150 << 10);
+    }
+
+    #[test]
+    fn output_is_written_where_it_came_from_and_counted() {
+        let mut i = Incoming::new("ramen".into());
+        let now = Instant::now();
+        assert_eq!(i.handle(output(0, "hello"), now), vec![stdout("hello")]);
+        let err = Msg::Output {
+            offset: 5,
+            stderr: true,
+            data: b"oops".to_vec(),
+        };
+        assert_eq!(i.handle(err, now), vec![Step::Stderr(b"oops".to_vec())]);
+        assert_eq!(i.output(), 9);
+    }
+
+    #[test]
+    fn output_already_had_is_skipped_whole_or_in_part() {
+        let mut i = Incoming::new("ramen".into());
+        let now = Instant::now();
+        i.handle(output(0, "hello"), now);
+        assert_eq!(i.handle(output(0, "hel"), now), vec![]);
+        assert_eq!(i.handle(output(0, "hello"), now), vec![]);
+        assert_eq!(i.handle(output(3, "lo world"), now), vec![stdout(" world")]);
+        assert_eq!(i.output(), 11);
+    }
+
+    #[test]
+    fn a_redraw_is_written_and_sets_the_count_to_its_offset() {
+        let mut i = Incoming::new("ramen".into());
+        let now = Instant::now();
+        i.handle(output(0, "hello"), now);
+        let redraw = Msg::Redraw {
+            offset: 1000,
+            data: b"screen".to_vec(),
+        };
+        assert_eq!(i.handle(redraw, now), vec![stdout("screen")]);
+        assert_eq!(i.output(), 1000);
+        assert_eq!(i.handle(output(1000, "x"), now), vec![stdout("x")]);
+    }
+
+    #[test]
+    fn output_is_acknowledged_after_a_second_with_some_unacknowledged() {
+        let mut i = Incoming::new("ramen".into());
+        let t = Instant::now();
+        assert_eq!(i.ack_due(t), None);
+        i.handle(output(0, "hello"), t);
+        assert_eq!(i.ack_due(t + Duration::from_millis(999)), None);
+        assert_eq!(i.ack_by(), Some(t + ACK_AFTER));
+        assert_eq!(i.ack_due(t + ACK_AFTER), Some(Msg::OutputAck { output: 5 }));
+        assert_eq!(i.ack_due(t + ACK_AFTER * 5), None);
+        assert_eq!(i.ack_by(), None);
+    }
+
+    #[test]
+    fn output_is_acknowledged_at_once_at_256_kb_unacknowledged() {
+        let mut i = Incoming::new("ramen".into());
+        let t = Instant::now();
+        let big = |offset, n| Msg::Output {
+            offset,
+            stderr: false,
+            data: vec![0; n],
+        };
+        i.handle(big(0, 200 << 10), t);
+        assert_eq!(i.ack_due(t), None);
+        i.handle(big(200 << 10, 60 << 10), t);
+        assert_eq!(i.ack_due(t), Some(Msg::OutputAck { output: 260 << 10 }));
+    }
+
+    #[test]
+    fn a_duplicate_is_not_unacknowledged_output() {
+        let mut i = Incoming::new("ramen".into());
+        let t = Instant::now();
+        i.handle(output(0, "hello"), t);
+        i.ack_due(t + ACK_AFTER);
+        i.handle(output(0, "hello"), t + ACK_AFTER);
+        assert_eq!(i.ack_by(), None);
+    }
+
+    #[test]
+    fn a_resume_counts_as_an_acknowledgement() {
+        let mut i = Incoming::new("ramen".into());
+        let t = Instant::now();
+        i.handle(output(0, "hello"), t);
+        i.resumed();
+        assert_eq!(i.ack_due(t + ACK_AFTER * 2), None);
+    }
+
+    #[test]
+    fn the_command_exiting_ends_the_client_with_its_code_and_no_words() {
+        let mut i = Incoming::new("ramen".into());
+        assert_eq!(
+            i.handle(Msg::Exit { code: 7 }, Instant::now()),
+            vec![Step::Done(7)]
+        );
+    }
+
+    #[test]
+    fn a_closed_session_says_by_whom_and_ends_with_129() {
+        let mut i = Incoming::new("ramen".into());
+        let closed = Msg::Closed { by: "metal".into() };
+        assert_eq!(
+            i.handle(closed, Instant::now()),
+            vec![
+                Step::Say("ramen was closed by metal".into()),
+                Step::Done(129)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_detached_client_says_why_and_ends_with_0() {
+        let mut i = Incoming::new("ramen".into());
+        let detached = Msg::Detached {
+            why: "attached with -d from metal".into(),
+        };
+        assert_eq!(
+            i.handle(detached, Instant::now()),
+            vec![
+                Step::Say("detached from ramen: attached with -d from metal".into()),
+                Step::Done(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_renamed_session_goes_on_under_its_new_name() {
+        let mut i = Incoming::new("gumbo".into());
+        let now = Instant::now();
+        let renamed = Msg::Renamed {
+            name: "gumbo-2".into(),
+        };
+        assert_eq!(
+            i.handle(renamed, now),
+            vec![Step::Say("this session is now gumbo-2".into())]
+        );
+        assert_eq!(i.name(), "gumbo-2");
+        let closed = Msg::Closed { by: "metal".into() };
+        assert_eq!(
+            i.handle(closed, now)[0],
+            Step::Say("gumbo-2 was closed by metal".into())
+        );
+    }
+
+    #[test]
+    fn a_lost_stream_is_a_step_to_resume_and_an_error_ends_with_255() {
+        let mut i = Incoming::new("ramen".into());
+        let now = Instant::now();
+        assert_eq!(
+            i.handle(Msg::Lost { why: "x".into() }, now),
+            vec![Step::Lost]
+        );
+        assert_eq!(
+            i.handle(Msg::Error("no such session".into()), now),
+            vec![Step::Say("delish: no such session".into()), Step::Done(255)]
+        );
+    }
+
+    #[test]
+    fn an_input_acknowledgement_is_a_step_and_other_messages_are_ignored() {
+        let mut i = Incoming::new("ramen".into());
+        let now = Instant::now();
+        assert_eq!(
+            i.handle(Msg::InputAck { input: 9 }, now),
+            vec![Step::Acked(9)]
+        );
+        assert_eq!(i.handle(Msg::Eof, now), vec![]);
+    }
+
+    #[test]
+    fn ages_are_seconds_minutes_hours_and_days() {
+        for (secs, age) in [
+            (0, "0s"),
+            (45, "45s"),
+            (59, "59s"),
+            (60, "1m"),
+            (600, "10m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (7200, "2h"),
+            (86399, "23h"),
+            (86400, "1d"),
+            (200_000, "2d"),
+        ] {
+            assert_eq!(format_age(secs), age, "{secs}");
+        }
+    }
+
+    #[test]
+    fn a_path_in_the_home_directory_is_shortened_to_a_tilde() {
+        assert_eq!(tilde("/home/m", "/home/m"), "~");
+        assert_eq!(tilde("/home/m/code", "/home/m"), "~/code");
+        assert_eq!(tilde("/home/m/code", "/home/m/"), "~/code");
+        assert_eq!(tilde("C:\\Users\\m\\x", "C:\\Users\\m"), "~\\x");
+        assert_eq!(tilde("/home/mike", "/home/m"), "/home/mike");
+        assert_eq!(tilde("/srv/x", "/home/m"), "/srv/x");
+        assert_eq!(tilde("/srv/x", ""), "/srv/x");
+    }
+
+    fn entry(name: &str, host: u8, command: &str, cwd: &str, started: u64, clients: u32) -> Entry {
+        Entry {
+            sid: [0; 16],
+            name: name.into(),
+            host: [host; 32],
+            command: command.into(),
+            cwd: cwd.into(),
+            started,
+            clients,
+            pipes: false,
+        }
+    }
+
+    const NOW: u64 = 1_000_000;
+
+    fn known() -> Vec<(String, Key)> {
+        vec![("stone".into(), [1; 32]), ("glass".into(), [2; 32])]
+    }
+
+    fn w(known: &[(String, Key)]) -> Where<'_> {
+        Where {
+            known,
+            me: "metal",
+            home: "/home/m",
+            now: NOW,
+        }
+    }
+
+    fn sessions() -> Vec<Entry> {
+        let mut taco = entry("taco", 9, "cargo test", "/home/m/x", NOW - 60, 1);
+        taco.pipes = true;
+        vec![
+            entry(
+                "main",
+                1,
+                "zellij attach -c main",
+                "/home/m/code",
+                NOW - 7200,
+                2,
+            ),
+            entry("ramen", 1, "zsh -l", "/home/m", NOW - 600, 0),
+            entry("gumbo", 2, "pwsh", "C:\\Users\\m", NOW - 86400, 1),
+            taco,
+        ]
+    }
+
+    #[test]
+    fn the_list_is_a_table_of_name_host_command_cwd_age_and_clients() {
+        let k = known();
+        let unreachable = vec![("acrylic".to_string(), "no route".to_string())];
+        let got = format_list(&sessions(), &unreachable, &w(&k));
+        let want = "\
+NAME   HOST   COMMAND                CWD         AGE  CLIENTS
+main   stone  zellij attach -c main  ~/code      2h   2
+ramen  stone  zsh -l                 ~           10m  0
+gumbo  glass  pwsh                   C:\\Users\\m  1d   1
+taco   metal  cargo test (pipes)     ~/x         1m   1
+acrylic  not reachable: no route
+";
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_host_not_in_hosts_is_this_machine() {
+        let k = known();
+        let list = format_list(&sessions()[3..], &[], &w(&k));
+        assert!(list.lines().nth(1).unwrap().contains("metal"), "{list}");
+    }
+
+    #[test]
+    fn an_empty_list_is_its_header() {
+        let k = known();
+        assert_eq!(
+            format_list(&[], &[], &w(&k)),
+            "NAME  HOST  COMMAND  CWD  AGE  CLIENTS\n"
+        );
+    }
+
+    #[test]
+    fn a_session_in_the_future_is_new() {
+        let k = known();
+        let e = entry("a", 1, "x", "/", NOW + 5, 0);
+        assert!(format_list(&[e], &[], &w(&k)).contains("0s"));
+    }
+
+    #[test]
+    fn the_list_is_filtered_by_host_names_and_a_dot_is_this_machine() {
+        let k = known();
+        let unreachable = vec![
+            ("acrylic".to_string(), "no route".to_string()),
+            ("glass".to_string(), "down".to_string()),
+        ];
+        let names = |hosts: &[&str]| {
+            let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+            let (e, u) = filter(sessions(), unreachable.clone(), &hosts, &w(&k));
+            (
+                e.into_iter().map(|e| e.name).collect::<Vec<_>>(),
+                u.into_iter().map(|u| u.0).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(names(&[]).0.len(), 4);
+        assert_eq!(names(&[]).1.len(), 2);
+        assert_eq!(
+            names(&["glass"]),
+            (vec!["gumbo".into()], vec!["glass".into()])
+        );
+        assert_eq!(names(&["."]), (vec!["taco".into()], vec![]));
+        assert_eq!(names(&["stone", "."]).0, ["main", "ramen", "taco"]);
+        assert_eq!(names(&["acrylic"]), (vec![], vec!["acrylic".into()]));
+    }
+
+    #[test]
+    fn json_is_one_array_of_objects_with_the_cwd_as_it_is_and_the_age_in_seconds() {
+        let k = known();
+        let got = json(&sessions()[1..2], &w(&k));
+        assert_eq!(
+            got,
+            r#"[{"name":"ramen","host":"stone","command":"zsh -l","cwd":"/home/m","age":600,"clients":0,"pipes":false}]"#
+        );
+        assert_eq!(json(&[], &w(&k)), "[]");
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(
+            json_string("a\"b\\c\nd\te\r\u{1}é"),
+            "\"a\\\"b\\\\c\\nd\\te\\r\\u0001é\""
+        );
+        let k = known();
+        let e = entry("a", 1, "echo \"hi\"", "C:\\x", NOW, 0);
+        let got = json(&[e], &w(&k));
+        assert!(got.contains(r#""command":"echo \"hi\"""#), "{got}");
+        assert!(got.contains(r#""cwd":"C:\\x""#), "{got}");
+    }
+
+    #[test]
+    fn a_route_is_each_hop_with_its_round_trip_and_one_hop_is_direct() {
+        let hops = vec![("metal".to_string(), 3), ("felt".to_string(), 12)];
+        assert_eq!(format_route("felt", &hops), "metal  3 ms\nfelt  12 ms\n");
+        assert_eq!(format_route("metal", &hops[..1]), "metal  3 ms  direct\n");
+        assert_eq!(format_route("x", &[]), "x is this machine\n");
+    }
+
+    #[test]
+    fn the_escapes_table_names_the_escape_character_in_use() {
+        let h = help(b'^');
+        assert!(h[1].starts_with("^d"));
+        assert!(h.iter().any(|l| l.starts_with("^^  a literal ^")));
+        assert_eq!(help(b'~').len(), 6);
+    }
+
+    #[test]
+    fn a_detach_says_how_to_come_back() {
+        assert_eq!(
+            detached_from("ramen"),
+            "detached from ramen; delish attach ramen to return"
+        );
+    }
 }
