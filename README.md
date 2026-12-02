@@ -309,16 +309,29 @@ always means one session.
 
 A name is free the moment its session is gone: closed, or its command exited with no client to hear it.
 
-### Output, redraw and size
+### Screen, size and scrollback
 
-- A session's output goes to every attached client, and its input comes from any of them, each client's counted apart
-  (by an id the client makes), so two typing at once never take each other's keys for their own.
-- Its screen is kept by a [vt100](https://crates.io/crates/vt100) parser fed every byte of output. A client that
-  attaches gets the screen as it is (not the scrollback) and the modes the program set (alternate screen, cursor, input
-  modes), then live output.
+A session on a pty is drawn, as zellij and tmux draw theirs: delish keeps its screen and scrollback, and each client's
+terminal shows them, the same in every terminal at every size.
+
+- Its screen is kept by a [vt100](https://crates.io/crates/vt100) parser fed every byte of output, with 10,000 lines of
+  scrollback. Every client is drawn that screen, each row placed where it belongs: first all of it, then the rows that
+  changed. Nothing leans on a terminal wrapping or scrolling at the session's width, so text is cell for cell the same
+  in every terminal.
+- Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger terminal
+  shows the session in its top left corner. `attach -d` detaches the others first, so the size is this one's.
+- While attached, the client's terminal is on its alternate screen: what it showed before comes back when the client
+  detaches or exits, and the session's output is not in the terminal's own scrollback, which delish's takes the place
+  of.
+- Each client scrolls on its own: the mouse wheel 3 lines at a time, Shift+PageUp and Shift+PageDown a page. A marker in
+  the top right corner says how far back the view is; output that comes meanwhile leaves the view where it is, and
+  typing brings it back to the live screen.
+- The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
+  encoding it asked for. Otherwise a drag with the left button selects text, shown reversed in that client's terminal,
+  and letting go puts it on the clipboard of the machine the terminal runs on (OSC 52, which ghostty, Windows Terminal,
+  iTerm2 and kitty take), over any number of hops.
+- A session on pipes is not drawn: its output is byte for byte, as above.
 - A 4 MB window of output is kept, numbered by offset, and each client acknowledges what it has.
-- Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger client sees
-  the screen in its top left corner. `attach -d` detaches the others first, so the size is this one's.
 - With no client attached, a session on a pty keeps running; its output keeps the screen current and is otherwise
   dropped past the window, so it never pauses.
 - When the command exits, every client gets its exit code, and the terminal is closed after at most two seconds, as sshd
@@ -330,10 +343,10 @@ A name is free the moment its session is gone: closed, or its command exited wit
 A client's stream can die and leave the client: a network down past QUIC's timeout, a machine asleep, a hop gone, this
 machine's `delishd` restarted. The client keeps its session's id, its host's key and the offset of the last output it
 had, and reattaches through its own `delishd` with them, straight to that host, whether or not the directory still lists
-it: first after a quarter of a second, then doubling to every 2 seconds, for as long as it runs. If the gap is still in
-the session's window, it gets exactly what it missed; past it, a redraw, as a new client gets. Its own input not yet
-acknowledged (the last 4 MB of it is kept) is sent again, from the offset the session says it has. A session on pipes
-never redraws: past its window it ends with why.
+it: first after a quarter of a second, then doubling to every 2 seconds, for as long as it runs. A session on a pty
+draws it the screen as it is, as it does a new client; one on pipes sends exactly the output it missed, if that is still
+in its window. Its own input not yet acknowledged (the last 4 MB of it is kept) is sent again, from the offset the
+session says it has. A session on pipes never redraws: past its window it ends with why.
 
 While the host cannot be reached, the client keeps trying: a machine that slept for hours takes its sessions back when
 it wakes. Only the host saying the session is gone (closed, or its command exited) ends the client, with why, `255`.

@@ -9,11 +9,11 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/7";
+pub const ALPN: &[u8] = b"delish/8";
 
 const MAX_MESSAGE: u32 = 16 << 20;
 
@@ -191,6 +191,15 @@ pub enum Msg {
     Eof,
     OutputAck {
         output: u64,
+    },
+    /// this client's view `lines` further back into the session's scrollback (toward the live screen, negative)
+    Scroll {
+        lines: i32,
+    },
+    /// mouse events from this client's terminal, as it reports them (SGR): to the program when it asked for the
+    /// mouse, else the wheel scrolls
+    Mouse {
+        data: Vec<u8>,
     },
     DetachMe,
     CloseIt,

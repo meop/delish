@@ -575,6 +575,8 @@ impl Server {
                 Ok(Some(Msg::Resize(size))) => control.resize(size),
                 Ok(Some(Msg::Eof)) => control.eof(),
                 Ok(Some(Msg::OutputAck { output })) => control.ack(output),
+                Ok(Some(Msg::Scroll { lines })) => control.scroll(lines),
+                Ok(Some(Msg::Mouse { data })) => control.mouse(&data),
                 Ok(Some(Msg::DetachMe)) => {
                     leave.store(true, std::sync::atomic::Ordering::SeqCst);
                     control.wake();

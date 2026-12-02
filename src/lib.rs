@@ -6,6 +6,7 @@ pub mod cli;
 pub mod client;
 pub mod cmdline;
 pub mod directory;
+pub mod draw;
 pub mod escape;
 pub mod hub;
 pub mod keys;

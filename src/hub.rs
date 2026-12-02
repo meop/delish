@@ -86,7 +86,9 @@ impl Hub {
                 log: VecDeque::new(),
                 end: 0,
                 acked: 0,
-                parser: (!pipes).then(|| vt100::Parser::new(nz(size.rows), nz(size.cols), 0)),
+                parser: (!pipes).then(|| {
+                    vt100::Parser::new(nz(size.rows), nz(size.cols), crate::draw::SCROLLBACK)
+                }),
                 clients: Vec::new(),
                 next_id: 0,
                 size,
@@ -181,10 +183,18 @@ struct ClientState {
     /// the message that ends this client: it no longer counts as attached
     gone: Option<Msg>,
     woken: bool,
-    /// the screen this client was last drawn, while its terminal is another size than the session's: it gets the
-    /// screen, drawn where each cell belongs, not the raw output, which wraps and moves the cursor for the session's
-    /// width alone
-    drawn: Option<vt100::Screen>,
+    /// what this client's terminal was last drawn: a client of a session on a pty is drawn the screen, every row where
+    /// it belongs, whatever its terminal's size
+    frame: Option<crate::draw::Frame>,
+    /// how far back into the scrollback this client looks (0: the live screen), and how long the scrollback was when
+    /// it was drawn: a view scrolled back stays on the same lines as more come
+    back: usize,
+    seen: usize,
+    /// its view changed (it scrolled or selected) and is drawn again
+    dirty: bool,
+    /// text it is selecting with the mouse, and whether the left button is still down
+    selection: Option<crate::draw::Selection>,
+    selecting: bool,
 }
 
 struct State {
@@ -377,7 +387,12 @@ impl Shared {
             ctl: VecDeque::new(),
             gone: None,
             woken: false,
-            drawn: None,
+            frame: None,
+            back: 0,
+            seen: 0,
+            dirty: false,
+            selection: None,
+            selecting: false,
         });
         self.changed(&mut s);
         drop(s);
@@ -550,6 +565,11 @@ impl Shared {
             && size != s.size
         {
             s.size = size;
+            // every client is drawn the new size at once, whether or not the program prints after it
+            for c in &mut s.clients {
+                c.redraw = true;
+            }
+            self.cv.notify_all();
             if let Some(parser) = &mut s.parser {
                 parser.set_size(nz(size.rows), nz(size.cols));
             }
@@ -600,8 +620,111 @@ impl Shared {
         let mut s = self.state.lock().unwrap();
         if let Some(c) = s.clients.iter_mut().find(|c| c.id == id) {
             c.size = clean(size);
+            // its terminal may have rewrapped what it showed: all of it is drawn again
+            c.redraw = true;
             self.changed(&mut s);
+            self.cv.notify_all();
         }
+    }
+
+    /// a client's view `lines` further back into the scrollback (fewer, toward the live screen, when negative)
+    fn scroll(&self, id: u64, lines: i32) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(c) = s.clients.iter_mut().find(|c| c.id == id) {
+            c.back = c.back.saturating_add_signed(lines as isize);
+            c.selection = None;
+            c.dirty = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// a client typed: its view goes back to the live screen
+    fn unscroll(&self, id: u64) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(c) = s
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id && (c.back > 0 || c.selection.is_some()))
+        {
+            c.back = 0;
+            c.selection = None;
+            c.dirty = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// the mouse in a client's terminal: to the program when it asked for the mouse, else the wheel scrolls
+    fn mouse(&self, id: u64, data: &[u8]) {
+        let (mode, encoding, rows, cols) = {
+            let s = self.state.lock().unwrap();
+            let Some(parser) = s.parser.as_ref() else {
+                return;
+            };
+            let screen = parser.screen();
+            (
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+                s.size.rows,
+                s.size.cols,
+            )
+        };
+        for m in crate::draw::mice(data) {
+            if mode != vt100::MouseProtocolMode::None {
+                if m.col <= cols
+                    && m.row <= rows
+                    && let Some(bytes) = crate::draw::for_program(&m, mode, encoding)
+                    && let Some(session) = self.session.get()
+                {
+                    session.input(&bytes);
+                }
+            } else if let Some(up) = m.wheel() {
+                let lines = crate::draw::WHEEL as i32;
+                self.scroll(id, if up { lines } else { -lines });
+            } else if m.left() {
+                self.select(id, &m, rows, cols);
+            }
+        }
+    }
+
+    /// the left button with no program asking for the mouse: pressed starts a selection, dragged extends it, let go
+    /// puts its text on the client's clipboard; a click without a drag clears it
+    fn select(&self, id: u64, m: &crate::draw::Mouse, rows: u16, cols: u16) {
+        let mut s = self.state.lock().unwrap();
+        let State {
+            parser, clients, ..
+        } = &mut *s;
+        let (Some(parser), Some(c)) = (parser.as_mut(), clients.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        let at = m.cell(rows, cols);
+        match (m.press, m.dragging()) {
+            (true, false) => {
+                c.selection = Some(crate::draw::Selection { from: at, to: at });
+                c.selecting = true;
+            }
+            (true, true) if c.selecting => {
+                if let Some(sel) = &mut c.selection {
+                    sel.to = at;
+                }
+            }
+            (false, _) if c.selecting => {
+                c.selecting = false;
+                match c.selection {
+                    Some(sel) if sel.from != sel.to => {
+                        let text = crate::draw::selected(parser, c.back, sel);
+                        c.ctl.push_back(Msg::Redraw {
+                            offset: c.next,
+                            data: crate::draw::clipboard(&text),
+                        });
+                    }
+                    _ => c.selection = None,
+                }
+            }
+            _ => return,
+        }
+        c.dirty = true;
+        self.cv.notify_all();
     }
 
     fn wake(&self, id: u64) {
@@ -658,7 +781,18 @@ impl Waker {
 
     /// what the client's stream reader does while its writer waits in `next`: the same as [`Client`]'s
     pub fn input(&self, offset: u64, data: &[u8]) -> u64 {
+        if !data.is_empty() {
+            self.shared.unscroll(self.id);
+        }
         self.shared.input(&self.cid, offset, data)
+    }
+
+    pub fn scroll(&self, lines: i32) {
+        self.shared.scroll(self.id, lines);
+    }
+
+    pub fn mouse(&self, data: &[u8]) {
+        self.shared.mouse(self.id, data);
     }
 
     pub fn resize(&self, size: Size) {
@@ -700,50 +834,42 @@ impl Client {
             if let Some(m) = s.clients[i].gone.take() {
                 return Some(self.finish(s, m));
             }
-            // a terminal of another size is drawn the screen; one of the session's size gets its output as it is,
-            // after one redraw when it changes from the one to the other
-            let sized = s.clients[i].size == s.size;
-            if let Some(parser) = s.parser.as_ref().filter(|_| !sized) {
-                let end = s.end;
-                let screen = parser.screen().clone();
+            if s.parser.is_some() {
                 let settled = s.settled();
-                let c = &mut s.clients[i];
-                let data = match &c.drawn {
-                    Some(prev) if prev.size() == screen.size() => {
-                        if c.next >= end {
-                            if settled {
-                                let code = s.exit.unwrap_or(255);
-                                return Some(self.finish(s, Msg::Exit { code }));
-                            }
-                            s = sh.cv.wait(s).unwrap();
-                            continue;
-                        }
-                        if prev.alternate_screen() == screen.alternate_screen() {
-                            draw_diff(&screen, prev)
-                        } else {
-                            draw(&screen)
-                        }
+                let State {
+                    parser,
+                    clients,
+                    end,
+                    exit,
+                    ..
+                } = &mut *s;
+                let (parser, c, end) = (
+                    parser.as_mut().expect("a pty session"),
+                    &mut clients[i],
+                    *end,
+                );
+                if c.frame.is_some() && c.next >= end && !c.dirty && !c.redraw {
+                    if settled {
+                        let code = exit.unwrap_or(255);
+                        return Some(self.finish(s, Msg::Exit { code }));
                     }
-                    _ => draw(&screen),
+                    s = sh.cv.wait(s).unwrap();
+                    continue;
+                }
+                let total = parser.screen().scrollback_len();
+                if c.back > 0 {
+                    c.back += total.saturating_sub(c.seen);
+                }
+                let (f, back) = crate::draw::frame(parser, c.back, c.selection);
+                let data = match (&c.frame, c.redraw) {
+                    (Some(prev), false) => crate::draw::diff(&f, prev),
+                    _ => crate::draw::full(&f),
                 };
-                c.drawn = Some(screen);
-                c.redraw = false;
-                c.next = end;
+                (c.frame, c.back, c.seen, c.next, c.dirty, c.redraw) =
+                    (Some(f), back, total, end, false, false);
                 if data.is_empty() {
                     continue;
                 }
-                return Some(Msg::Redraw { offset: end, data });
-            }
-            if sized && s.clients[i].drawn.take().is_some() {
-                s.clients[i].redraw = true;
-                continue;
-            }
-            if s.clients[i].redraw {
-                let end = s.end;
-                let data = s.parser.as_ref().map(redraw).unwrap_or_default();
-                let c = &mut s.clients[i];
-                c.redraw = false;
-                c.next = end;
                 return Some(Msg::Redraw { offset: end, data });
             }
             let mut next = s.clients[i].next;
@@ -788,7 +914,18 @@ impl Client {
 
     /// the session's input offset after the bytes of `data` from `offset` on that it did not have are applied
     pub fn input(&self, offset: u64, data: &[u8]) -> u64 {
+        if !data.is_empty() {
+            self.shared.unscroll(self.id);
+        }
         self.shared.input(&self.cid, offset, data)
+    }
+
+    pub fn scroll(&self, lines: i32) {
+        self.shared.scroll(self.id, lines);
+    }
+
+    pub fn mouse(&self, data: &[u8]) {
+        self.shared.mouse(self.id, data);
     }
 
     pub fn resize(&self, size: Size) {
@@ -847,57 +984,6 @@ impl Drop for Client {
 }
 
 /// what a terminal needs to show the screen as it is: the screen it is on, then its contents, cursor and input modes
-fn redraw(parser: &vt100::Parser) -> Vec<u8> {
-    let screen = parser.screen();
-    let mut out = String::from(if screen.alternate_screen() {
-        "\x1b[?1049h"
-    } else {
-        "\x1b[?1049l"
-    });
-    out.push_str(&screen.state_formatted());
-    out.into_bytes()
-}
-
-/// the screen for a terminal of another size than the session's: cleared, then each row placed where it belongs, so
-/// nothing leans on the terminal wrapping at the session's width; the cursor and input modes after
-fn draw(screen: &vt100::Screen) -> Vec<u8> {
-    let mut out = String::from(if screen.alternate_screen() {
-        "\x1b[?1049h"
-    } else {
-        "\x1b[?1049l"
-    });
-    out.push_str("\x1b[m\x1b[H\x1b[2J");
-    let (_, cols) = screen.size();
-    for (r, row) in screen.rows_formatted(0, cols.get()).enumerate() {
-        out.push_str(&format!("\x1b[{};1H\x1b[m", r + 1));
-        out.push_str(&row);
-    }
-    out.push_str(&screen.input_mode_formatted());
-    out.push_str(&screen.cursor_state_formatted());
-    out.push_str(&screen.attributes_formatted());
-    out.into_bytes()
-}
-
-/// the rows that changed since `prev`, each placed where it belongs; the cursor and input modes after
-fn draw_diff(screen: &vt100::Screen, prev: &vt100::Screen) -> Vec<u8> {
-    let mut out = String::new();
-    let (_, cols) = screen.size();
-    for (r, row) in screen.rows_diff(prev, 0, cols.get()).enumerate() {
-        if !row.is_empty() {
-            out.push_str(&format!("\x1b[{};1H\x1b[m", r + 1));
-            out.push_str(&row);
-        }
-    }
-    out.push_str(&screen.input_mode_diff(prev));
-    let moved = screen.cursor_position() != prev.cursor_position()
-        || screen.hide_cursor() != prev.hide_cursor();
-    if !out.is_empty() || moved {
-        out.push_str(&screen.cursor_state_formatted());
-        out.push_str(&screen.attributes_formatted());
-    }
-    out.into_bytes()
-}
-
 fn nz(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
@@ -1071,6 +1157,43 @@ mod tests {
         t
     }
 
+    /// a terminal of `size` that has shown nothing yet
+    fn term(size: Size) -> vt100::Parser {
+        vt100::Parser::new(nz(size.rows), nz(size.cols), 0)
+    }
+
+    /// the rows of a terminal's screen, each as the text it shows
+    fn rows(t: &vt100::Parser) -> Vec<String> {
+        let (_, cols) = t.screen().size();
+        t.screen().rows(0, cols.into()).collect()
+    }
+
+    /// the client's messages, each drawn on `t`, up to the one after which `t` shows `needle`
+    fn until_shows(c: &mut Client, t: &mut vt100::Parser, needle: &str) -> Vec<Msg> {
+        watchdog(c);
+        let mut seen = Vec::new();
+        while !t.screen().contents().contains(needle) {
+            let Some(m) = c.next() else {
+                panic!(
+                    "the stream ended without {needle:?} on screen: {seen:?}\n{}",
+                    t.screen().contents()
+                );
+            };
+            t.process(data(&m));
+            seen.push(m);
+        }
+        seen
+    }
+
+    /// the client's next message, which must be a redraw, drawn on `t`
+    fn redraw(c: &mut Client, t: &mut vt100::Parser) {
+        watchdog(c);
+        let Some(m @ Msg::Redraw { .. }) = c.next() else {
+            panic!("no redraw");
+        };
+        t.process(data(&m));
+    }
+
     #[test]
     fn a_larger_terminal_shows_the_screen_cell_for_cell_as_the_session_wraps_it() {
         let h = hub();
@@ -1125,36 +1248,67 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_that_becomes_the_sessions_size_gets_its_output_as_it_is_again() {
+    fn a_client_whose_terminal_changes_size_is_drawn_again_at_the_new_size() {
         let h = hub();
         let s = h
             .open(
                 "a".into(),
-                gated("read x; printf 'first'; read y; printf 'second'; read z; printf 'third'; read w"),
+                gated("printf first; read x; printf second; read y"),
             )
             .unwrap();
-        let big_size = Size {
+        let mut c = attach(&s);
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "R");
+        c.input(0, b"\n");
+        until_shows(&mut c, &mut t, "first");
+        let small = Size { rows: 10, cols: 40 };
+        c.resize(small);
+        assert_eq!(s.size(), small);
+        c.input(1, b"\n");
+        let mut t = term(small);
+        let msgs = until_shows(&mut c, &mut t, "second");
+        assert!(
+            data(&msgs[0]).starts_with(b"\x1b[m\x1b[H\x1b[2J"),
+            "{msgs:?}"
+        );
+        assert_eq!(rows(&t).len(), 10);
+        assert_eq!(rows(&t)[0], "Rfirstsecond");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_client_of_a_larger_terminal_sees_the_sessions_box_and_nothing_around_it() {
+        let h = hub();
+        let line = "a".repeat(100);
+        let s = h
+            .open(
+                "a".into(),
+                gated(&format!(
+                    "printf '\\033[1;31m{line}\\033[mZ\\r\\nbelow'; read x"
+                )),
+            )
+            .unwrap();
+        let big = Size {
             rows: 30,
             cols: 120,
         };
-        let mut small = attach(&s);
-        let mut big = s.attach(big_size, None, false).unwrap();
-        ready(&mut small);
+        let small = attach(&s);
+        let mut c = s.attach(big, None, false).unwrap();
+        let mut t = term(big);
+        until_shows(&mut c, &mut t, "R");
         small.input(0, b"\n");
-        small.input(1, b"\n");
-        until_has(&mut big, b"first");
-        small.detach();
-        until("the session to take the larger size", || {
-            s.size() == big_size
-        });
-        big.input(0, b"\n");
-        until_has(&mut big, b"second");
-        big.input(1, b"\n");
-        let last = until_has(&mut big, b"third");
-        assert!(
-            last.iter().all(|m| matches!(m, Msg::Output { .. })),
-            "once its size is the session's, its output comes as it is: {last:?}"
-        );
+        until_shows(&mut c, &mut t, "below");
+        assert_eq!(s.size(), SMALL);
+        let session: Vec<String> = {
+            let st = s.state.lock().unwrap();
+            let screen = st.parser.as_ref().unwrap().screen();
+            screen.rows(0, 80).collect()
+        };
+        let have = rows(&t);
+        assert_eq!(have[..24], session[..]);
+        assert!(have[24..].iter().all(String::is_empty), "{have:?}");
+        assert_eq!(have[1], "a".repeat(21) + "Z");
+        assert_eq!(have[2], "below");
         s.close("test");
     }
 
@@ -1236,33 +1390,37 @@ mod tests {
     }
 
     #[test]
-    fn a_client_past_the_log_gets_a_redraw_and_continues_live() {
+    fn a_client_that_attaches_after_more_output_than_the_log_keeps_gets_the_latest_screen() {
         let h = small_hub(64 << 10);
         let s = h
             .open(
                 "a".into(),
-                gated("head -c 500000 /dev/zero; read h; printf F"),
+                spawn(
+                    &[
+                        "sh",
+                        "-c",
+                        "stty -echo; seq 1 30000; printf END; read h; printf F",
+                    ],
+                    false,
+                ),
             )
             .unwrap();
         let mut a = attach(&s);
-        ready(&mut a);
-        a.input(0, b"\n");
-        until("the whole output", || s.window().1 == 500_001);
+        until_shows(&mut a, &mut term(SMALL), "END");
+        assert!(s.window().0 > 0);
         let mut b = s.attach(SMALL, Some(0), false).unwrap();
-        let Some(Msg::Redraw { offset, .. }) = b.next() else {
+        let mut t = term(SMALL);
+        let Some(m @ Msg::Redraw { offset, .. }) = b.next() else {
             panic!("no redraw first");
         };
-        assert_eq!(offset, 500_001);
+        t.process(data(&m));
+        assert_eq!(offset, s.window().1);
+        let rows = rows(&t);
+        assert_eq!(rows[22], "30000");
+        assert_eq!(rows[23], "END");
         b.input(0, b"\n");
-        assert_eq!(
-            b.next(),
-            Some(Msg::Output {
-                offset: 500_001,
-                stderr: false,
-                data: b"F".to_vec()
-            })
-        );
-        assert_eq!(b.next(), Some(Msg::Exit { code: 0 }));
+        until_shows(&mut b, &mut t, "ENDF");
+        s.close("test");
     }
 
     #[test]
@@ -1270,10 +1428,13 @@ mod tests {
         let h = hub();
         let s = h.open("a".into(), gated("printf hello")).unwrap();
         let mut c = attach(&s);
-        assert!(matches!(c.next(), Some(Msg::Redraw { .. })));
+        let mut t = term(SMALL);
+        redraw(&mut c, &mut t);
+        until_shows(&mut c, &mut t, "R");
         c.input(0, b"\n");
-        let g = got(&until_has(&mut c, b"hello"));
-        assert!(g.bytes.ends_with(b"hello"));
+        until_shows(&mut c, &mut t, "hello");
+        assert_eq!(rows(&t)[0], "Rhello");
+        s.close("test");
     }
 
     #[test]
@@ -1296,31 +1457,19 @@ mod tests {
         let mut have = vt100::Parser::new(nz(24), nz(80), 0);
         have.process(&data);
         let (want, have) = (want.screen(), have.screen());
-        assert!(have.alternate_screen());
         assert_eq!(have.contents(), want.contents());
         assert_eq!(have.cell(0, 0), want.cell(0, 0));
-        assert_eq!(have.cursor_position(), want.cursor_position());
         assert_eq!(have.hide_cursor(), want.hide_cursor());
         assert_eq!(have.bracketed_paste(), want.bracketed_paste());
         assert_eq!(have.application_cursor(), want.application_cursor());
-        assert_eq!(have.mouse_protocol_mode(), want.mouse_protocol_mode());
+        // the client's terminal is on its own alternate screen, and its mouse is the client's
+        assert!(!have.alternate_screen());
+        assert_eq!(have.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
         s.close("test");
     }
 
     #[test]
-    fn a_redraw_of_the_main_screen_leaves_the_alternate_screen() {
-        let mut p = vt100::Parser::new(nz(24), nz(80), 0);
-        p.process(b"\x1b[?1049hx\x1b[?1049lmain");
-        let out = redraw(&p);
-        assert!(out.starts_with(b"\x1b[?1049l"));
-        let mut fresh = vt100::Parser::new(nz(24), nz(80), 0);
-        fresh.process(&out);
-        assert!(!fresh.screen().alternate_screen());
-        assert_eq!(fresh.screen().contents(), "main");
-    }
-
-    #[test]
-    fn a_resume_inside_the_log_gets_exactly_the_missing_bytes() {
+    fn a_client_resuming_a_pty_session_gets_the_screen_as_it_is() {
         let h = hub();
         let s = h.open("a".into(), gated("printf hello; read h")).unwrap();
         let mut a = attach(&s);
@@ -1328,12 +1477,28 @@ mod tests {
         a.input(0, b"\n");
         until("the output", || s.window().1 == 6);
         let mut b = s.attach(SMALL, Some(2), false).unwrap();
+        let Some(m @ Msg::Redraw { offset: 6, .. }) = b.next() else {
+            panic!("no redraw of the whole output first");
+        };
+        assert!(data(&m).starts_with(b"\x1b[m\x1b[H\x1b[2J"));
+        let t = shown(SMALL, &[m]);
+        assert_eq!(t.screen().contents(), "Rhello");
+        assert_eq!(t.screen().cursor_position(), (0, 6));
+        s.close("test");
+    }
+
+    #[test]
+    fn a_client_resuming_a_pipes_session_gets_exactly_the_missing_bytes() {
+        let h = hub();
+        let s = h.open("a".into(), pipes("printf hello; sleep 30")).unwrap();
+        until("the output", || s.window().1 == 5);
+        let mut b = s.attach(SMALL, Some(2), false).unwrap();
         assert_eq!(
             b.next(),
             Some(Msg::Output {
                 offset: 2,
                 stderr: false,
-                data: b"ello".to_vec()
+                data: b"llo".to_vec()
             })
         );
         s.close("test");
@@ -1622,16 +1787,15 @@ mod tests {
             )
             .unwrap();
         let mut a = attach(&s);
-        ready(&mut a);
+        let mut t = term(SMALL);
+        until_shows(&mut a, &mut t, "R");
         assert_eq!(a.input(0, b"abc"), 3);
         assert_eq!(a.input(1, b"bcdef"), 6);
         assert_eq!(a.input(0, b"abc"), 6);
         assert_eq!(a.input(10, b"zzz"), 6);
         assert_eq!(a.input_offset(), 6);
         assert_eq!(a.input(6, b"!"), 7);
-        let msgs = until_has(&mut a, b"!");
-        let echoed: Vec<u8> = msgs.iter().flat_map(|m| data(m).to_vec()).collect();
-        assert!(echoed.ends_with(b"abcdef!"), "{echoed:?}");
+        until_shows(&mut a, &mut t, "Rabcdef!");
         s.close("test");
     }
 
@@ -1645,16 +1809,136 @@ mod tests {
             )
             .unwrap();
         let (mut a, b) = (attach(&s), attach(&s));
-        ready(&mut a);
+        let mut t = term(SMALL);
+        until_shows(&mut a, &mut t, "R");
         assert_eq!(a.input(0, b"ab"), 2);
         assert_eq!(b.input(0, b"cd"), 2);
         assert_eq!(a.input(1, b"b"), 2);
         assert_eq!(a.input_offset(), 2);
-        let echoed: Vec<u8> = until_has(&mut a, b"d")
-            .iter()
-            .flat_map(|m| data(m).to_vec())
-            .collect();
-        assert!(echoed.ends_with(b"abcd"), "{echoed:?}");
+        until_shows(&mut a, &mut t, "Rabcd");
+        s.close("test");
+    }
+
+    const TEN: Size = Size { rows: 10, cols: 40 };
+
+    /// a pty session that prints 50 numbered lines and `END`, then waits for a line before printing 10 more
+    fn numbered() -> Spawn {
+        let sh = "stty -echo; seq 1 50; echo END; read g; seq 51 60; read h";
+        let mut sp = spawn(&["sh", "-c", sh], false);
+        sp.size = TEN;
+        sp
+    }
+
+    /// the number a row of `seq` output starts with
+    fn number(row: &str) -> u32 {
+        let digits: String = row.chars().take_while(char::is_ascii_digit).collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("no number in {row:?}"))
+    }
+
+    #[test]
+    fn a_resize_redraws_every_client_at_once_without_waiting_for_output() {
+        let h = hub();
+        let s = h.open("a".into(), gated("printf hello; read h")).unwrap();
+        let mut a = attach(&s);
+        ready(&mut a);
+        a.input(0, b"\n");
+        until_has(&mut a, b"hello");
+        a.resize(Size { rows: 10, cols: 40 });
+        let m = a.next();
+        assert!(
+            matches!(&m, Some(Msg::Redraw { data, .. }) if data.starts_with(b"\x1b[m\x1b[H\x1b[2J")),
+            "{m:?}"
+        );
+        s.close("test");
+    }
+
+    #[test]
+    fn scrolling_back_shows_older_lines_and_typing_returns_to_the_live_screen() {
+        let h = hub();
+        let s = h.open("a".into(), numbered()).unwrap();
+        let mut c = s.attach(TEN, None, false).unwrap();
+        let mut t = term(TEN);
+        until_shows(&mut c, &mut t, "END");
+        let live = rows(&t);
+        let top = number(&live[0]);
+        assert!(top > 1 && !live[0].contains('/'), "{live:?}");
+        c.scroll(5);
+        redraw(&mut c, &mut t);
+        let back = rows(&t);
+        assert!(back[0].contains(" 5/"), "{back:?}");
+        assert_eq!(number(&back[0]), top - 5);
+        for (i, row) in back.iter().enumerate().skip(1) {
+            assert_eq!(number(row), top - 5 + i as u32, "{back:?}");
+        }
+        assert!(!t.screen().contents().contains("END"));
+        assert!(t.screen().hide_cursor());
+        c.input(0, b"x");
+        redraw(&mut c, &mut t);
+        assert_eq!(rows(&t), live);
+        assert!(!t.screen().hide_cursor());
+        s.close("test");
+    }
+
+    #[test]
+    fn a_scrolled_view_stays_on_its_lines_as_more_output_comes() {
+        let h = hub();
+        let s = h.open("a".into(), numbered()).unwrap();
+        let mut c = s.attach(TEN, None, false).unwrap();
+        let other = s.attach(TEN, None, false).unwrap();
+        let mut t = term(TEN);
+        until_shows(&mut c, &mut t, "END");
+        c.scroll(5);
+        redraw(&mut c, &mut t);
+        let before = rows(&t);
+        let top = number(&before[0]);
+        assert!(before[0].contains(" 5/"), "{before:?}");
+        other.input(0, b"\n");
+        watchdog(&c);
+        while !rows(&t)[0].contains(" 15/") {
+            let Some(m) = c.next() else {
+                panic!("the stream ended: {before:?}");
+            };
+            t.process(data(&m));
+        }
+        let after = rows(&t);
+        assert_eq!(number(&after[0]), top);
+        assert_eq!(after[1..], before[1..]);
+        s.close("test");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_when_the_program_has_not_asked_for_the_mouse() {
+        let h = hub();
+        let s = h.open("a".into(), numbered()).unwrap();
+        let mut c = s.attach(TEN, None, false).unwrap();
+        let mut t = term(TEN);
+        until_shows(&mut c, &mut t, "END");
+        let top = number(&rows(&t)[0]);
+        c.mouse(b"\x1b[<64;1;1M");
+        redraw(&mut c, &mut t);
+        let back = rows(&t);
+        assert!(back[0].contains(" 3/"), "{back:?}");
+        assert_eq!(number(&back[0]), top - 3);
+        c.mouse(b"\x1b[<65;1;1M");
+        redraw(&mut c, &mut t);
+        assert_eq!(number(&rows(&t)[0]), top);
+        assert!(!rows(&t)[0].contains('/'));
+        s.close("test");
+    }
+
+    #[test]
+    fn the_mouse_goes_to_the_program_when_it_asked_for_it() {
+        let h = hub();
+        let sh = "stty raw -echo; printf '\\033[?1000h\\033[?1006h'; printf R; exec cat -v";
+        let s = h.open("a".into(), spawn(&["sh", "-c", sh], false)).unwrap();
+        let mut c = attach(&s);
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "R");
+        c.mouse(b"\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<64;1;1M");
+        until_shows(&mut c, &mut t, "R^[[<0;5;3M^[[<0;5;3m^[[<64;1;1M");
+        assert!(!rows(&t)[0].contains('/'));
         s.close("test");
     }
 

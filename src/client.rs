@@ -213,12 +213,13 @@ fn open(request: Msg, escape: Option<u8>) -> i32 {
         name,
         host,
         key,
+        pipes,
         ..
     } = first
     else {
         return unexpected(&first);
     };
-    session(stream, sid, name, host, key, escape)
+    session(stream, sid, name, host, key, escape, pipes)
 }
 
 fn done(request: Msg) -> i32 {
@@ -698,6 +699,100 @@ pub fn help(esc: u8) -> Vec<String> {
 
 // the session loop
 
+/// the terminal, taken over for a session: raw, and for a session drawn on it (a pty, shown on a terminal), on its
+/// alternate screen with the mouse reported, so the session's scrollback is delish's and the wheel reaches it; all of
+/// it given back on drop, before anything is said
+struct Taken {
+    _raw: term::Raw,
+    drawn: bool,
+}
+
+/// the alternate screen, and the mouse reported: buttons, drags with one held, in SGR's encoding
+const TAKE: &str = "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const GIVE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l";
+
+impl Taken {
+    fn new(raw: term::Raw, drawn: bool) -> Taken {
+        if drawn {
+            let _ = write_all(&mut io::stdout().lock(), TAKE.as_bytes());
+        }
+        Taken { _raw: raw, drawn }
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if self.drawn {
+            let _ = write_all(&mut io::stdout().lock(), GIVE.as_bytes());
+        }
+    }
+}
+
+/// what came of the keyboard, read for what delish itself takes from it
+#[derive(Debug, PartialEq, Eq)]
+enum Pressed {
+    /// keys for the session
+    Typed(Vec<u8>),
+    /// a mouse report (`ESC [ < b ; x ; y M` or `m`), for delishd to give the program or to scroll with
+    Mouse(Vec<u8>),
+    /// Shift+PageUp (true) or Shift+PageDown: a page of scrollback
+    Page(bool),
+}
+
+const PAGE_UP: &[u8] = b"\x1b[5;2~";
+const PAGE_DOWN: &[u8] = b"\x1b[6;2~";
+
+/// the keyboard's bytes as keys, mouse reports and pages; a report or a page cut off at the end waits in `held` for
+/// the rest
+fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
+    let mut all = std::mem::take(held);
+    all.extend_from_slice(bytes);
+    let mut out = Vec::new();
+    let mut typed = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let rest = &all[i..];
+        if rest.starts_with(b"\x1b[<") {
+            match rest.iter().position(|&b| b == b'M' || b == b'm') {
+                Some(end) => {
+                    if !typed.is_empty() {
+                        out.push(Pressed::Typed(std::mem::take(&mut typed)));
+                    }
+                    out.push(Pressed::Mouse(rest[..=end].to_vec()));
+                    i += end + 1;
+                }
+                None => {
+                    *held = rest.to_vec();
+                    break;
+                }
+            }
+            continue;
+        }
+        let page = [(PAGE_UP, true), (PAGE_DOWN, false)]
+            .into_iter()
+            .find(|(p, _)| rest.starts_with(p));
+        if let Some((p, up)) = page {
+            if !typed.is_empty() {
+                out.push(Pressed::Typed(std::mem::take(&mut typed)));
+            }
+            out.push(Pressed::Page(up));
+            i += p.len();
+            continue;
+        }
+        // the start of a page key, cut off: a lone ESC or ESC [ goes on at once, as a key of its own
+        if rest.len() > 2 && (PAGE_UP.starts_with(rest) || PAGE_DOWN.starts_with(rest)) {
+            *held = rest.to_vec();
+            break;
+        }
+        typed.push(all[i]);
+        i += 1;
+    }
+    if !typed.is_empty() {
+        out.push(Pressed::Typed(typed));
+    }
+    out
+}
+
 #[allow(clippy::large_enum_variant)]
 enum Event {
     /// from the connection of this generation: a message, a clean end, or an error
@@ -738,7 +833,9 @@ struct Live {
     inc: Incoming,
     keys: Option<Escaper>,
     escape: Option<u8>,
-    raw: Option<term::Raw>,
+    raw: Option<Taken>,
+    /// what came of the keyboard that was not yet a whole mouse report or key
+    held: Vec<u8>,
     /// the server's stream: none while the client waits to resume
     conn: Option<Stream>,
     generation: u64,
@@ -756,9 +853,14 @@ fn session(
     host: String,
     key: Key,
     escape: Option<u8>,
+    pipes: bool,
 ) -> i32 {
     let tty = term::is_tty();
-    let raw = if tty { term::Raw::enter() } else { None };
+    let raw = if tty {
+        term::Raw::enter().map(|r| Taken::new(r, !pipes && term::stdout_is_tty()))
+    } else {
+        None
+    };
     let size = term::size().unwrap_or(FALLBACK);
     let (tx, rx) = mpsc::channel();
     let pending = Arc::new(AtomicUsize::new(0));
@@ -772,6 +874,7 @@ fn session(
         keys: tty.then(|| Escaper::new(escape)),
         escape,
         raw,
+        held: Vec::new(),
         conn: None,
         generation: 0,
         down: None,
@@ -961,12 +1064,28 @@ impl Live {
         if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
             return Some(self.detach());
         }
-        let Some(escaper) = self.keys.as_mut() else {
+        if self.keys.is_none() {
             let m = self.out.input(bytes);
             self.send(&m);
             return None;
-        };
-        for action in escaper.feed(bytes) {
+        }
+        let mut typed = Vec::new();
+        if self.raw.as_ref().is_some_and(|r| r.drawn) {
+            let page = i32::from(self.size.rows.saturating_sub(2).max(1));
+            for piece in split_keys(&mut self.held, bytes) {
+                match piece {
+                    Pressed::Typed(b) => typed.extend(b),
+                    Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
+                    Pressed::Page(up) => self.send(&Msg::Scroll {
+                        lines: if up { page } else { -page },
+                    }),
+                }
+            }
+        } else {
+            typed.extend_from_slice(bytes);
+        }
+        let escaper = self.keys.as_mut()?;
+        for action in escaper.feed(&typed) {
             match action {
                 Action::Send(b) => {
                     let m = self.out.input(&b);
@@ -1084,6 +1203,53 @@ fn write_all(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_go_on_as_they_are_and_mouse_reports_and_pages_are_taken_out_in_order() {
+        let mut held = Vec::new();
+        let got = split_keys(&mut held, b"ab\x1b[<64;3;4Mc\x1b[5;2~d\x1b[6;2~");
+        assert_eq!(
+            got,
+            [
+                Pressed::Typed(b"ab".to_vec()),
+                Pressed::Mouse(b"\x1b[<64;3;4M".to_vec()),
+                Pressed::Typed(b"c".to_vec()),
+                Pressed::Page(true),
+                Pressed::Typed(b"d".to_vec()),
+                Pressed::Page(false),
+            ]
+        );
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_mouse_report_or_page_cut_off_waits_for_its_rest() {
+        let mut held = Vec::new();
+        assert_eq!(
+            split_keys(&mut held, b"x\x1b[<0;1"),
+            [Pressed::Typed(b"x".to_vec())]
+        );
+        assert_eq!(
+            split_keys(&mut held, b";2m"),
+            [Pressed::Mouse(b"\x1b[<0;1;2m".to_vec())]
+        );
+        assert_eq!(split_keys(&mut held, b"\x1b[5;"), []);
+        assert_eq!(split_keys(&mut held, b"2~"), [Pressed::Page(true)]);
+    }
+
+    #[test]
+    fn a_lone_escape_and_other_sequences_go_on_at_once() {
+        let mut held = Vec::new();
+        assert_eq!(
+            split_keys(&mut held, b"\x1b"),
+            [Pressed::Typed(b"\x1b".to_vec())]
+        );
+        assert_eq!(
+            split_keys(&mut held, b"\x1b[5~\x1b[A"),
+            [Pressed::Typed(b"\x1b[5~\x1b[A".to_vec())]
+        );
+        assert!(held.is_empty());
+    }
 
     fn input(offset: u64, data: &str) -> Msg {
         Msg::Input {
