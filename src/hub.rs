@@ -975,7 +975,13 @@ impl Client {
                     }
                     let heard = s.screen.as_mut().expect("a pty session").settle(now);
                     let reply = sh.heard(&mut s, heard);
-                    sh.reply(&reply);
+                    if !reply.is_empty() {
+                        // written with the lock let go, as a program that is not reading its input could hold it
+                        drop(s);
+                        sh.reply(&reply);
+                        s = sh.state.lock().unwrap();
+                        continue;
+                    }
                 }
                 let settled = s.settled();
                 let State {
