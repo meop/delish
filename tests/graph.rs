@@ -478,3 +478,35 @@ fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
     t.type_in("\r~.");
     assert_eq!(t.exit(), Some(129));
 }
+
+#[test]
+fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_both_layers() {
+    let g = Graph::new("nesting", &["a", "b"]);
+    g.peers("a", "b");
+    // the outer session runs on b, its command the delish client of b's own delishd opening the inner session on a
+    let inner = "stty -echo; seq 1 60; echo INNER-END; read x";
+    let home = g.home("b");
+    let command = format!(
+        "env HOME={} DELISH_SOCKET={} {} open inner@a '{inner}'",
+        home.display(),
+        home.join("s.sock").display(),
+        bin("delish").display(),
+    );
+    let mut t = g.on_terminal("a", &["open", "outer@b", &command]);
+    // the inner program's output shows on the outer terminal
+    t.wait_for("INNER-END");
+    t.wait_for("\x1b[?25h");
+
+    // a selection made in the inner layer, with the inner program not asking for the mouse: the outer session's
+    // program (the inner client) asked for it, so the outer passes it down, and the copy comes back up as the outer
+    // program's own OSC 52. INNER-END is on the screen's second last row
+    t.type_in("\x1b[<0;1;23M\x1b[<32;5;23M\x1b[<0;5;23m");
+    t.wait_for("\x1b]52;c;SU5ORVI=\x07");
+
+    // a wheel notch on the outer terminal scrolls the inner view, which shows on the outer one as its marker
+    t.type_in("\x1b[<64;1;1M");
+    t.wait_for(" 3/");
+
+    t.type_in("\r~.");
+    assert_eq!(t.exit(), Some(129));
+}

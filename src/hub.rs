@@ -2093,6 +2093,200 @@ mod tests {
         s.close("test");
     }
 
+    /// a pty session that asks its terminal `ask` (raw, no echo), reads `n` bytes of the answer and prints them as
+    /// `got <answer>`, ESC as `^[`, then waits
+    fn asking(ask: &str, n: usize) -> Spawn {
+        let sh = format!(
+            "stty raw -echo; printf '{ask}'; a=$(dd bs=1 count={n} 2>/dev/null | cat -v); printf \"got $a\"; read h"
+        );
+        spawn(&["sh", "-c", &sh], false)
+    }
+
+    #[test]
+    fn the_cursor_position_the_program_asks_for_is_written_to_its_input() {
+        let h = hub();
+        let s = h.open("a".into(), asking("\\033[6n", 6)).unwrap();
+        let mut c = attach(&s);
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "got ^[[1;1R");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_colour_the_program_asks_for_is_answered() {
+        let h = hub();
+        let s = h
+            .open("a".into(), asking("\\033]11;?\\033\\\\", 25))
+            .unwrap();
+        let mut c = attach(&s);
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "got ^[]11;rgb:0000/0000/0000^[\\");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_title_the_program_sets_reaches_every_client_and_one_that_attaches_later() {
+        let h = hub();
+        let s = h
+            .open("a".into(), gated("printf '\\033]2;my title\\007'; read h"))
+            .unwrap();
+        let (mut a, b) = (attach(&s), attach(&s));
+        ready(&mut a);
+        a.input(0, b"\n");
+        until_has(&mut a, b"\x1b]2;my title\x1b\\");
+        let mut b = b;
+        until_has(&mut b, b"\x1b]2;my title\x1b\\");
+        let mut late = attach(&s);
+        let first = late.next().unwrap();
+        assert_eq!(data(&first), b"\x1b]2;my title\x1b\\");
+        s.close("test");
+    }
+
+    #[test]
+    fn the_bell_the_programs_clipboard_copy_and_its_cursor_shape_reach_the_client() {
+        let h = hub();
+        let s = h
+            .open(
+                "a".into(),
+                gated("printf '\\007\\033]52;c;aGk=\\007\\033[5 q'; read h"),
+            )
+            .unwrap();
+        let mut c = attach(&s);
+        ready(&mut c);
+        c.input(0, b"\n");
+        let mut seen = until_has(&mut c, b"\x1b[5 q");
+        let all: Vec<u8> = seen.drain(..).flat_map(|m| data(&m).to_vec()).collect();
+        let has = |needle: &[u8]| all.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"\x07"), "{all:?}");
+        assert!(has(b"\x1b]52;c;aGk=\x07"), "{all:?}");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_synchronized_update_the_program_never_ends_is_drawn_when_its_time_is_up() {
+        let h = hub();
+        let s = h
+            .open("a".into(), gated("printf '\\033[?2026hhalf'; read h"))
+            .unwrap();
+        let mut c = attach(&s);
+        ready(&mut c);
+        c.input(0, b"\n");
+        until_has(&mut c, b"half");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_double_click_copies_the_word_and_a_triple_click_the_line() {
+        let h = hub();
+        let s = h
+            .open("a".into(), gated("printf 'foo bar baz'; read h"))
+            .unwrap();
+        let mut c = attach(&s);
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "R");
+        c.input(0, b"\n");
+        until_shows(&mut c, &mut t, "foo bar baz");
+        // "Rfoo bar baz": column 6 (1 from the left) is the b
+        let click = b"\x1b[<0;6;1M\x1b[<0;6;1m";
+        c.mouse(click);
+        c.mouse(click);
+        until_has(&mut c, &crate::draw::clipboard("bar"));
+        c.mouse(click);
+        until_has(&mut c, &crate::draw::clipboard("Rfoo bar baz\n"));
+        s.close("test");
+    }
+
+    #[test]
+    fn dragging_past_the_top_scrolls_that_clients_view() {
+        let h = hub();
+        let s = h.open("a".into(), numbered()).unwrap();
+        let mut c = s.attach(TEN, None, false).unwrap();
+        let mut t = term(TEN);
+        until_shows(&mut c, &mut t, "END");
+        assert!(!rows(&t)[0].contains('/'));
+        c.mouse(b"\x1b[<0;3;5M\x1b[<32;3;1M");
+        redraw(&mut c, &mut t);
+        assert!(rows(&t)[0].contains(" 1/"), "{:?}", rows(&t));
+        c.mouse(b"\x1b[<32;3;1M");
+        let mut shown = rows(&t);
+        while !shown[0].contains(" 2/") {
+            redraw(&mut c, &mut t);
+            shown = rows(&t);
+        }
+        c.mouse(b"\x1b[<0;3;1m");
+        until_has(&mut c, b"\x1b]52;c;");
+        s.close("test");
+    }
+
+    #[test]
+    fn shift_page_up_is_the_clients_scroll_unless_the_program_has_the_mouse_or_the_screen() {
+        let h = hub();
+        let plain = "stty raw -echo; printf R; exec cat -v";
+        let mouse = "stty raw -echo; printf '\\033[?1000hR'; exec cat -v";
+        let alt = "stty raw -echo; printf '\\033[?1049hR'; exec cat -v";
+        for (sh, ours) in [(plain, true), (mouse, false), (alt, false)] {
+            let s = h
+                .open(sh.len().to_string(), spawn(&["sh", "-c", sh], false))
+                .unwrap();
+            let mut c = attach(&s);
+            let mut t = term(SMALL);
+            until_shows(&mut c, &mut t, "R");
+            let at = c.input(0, PAGE_UP);
+            assert_eq!(at, PAGE_UP.len() as u64);
+            c.input(at, b"z");
+            until_shows(&mut c, &mut t, if ours { "Rz" } else { "R^[[5;2~z" });
+            s.close("test");
+        }
+    }
+
+    #[test]
+    fn a_page_key_cut_in_two_is_still_one_key() {
+        let mut held = Vec::new();
+        assert_eq!(keys(&mut held, b"a\x1b[5", true), (b"a".to_vec(), vec![]));
+        assert_eq!(
+            keys(&mut held, b";2~b\x1b[6;2~", true),
+            (b"b".to_vec(), vec![true, false])
+        );
+        assert!(held.is_empty());
+        // a lone ESC or ESC [ is a key of its own, at once
+        assert_eq!(keys(&mut held, b"\x1b[", true), (b"\x1b[".to_vec(), vec![]));
+        // held bytes go on to the program once the keys are not ours
+        keys(&mut held, b"\x1b[5", true);
+        assert_eq!(keys(&mut held, b"x", false), (b"\x1b[5x".to_vec(), vec![]));
+        assert_eq!(keys(&mut held, b"\x1b[5;2~", false).0, b"\x1b[5;2~");
+    }
+
+    #[test]
+    fn only_typing_brings_the_view_back_not_the_terminal_reporting_its_focus() {
+        assert!(typing(b"x"));
+        assert!(typing(b"\x1b[Ix"));
+        assert!(!typing(b""));
+        assert!(!typing(b"\x1b[I\x1b[O"));
+    }
+
+    #[test]
+    fn a_pty_session_has_delishs_own_terminal_and_a_pipes_session_the_clients() {
+        let h = hub();
+        let env = vec![
+            ("TERM".to_string(), "xterm-ghostty".to_string()),
+            ("COLORTERM".to_string(), "24bit".to_string()),
+        ];
+        let mut tty = gated("echo $TERM $COLORTERM; read h");
+        tty.env = env.clone();
+        let s = h.open("a".into(), tty).unwrap();
+        let mut c = attach(&s);
+        ready(&mut c);
+        c.input(0, b"\n");
+        let mut t = term(SMALL);
+        until_shows(&mut c, &mut t, "xterm-256color truecolor");
+        s.close("test");
+        let mut p = pipes("echo $TERM $COLORTERM");
+        p.env = env;
+        let s = h.open("b".into(), p).unwrap();
+        let g = got(&drain(&mut attach(&s)));
+        assert_eq!(g.bytes, b"xterm-ghostty 24bit\n");
+    }
+
     #[test]
     fn eof_ends_a_pipes_commands_stdin() {
         let h = hub();

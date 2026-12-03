@@ -1199,6 +1199,25 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_is_taken_with_its_title_kept_and_given_back_with_all_the_frames_set_undone() {
+        assert!(TAKE.starts_with("\x1b[22;0t\x1b[?1049h"));
+        for undo in [
+            "\x1b[?1004l",
+            "\x1b[0 q",
+            "\x1b[=0;1u",
+            "\x1b[23;0t",
+            "\x1b[?1000l",
+        ] {
+            assert!(GIVE.contains(undo), "{undo:?}");
+        }
+        assert!(
+            GIVE.ends_with("\x1b[?1049l"),
+            "the alternate screen is left last"
+        );
+        assert!(GIVE.find("\x1b[23;0t") < GIVE.find("\x1b[?1049l"));
+    }
+
+    #[test]
     fn a_mouse_report_cut_off_waits_for_its_rest() {
         let mut held = Vec::new();
         assert_eq!(
