@@ -192,12 +192,8 @@ pub enum Msg {
     OutputAck {
         output: u64,
     },
-    /// this client's view `lines` further back into the session's scrollback (toward the live screen, negative)
-    Scroll {
-        lines: i32,
-    },
     /// mouse events from this client's terminal, as it reports them (SGR): to the program when it asked for the
-    /// mouse, else the wheel scrolls
+    /// mouse, else the wheel scrolls and the left button selects
     Mouse {
         data: Vec<u8>,
     },

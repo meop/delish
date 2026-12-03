@@ -1,10 +1,10 @@
 //! The sessions a `delishd` serves: each one command on its pty (or pipes) with any number of attached clients, the
-//! last bytes of its output in a log, and its screen in a vt100 parser. Everything is threads, mutexes and a condvar.
+//! last bytes of its output in a log, and its screen in an alacritty_terminal `Term` (`draw::Screen`). Everything is
+//! threads, mutexes and a condvar.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -86,9 +86,8 @@ impl Hub {
                 log: VecDeque::new(),
                 end: 0,
                 acked: 0,
-                parser: (!pipes).then(|| {
-                    vt100::Parser::new(nz(size.rows), nz(size.cols), crate::draw::SCROLLBACK)
-                }),
+                screen: (!pipes).then(|| crate::draw::Screen::new(size.rows, size.cols)),
+                early: Vec::new(),
                 clients: Vec::new(),
                 next_id: 0,
                 size,
@@ -103,6 +102,9 @@ impl Hub {
         });
         let session = Session::start(spawn, shared.sink())?;
         let _ = shared.session.set(session);
+        // what the program asked of its terminal before the session was there to hear it
+        let early = std::mem::take(&mut shared.state.lock().unwrap().early);
+        shared.reply(&early);
         sessions.push(shared.clone());
         drop(sessions);
         if pipes {
@@ -192,9 +194,10 @@ struct ClientState {
     seen: usize,
     /// its view changed (it scrolled or selected) and is drawn again
     dirty: bool,
-    /// text it is selecting with the mouse, and whether the left button is still down
-    selection: Option<crate::draw::Selection>,
-    selecting: bool,
+    /// what it is selecting with the mouse
+    pointer: crate::draw::Pointer,
+    /// its own id, which its input is counted under
+    cid: Cid,
 }
 
 struct State {
@@ -204,7 +207,9 @@ struct State {
     end: u64,
     /// what the client of a session on pipes has acknowledged
     acked: u64,
-    parser: Option<vt100::Parser>,
+    screen: Option<crate::draw::Screen>,
+    /// answers to the program's queries that came before its session was started
+    early: Vec<u8>,
     clients: Vec<ClientState>,
     next_id: u64,
     size: Size,
@@ -271,6 +276,60 @@ impl State {
     }
 }
 
+/// how much input a client has given a session, and the start of a key it has not finished
+#[derive(Default)]
+struct Typed {
+    at: u64,
+    held: Vec<u8>,
+}
+
+/// Shift+PageUp and Shift+PageDown, as a terminal sends them
+const PAGE_UP: &[u8] = b"\x1b[5;2~";
+const PAGE_DOWN: &[u8] = b"\x1b[6;2~";
+
+/// what a client typed, for the program, and the pages it asked to scroll (true: further back), when those keys are
+/// delish's (`ours`): the rest goes to the program as it came. The start of a page key cut off at the end waits in
+/// `held` for the rest; a lone ESC or ESC [ goes on at once, as a key of its own
+fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<bool>) {
+    let mut all = std::mem::take(held);
+    all.extend_from_slice(bytes);
+    if !ours {
+        return (all, Vec::new());
+    }
+    let (mut typed, mut pages) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < all.len() {
+        let rest = &all[i..];
+        if let Some((key, up)) = [(PAGE_UP, true), (PAGE_DOWN, false)]
+            .into_iter()
+            .find(|(k, _)| rest.starts_with(k))
+        {
+            pages.push(up);
+            i += key.len();
+        } else if rest.len() > 2 && (PAGE_UP.starts_with(rest) || PAGE_DOWN.starts_with(rest)) {
+            *held = rest.to_vec();
+            break;
+        } else {
+            typed.push(all[i]);
+            i += 1;
+        }
+    }
+    (typed, pages)
+}
+
+/// whether typed bytes are more than the terminal telling the program it was focused or not
+fn typing(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
+            rest = &rest[3..];
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// one session
 pub struct Shared {
     sid: Sid,
@@ -287,7 +346,7 @@ pub struct Shared {
     cv: Condvar,
     /// how much input the command has had from each client; held while writing it, so that output is never blocked
     /// behind a command that is not reading
-    input: Mutex<HashMap<Cid, u64>>,
+    input: Mutex<HashMap<Cid, Typed>>,
     session: OnceLock<Session>,
 }
 
@@ -391,9 +450,18 @@ impl Shared {
             back: 0,
             seen: 0,
             dirty: false,
-            selection: None,
-            selecting: false,
+            pointer: crate::draw::Pointer::default(),
+            cid,
         });
+        if let Some(title) = s.screen.as_ref().and_then(|screen| screen.title()) {
+            let data = crate::draw::set_title(title);
+            if let Some(c) = s.clients.last_mut() {
+                c.ctl.push_back(Msg::Redraw {
+                    offset: c.next,
+                    data,
+                });
+            }
+        }
         self.changed(&mut s);
         drop(s);
         self.hub_changed();
@@ -463,19 +531,59 @@ impl Shared {
     /// the client's input the command has not had yet, from the offset that has all of that client's
     pub fn input(&self, cid: &Cid, offset: u64, data: &[u8]) -> u64 {
         let mut all = self.input.lock().unwrap();
-        let at = all.entry(*cid).or_insert(0);
-        if offset > *at {
-            return *at;
+        let typed = all.entry(*cid).or_default();
+        if offset > typed.at {
+            return typed.at;
         }
-        let skip = usize::try_from(*at - offset).map_or(data.len(), |n| n.min(data.len()));
+        let skip = usize::try_from(typed.at - offset).map_or(data.len(), |n| n.min(data.len()));
         let fresh = &data[skip..];
         if !fresh.is_empty() {
-            if let Some(session) = self.session.get() {
-                session.input(fresh);
+            typed.at += fresh.len() as u64;
+            let (bytes, pages) = {
+                let s = self.state.lock().unwrap();
+                keys(&mut typed.held, fresh, self.pages_are_ours(&s))
+            };
+            if typing(&bytes) {
+                self.unscroll_cid(cid);
             }
-            *at += fresh.len() as u64;
+            for up in pages {
+                self.page(cid, up);
+            }
+            if !bytes.is_empty()
+                && let Some(session) = self.session.get()
+            {
+                session.input(&bytes);
+            }
         }
-        *at
+        typed.at
+    }
+
+    /// the client counted under `cid`: the newest of them still here
+    fn id_of(s: &State, cid: &Cid) -> Option<u64> {
+        s.clients
+            .iter()
+            .rev()
+            .find(|c| c.cid == *cid && c.gone.is_none())
+            .map(|c| c.id)
+    }
+
+    fn unscroll_cid(&self, cid: &Cid) {
+        let id = Self::id_of(&self.state.lock().unwrap(), cid);
+        if let Some(id) = id {
+            self.unscroll(id);
+        }
+    }
+
+    /// a page of scrollback for a client: the session's rows less two
+    fn page(&self, cid: &Cid, up: bool) {
+        let (id, rows) = {
+            let s = self.state.lock().unwrap();
+            (Self::id_of(&s, cid), s.size.rows)
+        };
+        if let Some(id) = id {
+            let page = i32::from(rows.saturating_sub(2).max(1));
+            self.scroll(id, if up { page } else { -page });
+        }
     }
 
     fn sink(self: &Arc<Self>) -> Sink {
@@ -498,6 +606,7 @@ impl Shared {
             s = self.cv.wait(s).unwrap();
         }
         s.in_flight -= 1;
+        let mut reply = Vec::new();
         if !s.closed {
             let st = &mut *s;
             let offset = st.end;
@@ -512,13 +621,47 @@ impl Shared {
                 }),
             }
             st.end += data.len() as u64;
-            if let Some(parser) = &mut st.parser {
-                parser.process(data);
+            if let Some(screen) = &mut st.screen {
+                let heard = screen.feed(data);
+                reply = self.heard(st, heard);
             }
             st.trim(self.cap, self.pipes);
         }
         self.cv.notify_all();
-        self.leave_if_done(s);
+        let done = s.settled() && s.clients.is_empty();
+        drop(s);
+        self.reply(&reply);
+        if done {
+            self.leave();
+            self.hub_changed();
+        }
+    }
+
+    /// what the program's output asked for: every client is told what is for them, and what is for the program is
+    /// returned to be written to it, after the lock is let go (or kept until its session starts)
+    fn heard(&self, st: &mut State, heard: crate::draw::Heard) -> Vec<u8> {
+        if !heard.tell.is_empty() {
+            for c in st.clients.iter_mut().filter(|c| c.gone.is_none()) {
+                c.ctl.push_back(Msg::Redraw {
+                    offset: c.next,
+                    data: heard.tell.clone(),
+                });
+            }
+        }
+        if self.session.get().is_none() {
+            st.early.extend(heard.reply);
+            return Vec::new();
+        }
+        heard.reply
+    }
+
+    /// the screen's answers to the program's queries, as its input
+    fn reply(&self, bytes: &[u8]) {
+        if !bytes.is_empty()
+            && let Some(session) = self.session.get()
+        {
+            session.input(bytes);
+        }
     }
 
     fn exited(&self, code: i32) {
@@ -570,8 +713,11 @@ impl Shared {
                 c.redraw = true;
             }
             self.cv.notify_all();
-            if let Some(parser) = &mut s.parser {
-                parser.set_size(nz(size.rows), nz(size.cols));
+            if let Some(screen) = &mut s.screen {
+                screen.resize(size.rows, size.cols);
+            }
+            for c in &mut s.clients {
+                c.pointer.clear();
             }
             if let Some(session) = self.session.get() {
                 session.resize(size);
@@ -632,7 +778,6 @@ impl Shared {
         let mut s = self.state.lock().unwrap();
         if let Some(c) = s.clients.iter_mut().find(|c| c.id == id) {
             c.back = c.back.saturating_add_signed(lines as isize);
-            c.selection = None;
             c.dirty = true;
             self.cv.notify_all();
         }
@@ -644,32 +789,35 @@ impl Shared {
         if let Some(c) = s
             .clients
             .iter_mut()
-            .find(|c| c.id == id && (c.back > 0 || c.selection.is_some()))
+            .find(|c| c.id == id && (c.back > 0 || c.pointer.selection.is_some()))
         {
             c.back = 0;
-            c.selection = None;
+            c.pointer.clear();
             c.dirty = true;
             self.cv.notify_all();
         }
+    }
+
+    /// whether the keys a client's terminal sends for a page of scrollback are delish's: the program is not on the
+    /// alternate screen, and has not asked for the mouse. Otherwise they are the program's, as any key
+    fn pages_are_ours(&self, st: &State) -> bool {
+        st.screen.as_ref().is_some_and(|screen| {
+            !screen.alternate() && screen.mouse().0 == crate::draw::MouseMode::None
+        })
     }
 
     /// the mouse in a client's terminal: to the program when it asked for the mouse, else the wheel scrolls
     fn mouse(&self, id: u64, data: &[u8]) {
         let (mode, encoding, rows, cols) = {
             let s = self.state.lock().unwrap();
-            let Some(parser) = s.parser.as_ref() else {
+            let Some(screen) = s.screen.as_ref() else {
                 return;
             };
-            let screen = parser.screen();
-            (
-                screen.mouse_protocol_mode(),
-                screen.mouse_protocol_encoding(),
-                s.size.rows,
-                s.size.cols,
-            )
+            let (mode, encoding) = screen.mouse();
+            (mode, encoding, s.size.rows, s.size.cols)
         };
         for m in crate::draw::mice(data) {
-            if mode != vt100::MouseProtocolMode::None {
+            if mode != crate::draw::MouseMode::None {
                 if m.col <= cols
                     && m.row <= rows
                     && let Some(bytes) = crate::draw::for_program(&m, mode, encoding)
@@ -686,42 +834,32 @@ impl Shared {
         }
     }
 
-    /// the left button with no program asking for the mouse: pressed starts a selection, dragged extends it, let go
-    /// puts its text on the client's clipboard; a click without a drag clears it
+    /// the left button with no program asking for the mouse: pressed starts a selection (twice quickly, the word,
+    /// three times, the line), dragged extends it, and past the box's top or bottom scrolls; let go puts its text on
+    /// the client's clipboard; a click without a drag clears it
     fn select(&self, id: u64, m: &crate::draw::Mouse, rows: u16, cols: u16) {
         let mut s = self.state.lock().unwrap();
         let State {
-            parser, clients, ..
+            screen, clients, ..
         } = &mut *s;
-        let (Some(parser), Some(c)) = (parser.as_mut(), clients.iter_mut().find(|c| c.id == id))
+        let (Some(screen), Some(c)) = (screen.as_mut(), clients.iter_mut().find(|c| c.id == id))
         else {
             return;
         };
-        let at = m.cell(rows, cols);
         match (m.press, m.dragging()) {
             (true, false) => {
-                c.selection = Some(crate::draw::Selection { from: at, to: at });
-                c.selecting = true;
+                c.pointer
+                    .press(screen, c.back, m.cell(rows, cols), Instant::now());
             }
-            (true, true) if c.selecting => {
-                if let Some(sel) = &mut c.selection {
-                    sel.to = at;
+            (true, true) => c.back = c.pointer.drag(screen, c.back, m, rows, cols),
+            (false, _) => {
+                if let Some(text) = c.pointer.release(screen) {
+                    c.ctl.push_back(Msg::Redraw {
+                        offset: c.next,
+                        data: crate::draw::clipboard(&text),
+                    });
                 }
             }
-            (false, _) if c.selecting => {
-                c.selecting = false;
-                match c.selection {
-                    Some(sel) if sel.from != sel.to => {
-                        let text = crate::draw::selected(parser, c.back, sel);
-                        c.ctl.push_back(Msg::Redraw {
-                            offset: c.next,
-                            data: crate::draw::clipboard(&text),
-                        });
-                    }
-                    _ => c.selection = None,
-                }
-            }
-            _ => return,
         }
         c.dirty = true;
         self.cv.notify_all();
@@ -781,14 +919,7 @@ impl Waker {
 
     /// what the client's stream reader does while its writer waits in `next`: the same as [`Client`]'s
     pub fn input(&self, offset: u64, data: &[u8]) -> u64 {
-        if !data.is_empty() {
-            self.shared.unscroll(self.id);
-        }
         self.shared.input(&self.cid, offset, data)
-    }
-
-    pub fn scroll(&self, lines: i32) {
-        self.shared.scroll(self.id, lines);
     }
 
     pub fn mouse(&self, data: &[u8]) {
@@ -834,17 +965,28 @@ impl Client {
             if let Some(m) = s.clients[i].gone.take() {
                 return Some(self.finish(s, m));
             }
-            if s.parser.is_some() {
+            if s.screen.is_some() {
+                if let Some(until) = s.screen.as_ref().and_then(|screen| screen.syncing()) {
+                    // the program is in the middle of an update that is drawn whole, or when its time is up
+                    let now = Instant::now();
+                    if now < until {
+                        s = sh.cv.wait_timeout(s, until - now).unwrap().0;
+                        continue;
+                    }
+                    let heard = s.screen.as_mut().expect("a pty session").settle(now);
+                    let reply = sh.heard(&mut s, heard);
+                    sh.reply(&reply);
+                }
                 let settled = s.settled();
                 let State {
-                    parser,
+                    screen,
                     clients,
                     end,
                     exit,
                     ..
                 } = &mut *s;
-                let (parser, c, end) = (
-                    parser.as_mut().expect("a pty session"),
+                let (screen, c, end) = (
+                    screen.as_mut().expect("a pty session"),
                     &mut clients[i],
                     *end,
                 );
@@ -856,11 +998,18 @@ impl Client {
                     s = sh.cv.wait(s).unwrap();
                     continue;
                 }
-                let total = parser.screen().scrollback_len();
-                if c.back > 0 {
-                    c.back += total.saturating_sub(c.seen);
+                let total = screen.scrollback();
+                let more = total.saturating_sub(c.seen);
+                if more > 0 {
+                    // output scrolled the screen: a view that is back, and a selection, stay on their lines
+                    if c.back > 0 {
+                        c.back += more;
+                    }
+                    if let Some(sel) = c.pointer.selection.take() {
+                        c.pointer.selection = screen.scrolled(sel, more);
+                    }
                 }
-                let (f, back) = crate::draw::frame(parser, c.back, c.selection);
+                let (f, back) = crate::draw::frame(screen, c.back, c.pointer.selection.as_ref());
                 let data = match (&c.frame, c.redraw) {
                     (Some(prev), false) => crate::draw::diff(&f, prev),
                     _ => crate::draw::full(&f),
@@ -914,14 +1063,7 @@ impl Client {
 
     /// the session's input offset after the bytes of `data` from `offset` on that it did not have are applied
     pub fn input(&self, offset: u64, data: &[u8]) -> u64 {
-        if !data.is_empty() {
-            self.shared.unscroll(self.id);
-        }
         self.shared.input(&self.cid, offset, data)
-    }
-
-    pub fn scroll(&self, lines: i32) {
-        self.shared.scroll(self.id, lines);
     }
 
     pub fn mouse(&self, data: &[u8]) {
@@ -954,8 +1096,7 @@ impl Client {
             .lock()
             .unwrap()
             .get(&self.cid)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |t| t.at)
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -984,10 +1125,6 @@ impl Drop for Client {
 }
 
 /// what a terminal needs to show the screen as it is: the screen it is on, then its contents, cursor and input modes
-fn nz(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
-}
-
 fn clean(size: Size) -> Size {
     Size {
         rows: size.rows.max(1),
@@ -1022,7 +1159,19 @@ fn new_sid() -> Sid {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::num::NonZeroU16;
     use std::sync::atomic::AtomicUsize;
+
+    fn nz(n: u16) -> NonZeroU16 {
+        NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+    }
+
+    /// the rows a terminal of `size` shows after these bytes
+    fn shown_bytes(size: Size, bytes: &[u8]) -> Vec<String> {
+        let mut t = vt100::Parser::new(nz(size.rows), nz(size.cols), 0);
+        t.process(bytes);
+        t.screen().rows(0, size.cols).collect()
+    }
 
     const ME: Key = [7; 32];
     const SMALL: Size = Size { rows: 24, cols: 80 };
@@ -1300,9 +1449,10 @@ mod tests {
         until_shows(&mut c, &mut t, "below");
         assert_eq!(s.size(), SMALL);
         let session: Vec<String> = {
-            let st = s.state.lock().unwrap();
-            let screen = st.parser.as_ref().unwrap().screen();
-            screen.rows(0, 80).collect()
+            let mut st = s.state.lock().unwrap();
+            let screen = st.screen.as_mut().unwrap();
+            let bytes = crate::draw::full(&crate::draw::frame(screen, 0, None).0);
+            shown_bytes(SMALL, &bytes)
         };
         let have = rows(&t);
         assert_eq!(have[..24], session[..]);
@@ -1440,7 +1590,7 @@ mod tests {
     #[test]
     fn a_redraw_reproduces_the_alternate_screen_and_the_modes() {
         let h = hub();
-        let shown = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1h\x1b[?25l\x1b[1;31mhello\x1b[0m\x1b[3;5Hthere";
+        let shown = "\x1b[?1049h\x1b[1;1H\x1b[?2004h\x1b[?1000h\x1b[?1h\x1b[?25l\x1b[1;31mhello\x1b[0m\x1b[3;5Hthere";
         let s = h
             .open("a".into(), gated(&format!("printf '{shown}'; read h")))
             .unwrap();
@@ -1864,17 +2014,18 @@ mod tests {
         let live = rows(&t);
         let top = number(&live[0]);
         assert!(top > 1 && !live[0].contains('/'), "{live:?}");
-        c.scroll(5);
+        // Shift+PageUp: a page is the rows less two
+        c.input(0, PAGE_UP);
         redraw(&mut c, &mut t);
         let back = rows(&t);
-        assert!(back[0].contains(" 5/"), "{back:?}");
-        assert_eq!(number(&back[0]), top - 5);
+        assert!(back[0].contains(" 8/"), "{back:?}");
+        assert_eq!(number(&back[0]), top - 8);
         for (i, row) in back.iter().enumerate().skip(1) {
-            assert_eq!(number(row), top - 5 + i as u32, "{back:?}");
+            assert_eq!(number(row), top - 8 + i as u32, "{back:?}");
         }
         assert!(!t.screen().contents().contains("END"));
         assert!(t.screen().hide_cursor());
-        c.input(0, b"x");
+        c.input(PAGE_UP.len() as u64, b"x");
         redraw(&mut c, &mut t);
         assert_eq!(rows(&t), live);
         assert!(!t.screen().hide_cursor());
@@ -1889,14 +2040,14 @@ mod tests {
         let other = s.attach(TEN, None, false).unwrap();
         let mut t = term(TEN);
         until_shows(&mut c, &mut t, "END");
-        c.scroll(5);
+        c.input(0, PAGE_UP);
         redraw(&mut c, &mut t);
         let before = rows(&t);
         let top = number(&before[0]);
-        assert!(before[0].contains(" 5/"), "{before:?}");
+        assert!(before[0].contains(" 8/"), "{before:?}");
         other.input(0, b"\n");
         watchdog(&c);
-        while !rows(&t)[0].contains(" 15/") {
+        while !rows(&t)[0].contains(" 18/") {
             let Some(m) = c.next() else {
                 panic!("the stream ended: {before:?}");
             };

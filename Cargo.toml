@@ -28,13 +28,18 @@ postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 # iroh's runtime, in delishd only
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
-# a session's screen, redrawn for a client that attaches
-vt100 = "0.18"
+# a session's screen (its grid, scrollback, selection and the answers to the program's queries), drawn for each client
+# by draw.rs. UI-free; serde is for its configuration files, which delish has none of
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 n0-future = "0.3"
 # peers on the same network, by mDNS, on every interface (iroh's own wrapper of it uses only the default one)
 swarm-discovery = "=0.6.6"
 # the interfaces to advertise on, already iroh's
 netdev = "0.48"
+
+[dev-dependencies]
+# what a terminal would show, to check the frames against
+vt100 = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

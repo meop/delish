@@ -1,18 +1,303 @@
 //! A session's screen as each client's terminal shows it: every row placed where it belongs, so a terminal of any size
 //! shows the session's box cell for cell, from the live screen or from as far back in its scrollback as that client
-//! has scrolled; and the mouse, which goes to the program when it asked for it, and otherwise scrolls.
+//! has scrolled; and the mouse, which goes to the program when it asked for it, and otherwise scrolls and selects.
+//!
+//! The screen is `alacritty_terminal`'s `Term`, fed the program's output. What a terminal emulator answers or the
+//! program says to the terminal (queries, the title, the bell, clipboard copies) comes out of it as events, which
+//! [`Screen::feed`] turns into the bytes to write back to the program and the bytes to tell every client.
 //!
 //! A client's terminal is on its alternate screen for as long as it is attached: what is drawn there never mixes with
 //! the terminal's own scrollback, and the terminal shows what it had before once the client leaves.
 
-use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::SelectionType;
+use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb, StdSyncHandler,
+};
 
 /// the lines of scrollback a session keeps
 pub const SCROLLBACK: usize = 10_000;
 /// the lines one notch of the mouse wheel scrolls
 pub const WHEEL: usize = 3;
+/// two presses this close in time, on the same cell, are a double click (a triple click, a third)
+pub const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// the size of a cell in pixels, for the programs that ask how big the window is
+const CELL: (u16, u16) = (8, 16);
 
-/// what one client was last drawn
+pub use alacritty_terminal::selection::Selection;
+
+/// what the program's events leave in a queue until the screen has been fed
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<Event>>>);
+
+impl EventListener for Events {
+    fn send_event(&self, event: Event) {
+        match event {
+            // the rest is read off the screen when it is drawn, or has nobody to tell
+            Event::Wakeup
+            | Event::MouseCursorDirty
+            | Event::CursorBlinkingChange
+            | Event::Exit
+            | Event::ChildExit(_) => {}
+            e => self.0.lock().unwrap().push(e),
+        }
+    }
+}
+
+/// what feeding a screen the program's output asks for
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// answers to the program's queries, for its input
+    pub reply: Vec<u8>,
+    /// what every client's terminal is told: the title, the bell, the program's clipboard copies
+    pub tell: Vec<u8>,
+}
+
+/// a session's screen: the grid and scrollback, and what the program has set on it
+pub struct Screen {
+    term: Term<Events>,
+    parser: Processor<StdSyncHandler>,
+    events: Events,
+    title: Option<String>,
+}
+
+fn dims(rows: u16, cols: u16) -> TermSize {
+    TermSize::new(
+        usize::from(cols).max(alacritty_terminal::term::MIN_COLUMNS),
+        usize::from(rows).max(alacritty_terminal::term::MIN_SCREEN_LINES),
+    )
+}
+
+impl Screen {
+    pub fn new(rows: u16, cols: u16) -> Screen {
+        let events = Events::default();
+        let config = Config {
+            scrolling_history: SCROLLBACK,
+            // never a real shape: a program that has not set one leaves the terminal's own (`ESC [ 0 SP q`)
+            default_cursor_style: CursorStyle {
+                shape: CursorShape::Hidden,
+                blinking: false,
+            },
+            kitty_keyboard: true,
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        Screen {
+            term: Term::new(config, &dims(rows, cols), events.clone()),
+            parser: Processor::new(),
+            events,
+            title: None,
+        }
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.term.resize(dims(rows, cols));
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.term.screen_lines() as u16
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.term.columns() as u16
+    }
+
+    /// the lines of scrollback there are now
+    pub fn scrollback(&self) -> usize {
+        self.term.history_size()
+    }
+
+    /// the program's last title, which a client that attaches is told
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// whether the program is on its alternate screen
+    pub fn alternate(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// which mouse events the program asked for, and how it wants them
+    pub fn mouse(&self) -> (MouseMode, MouseEncoding) {
+        let m = self.term.mode();
+        let mode = if m.contains(TermMode::MOUSE_MOTION) {
+            MouseMode::AnyMotion
+        } else if m.contains(TermMode::MOUSE_DRAG) {
+            MouseMode::ButtonMotion
+        } else if m.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseMode::PressRelease
+        } else {
+            MouseMode::None
+        };
+        let encoding = if m.contains(TermMode::SGR_MOUSE) {
+            MouseEncoding::Sgr
+        } else if m.contains(TermMode::UTF8_MOUSE) {
+            MouseEncoding::Utf8
+        } else {
+            MouseEncoding::Default
+        };
+        (mode, encoding)
+    }
+
+    /// when a synchronized update (`ESC [ ? 2026 h`) the program began runs out; until it ends or that time comes the
+    /// screen is not drawn
+    pub fn syncing(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// the output of the program, applied
+    pub fn feed(&mut self, bytes: &[u8]) -> Heard {
+        self.parser.advance(&mut self.term, bytes);
+        self.heard()
+    }
+
+    /// a synchronized update that ran out of time at `now` is applied as it is
+    pub fn settle(&mut self, now: Instant) -> Heard {
+        if self.syncing().is_some_and(|until| until <= now) {
+            self.parser.stop_sync(&mut self.term);
+        }
+        self.heard()
+    }
+
+    fn heard(&mut self) -> Heard {
+        let events = std::mem::take(&mut *self.events.0.lock().unwrap());
+        let mut heard = Heard::default();
+        for event in events {
+            match event {
+                Event::PtyWrite(text) => heard.reply.extend(text.as_bytes()),
+                Event::ColorRequest(index, format) => {
+                    heard.reply.extend(format(self.color(index)).as_bytes());
+                }
+                Event::TextAreaSizeRequest(format) => {
+                    let size = WindowSize {
+                        num_lines: self.rows(),
+                        num_cols: self.cols(),
+                        cell_width: CELL.0,
+                        cell_height: CELL.1,
+                    };
+                    heard.reply.extend(format(size).as_bytes());
+                }
+                Event::Title(title) => {
+                    let title = clean(&title);
+                    heard.tell.extend(set_title(&title));
+                    self.title = Some(title);
+                }
+                Event::ResetTitle => {
+                    heard.tell.extend(set_title(""));
+                    self.title = None;
+                }
+                Event::Bell => heard.tell.push(7),
+                Event::ClipboardStore(kind, text) => heard.tell.extend(clipboard_for(
+                    match kind {
+                        ClipboardType::Clipboard => 'c',
+                        ClipboardType::Selection => 'p',
+                    },
+                    &text,
+                )),
+                // a program reading the clipboard of a client's machine is not something delish gives
+                Event::ClipboardLoad(..) => {}
+                Event::Wakeup
+                | Event::MouseCursorDirty
+                | Event::CursorBlinkingChange
+                | Event::Exit
+                | Event::ChildExit(_) => {}
+            }
+        }
+        heard
+    }
+
+    /// the colour a program asked for: the one it set, else the default of delish's own palette
+    fn color(&self, index: usize) -> Rgb {
+        self.term.colors()[index].unwrap_or_else(|| default_color(index))
+    }
+
+    /// `selection`, moved up as the screen scrolled `by` lines
+    pub fn scrolled(&self, selection: Selection, by: usize) -> Option<Selection> {
+        let range = Line(0)..Line(self.term.screen_lines() as i32);
+        selection.rotate(&self.term, &range, by as i32)
+    }
+
+    /// the text a selection covers
+    pub fn text(&mut self, selection: &Selection) -> String {
+        let was = self.term.selection.replace(selection.clone());
+        let text = self.term.selection_to_string().unwrap_or_default();
+        self.term.selection = was;
+        text
+    }
+
+    /// the cell at (row, col) of a view `back` lines into the scrollback
+    fn point(&self, back: usize, (row, col): (u16, u16)) -> Point {
+        let line = i32::from(row) - back as i32;
+        let line = Line(line).grid_clamp_to(&self.term);
+        Point::new(line, Column(usize::from(col).min(self.term.columns() - 1)))
+    }
+}
+
+trait ClampLine {
+    fn grid_clamp_to<D: Dimensions>(self, d: &D) -> Line;
+}
+
+impl ClampLine for Line {
+    fn grid_clamp_to<D: Dimensions>(self, d: &D) -> Line {
+        Line(self.0.clamp(d.topmost_line().0, d.bottommost_line().0))
+    }
+}
+
+/// the colours of xterm's palette, and delish's dark foreground and background
+fn default_color(index: usize) -> Rgb {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x00, 0x00),
+        (0x00, 0xcd, 0x00),
+        (0xcd, 0xcd, 0x00),
+        (0x00, 0x00, 0xee),
+        (0xcd, 0x00, 0xcd),
+        (0x00, 0xcd, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x7f, 0x7f, 0x7f),
+        (0xff, 0x00, 0x00),
+        (0x00, 0xff, 0x00),
+        (0xff, 0xff, 0x00),
+        (0x5c, 0x5c, 0xff),
+        (0xff, 0x00, 0xff),
+        (0x00, 0xff, 0xff),
+        (0xff, 0xff, 0xff),
+    ];
+    let (r, g, b) = match index {
+        0..16 => ANSI[index],
+        16..232 => {
+            let n = index - 16;
+            let level = |i: usize| [0, 0x5f, 0x87, 0xaf, 0xd7, 0xff][i];
+            (level(n / 36), level(n / 6 % 6), level(n % 6))
+        }
+        232..=255 => {
+            let v = 8 + 10 * (index - 232) as u8;
+            (v, v, v)
+        }
+        257 => (0, 0, 0),
+        _ => (0xd8, 0xd8, 0xd8),
+    };
+    Rgb { r, g, b }
+}
+
+/// a string that goes inside an escape sequence: no control characters
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+pub fn set_title(title: &str) -> Vec<u8> {
+    format!("\x1b]2;{title}\x1b\\").into_bytes()
+}
+
+/// what changed on the screen at a client: what was last drawn
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Frame {
     rows: Vec<String>,
@@ -20,81 +305,77 @@ pub struct Frame {
     modes: String,
 }
 
-/// text a client is selecting with the mouse: from the cell pressed to the cell the mouse is on, (row, col) in its view
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Selection {
-    pub from: (u16, u16),
-    pub to: (u16, u16),
-}
-
-impl Selection {
-    /// first and last cell, in reading order
-    fn span(&self) -> ((u16, u16), (u16, u16)) {
-        if self.from <= self.to {
-            (self.from, self.to)
-        } else {
-            (self.to, self.from)
-        }
-    }
-}
-
 /// the screen at `back` lines into the scrollback (0: live), as a frame, with any selection shown reversed; `back` is
 /// clamped to what the scrollback holds and returned as it was drawn
-pub fn frame(
-    parser: &mut vt100::Parser,
-    back: usize,
-    selection: Option<Selection>,
-) -> (Frame, usize) {
-    let screen = parser.screen_mut();
-    screen.set_scrollback(back);
-    let back = screen.scrollback();
-    let total = screen.scrollback_len();
-    let (_, cols) = screen.size();
-    let cols = cols.get();
-    let mut rows: Vec<String> = screen.rows_formatted(0, cols).collect();
-    if let Some(sel) = selection {
-        let ((r0, c0), (r1, c1)) = sel.span();
-        for r in r0..=r1.min(rows.len().saturating_sub(1) as u16) {
-            let (from, to) = (
-                if r == r0 { c0 } else { 0 },
-                if r == r1 { c1 } else { cols - 1 },
-            );
-            let text = screen.contents_between(r, from, r, to + 1);
-            rows[usize::from(r)].push_str(&format!(
-                "\x1b[{};{}H\x1b[7m{text}\x1b[m",
-                r + 1,
-                from + 1
-            ));
+pub fn frame(screen: &mut Screen, back: usize, selection: Option<&Selection>) -> (Frame, usize) {
+    let term = &mut screen.term;
+    let back = back.min(term.history_size());
+    term.grid_mut().scroll_display(Scroll::Bottom);
+    term.grid_mut().scroll_display(Scroll::Delta(back as i32));
+    term.selection = selection.cloned();
+    let cols = term.columns();
+    let n = term.screen_lines();
+    let content = term.renderable_content();
+    let (range, at) = (content.selection, content.cursor.point);
+    let mut rows = Vec::with_capacity(n);
+    for r in 0..n {
+        let line = Line(r as i32 - back as i32);
+        let mut row = Row::default();
+        let mut c = 0;
+        while c < cols {
+            let point = Point::new(line, Column(c));
+            let cell = &term.grid()[point];
+            let mut selected = range.is_some_and(|s| s.contains(point));
+            if cell.flags.contains(Flags::WIDE_CHAR) {
+                selected |= range.is_some_and(|s| s.contains(Point::new(line, Column(c + 1))));
+            }
+            row.cell(cell, selected);
+            c += 1;
         }
+        rows.push(row.finish());
     }
-    if back > 0
-        && let Some(first) = rows.first_mut()
-    {
+    let cursor = (back == 0 && term.mode().contains(TermMode::SHOW_CURSOR))
+        .then_some((at.line.0 as u16, at.column.0 as u16));
+    let style = term.cursor_style();
+    let mode = *term.mode();
+    term.selection = None;
+    term.grid_mut().scroll_display(Scroll::Bottom);
+    if back > 0 {
+        let total = screen.term.history_size();
         // where the view is, in the box's top right corner, reversed
         let mark = format!(" {back}/{total} ");
-        let at = usize::from(cols).saturating_sub(mark.chars().count()) + 1;
-        first.push_str(&format!("\x1b[1;{at}H\x1b[7m{mark}\x1b[m"));
+        let at = cols.saturating_sub(mark.chars().count()) + 1;
+        if let Some(first) = rows.first_mut() {
+            first.push_str(&format!("\x1b[1;{at}H\x1b[7m{mark}\x1b[m"));
+        }
     }
-    let cursor = (back == 0 && !screen.hide_cursor()).then(|| screen.cursor_position());
+    let kitty = [
+        (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+        (TermMode::REPORT_EVENT_TYPES, 2),
+        (TermMode::REPORT_ALTERNATE_KEYS, 4),
+        (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+        (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+    ]
+    .iter()
+    .filter(|(m, _)| mode.contains(*m))
+    .fold(0, |a, (_, bit)| a | bit);
+    let shape = match (style.shape, style.blinking) {
+        (CursorShape::Hidden, _) => 0,
+        (CursorShape::Block | CursorShape::HollowBlock, true) => 1,
+        (CursorShape::Block | CursorShape::HollowBlock, false) => 2,
+        (CursorShape::Underline, true) => 3,
+        (CursorShape::Underline, false) => 4,
+        (CursorShape::Beam, true) => 5,
+        (CursorShape::Beam, false) => 6,
+    };
+    let on = |m, h, l| if mode.contains(m) { h } else { l };
     let modes = format!(
-        "{}{}{}",
-        if screen.application_keypad() {
-            "\x1b="
-        } else {
-            "\x1b>"
-        },
-        if screen.application_cursor() {
-            "\x1b[?1h"
-        } else {
-            "\x1b[?1l"
-        },
-        if screen.bracketed_paste() {
-            "\x1b[?2004h"
-        } else {
-            "\x1b[?2004l"
-        },
+        "{}{}{}{}\x1b[={kitty};1u\x1b[{shape} q",
+        on(TermMode::APP_KEYPAD, "\x1b=", "\x1b>"),
+        on(TermMode::APP_CURSOR, "\x1b[?1h", "\x1b[?1l"),
+        on(TermMode::BRACKETED_PASTE, "\x1b[?2004h", "\x1b[?2004l"),
+        on(TermMode::FOCUS_IN_OUT, "\x1b[?1004h", "\x1b[?1004l"),
     );
-    screen.set_scrollback(0);
     (
         Frame {
             rows,
@@ -105,19 +386,190 @@ pub fn frame(
     )
 }
 
-/// the selected text, as the client's view shows it
-pub fn selected(parser: &mut vt100::Parser, back: usize, selection: Selection) -> String {
-    let screen = parser.screen_mut();
-    screen.set_scrollback(back);
-    let ((r0, c0), (r1, c1)) = selection.span();
-    let text = screen.contents_between(r0, c0, r1, c1 + 1);
-    screen.set_scrollback(0);
-    text
+/// what a cell looks like, apart from what it says
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Style {
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+    underline: Option<Color>,
 }
 
-/// text for the client's clipboard: OSC 52, which the terminal puts on the clipboard of the machine it runs on
+const SHOWN: Flags = Flags::BOLD
+    .union(Flags::DIM)
+    .union(Flags::ITALIC)
+    .union(Flags::INVERSE)
+    .union(Flags::HIDDEN)
+    .union(Flags::STRIKEOUT)
+    .union(Flags::ALL_UNDERLINES);
+
+impl Default for Style {
+    fn default() -> Style {
+        Style {
+            fg: Color::Named(NamedColor::Foreground),
+            bg: Color::Named(NamedColor::Background),
+            flags: Flags::empty(),
+            underline: None,
+        }
+    }
+}
+
+impl Style {
+    /// the escape that makes it so, from any other
+    fn sgr(&self) -> String {
+        let mut p = String::from("0");
+        let f = self.flags;
+        for (flag, code) in [
+            (Flags::BOLD, "1"),
+            (Flags::DIM, "2"),
+            (Flags::ITALIC, "3"),
+            (Flags::INVERSE, "7"),
+            (Flags::HIDDEN, "8"),
+            (Flags::STRIKEOUT, "9"),
+        ] {
+            if f.contains(flag) {
+                p.push(';');
+                p.push_str(code);
+            }
+        }
+        for (flag, code) in [
+            (Flags::UNDERCURL, "4:3"),
+            (Flags::DOTTED_UNDERLINE, "4:4"),
+            (Flags::DASHED_UNDERLINE, "4:5"),
+            (Flags::DOUBLE_UNDERLINE, "4:2"),
+            (Flags::UNDERLINE, "4"),
+        ] {
+            if f.contains(flag) {
+                p.push(';');
+                p.push_str(code);
+                break;
+            }
+        }
+        color(&mut p, self.fg, 30, 90, "38");
+        color(&mut p, self.bg, 40, 100, "48");
+        match self.underline {
+            Some(Color::Spec(c)) => p.push_str(&format!(";58:2::{}:{}:{}", c.r, c.g, c.b)),
+            Some(Color::Indexed(i)) => p.push_str(&format!(";58:5:{i}")),
+            Some(Color::Named(n)) if (n as usize) < 16 => {
+                p.push_str(&format!(";58:5:{}", n as usize))
+            }
+            _ => {}
+        }
+        format!("\x1b[{p}m").replace("[0m", "[m")
+    }
+}
+
+/// a colour as SGR parameters; the terminal's own foreground and background are none
+fn color(p: &mut String, c: Color, base: u8, bright: u8, extended: &str) {
+    let named = |n: usize| match n {
+        0..8 => Some(format!(";{}", usize::from(base) + n)),
+        8..16 => Some(format!(";{}", usize::from(bright) + n - 8)),
+        // the dim colours stand for the plain ones; foreground, background and cursor are the terminal's own
+        259..267 => named_dim(base, n - 259),
+        _ => None,
+    };
+    fn named_dim(base: u8, n: usize) -> Option<String> {
+        Some(format!(";{}", usize::from(base) + n))
+    }
+    match c {
+        Color::Named(n) => p.push_str(&named(n as usize).unwrap_or_default()),
+        Color::Indexed(i) => p.push_str(&format!(";{extended};5;{i}")),
+        Color::Spec(c) => p.push_str(&format!(";{extended};2;{};{};{}", c.r, c.g, c.b)),
+    }
+}
+
+fn open_link(link: &Hyperlink) -> String {
+    format!(
+        "\x1b]8;id={};{}\x1b\\",
+        clean(link.id()).replace([';', ':'], "_"),
+        clean(link.uri())
+    )
+}
+
+const CLOSE_LINK: &str = "\x1b]8;;\x1b\\";
+
+/// one row of cells as a string of text, SGR and OSC 8
+#[derive(Default)]
+struct Row {
+    out: String,
+    style: Style,
+    link: Option<Hyperlink>,
+    /// blank cells not written yet: the row ends in as many as the terminal's own clear gives
+    blanks: usize,
+}
+
+impl Row {
+    fn cell(&mut self, cell: &Cell, selected: bool) {
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                self.blanks += 1;
+            }
+            return;
+        }
+        let mut flags = cell.flags & SHOWN;
+        if selected {
+            flags ^= Flags::INVERSE;
+        }
+        let style = Style {
+            fg: cell.fg,
+            bg: cell.bg,
+            flags,
+            underline: cell.underline_color(),
+        };
+        let link = cell.hyperlink();
+        let blank = cell.c == ' '
+            && cell.zerowidth().is_none_or(<[char]>::is_empty)
+            && style == Style::default()
+            && link.is_none();
+        if blank {
+            self.blanks += 1;
+            return;
+        }
+        if self.blanks > 0 {
+            self.set(Style::default(), None);
+            self.out.extend(std::iter::repeat_n(' ', self.blanks));
+            self.blanks = 0;
+        }
+        self.set(style, link);
+        self.out.push(cell.c);
+        for c in cell.zerowidth().into_iter().flatten() {
+            self.out.push(*c);
+        }
+    }
+
+    fn set(&mut self, style: Style, link: Option<Hyperlink>) {
+        if link != self.link {
+            if self.link.is_some() {
+                self.out.push_str(CLOSE_LINK);
+            }
+            if let Some(l) = &link {
+                self.out.push_str(&open_link(l));
+            }
+            self.link = link;
+        }
+        if style != self.style {
+            self.out.push_str(&style.sgr());
+            self.style = style;
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.set(Style::default(), None);
+        self.out
+    }
+}
+
+/// text for a clipboard: OSC 52, which the terminal puts on the clipboard of the machine it runs on
+pub fn clipboard_for(clipboard: char, text: &str) -> Vec<u8> {
+    format!("\x1b]52;{clipboard};{}\x07", base64(text.as_bytes())).into_bytes()
+}
+
+/// text for the client's clipboard
 pub fn clipboard(text: &str) -> Vec<u8> {
-    format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).into_bytes()
+    clipboard_for('c', text)
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -183,6 +635,107 @@ fn cursor(f: &Frame) -> String {
     }
 }
 
+/// what one client is selecting with the mouse, and the presses that began it
+#[derive(Default)]
+pub struct Pointer {
+    pub selection: Option<Selection>,
+    down: bool,
+    moved: bool,
+    last: Option<(Instant, (u16, u16), u8)>,
+}
+
+impl Pointer {
+    pub fn clear(&mut self) {
+        self.selection = None;
+        self.down = false;
+    }
+
+    /// the left button pressed at a cell of a view `back` lines back: a click starts a selection, a second press on
+    /// the same cell in time takes the word, a third the line
+    pub fn press(&mut self, screen: &Screen, back: usize, at: (u16, u16), now: Instant) {
+        let count = match self.last {
+            Some((when, cell, n))
+                if cell == at && now.duration_since(when) <= MULTI_CLICK && n < 3 =>
+            {
+                n + 1
+            }
+            _ => 1,
+        };
+        self.last = Some((now, at, count));
+        let kind = match count {
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        let mut sel = Selection::new(kind, screen.point(back, at), Side::Left);
+        sel.include_all();
+        self.selection = Some(sel);
+        self.down = true;
+        self.moved = false;
+    }
+
+    /// the mouse dragged with the button down to a cell of a box of `rows` rows: the selection reaches it. On the
+    /// box's first or last row the view scrolls a line further, as the mouse goes on past the edge; the view's new
+    /// distance back is returned
+    pub fn drag(&mut self, screen: &Screen, back: usize, m: &Mouse, rows: u16, cols: u16) -> usize {
+        let Some(sel) = self.down.then_some(self.selection.as_mut()).flatten() else {
+            return back;
+        };
+        let history = screen.scrollback();
+        let back = if m.row <= 1 {
+            (back + 1).min(history)
+        } else if m.row >= rows && rows > 1 {
+            back.saturating_sub(1)
+        } else {
+            back
+        };
+        let at = m.cell(rows, cols);
+        let to = screen.point(back, at);
+        sel.update(to, Side::Left);
+        sel.include_all();
+        self.moved = true;
+        back
+    }
+
+    /// the button let go: the text selected, or none (and no selection) for a click that did not move
+    pub fn release(&mut self, screen: &mut Screen) -> Option<String> {
+        if !std::mem::take(&mut self.down) {
+            return None;
+        }
+        let sel = self.selection.clone()?;
+        if sel.ty == SelectionType::Simple && !self.moved {
+            self.selection = None;
+            return None;
+        }
+        let text = screen.text(&sel);
+        if text.is_empty() {
+            self.selection = None;
+            return None;
+        }
+        Some(text)
+    }
+}
+
+/// which mouse events a program asked its terminal for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseMode {
+    None,
+    /// buttons pressed and let go
+    PressRelease,
+    /// and the mouse moved with a button down
+    ButtonMotion,
+    /// and the mouse moved
+    AnyMotion,
+}
+
+/// how a program asked for them to be written
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEncoding {
+    Default,
+    Utf8,
+    Sgr,
+}
+
 /// a mouse event as the client's terminal reports it, in SGR's encoding
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mouse {
@@ -245,23 +798,18 @@ pub fn mice(data: &[u8]) -> Vec<Mouse> {
 }
 
 /// what the program gets for a mouse event, as it asked for them; none when it did not ask for this kind
-pub fn for_program(
-    m: &Mouse,
-    mode: MouseProtocolMode,
-    encoding: MouseProtocolEncoding,
-) -> Option<Vec<u8>> {
+pub fn for_program(m: &Mouse, mode: MouseMode, encoding: MouseEncoding) -> Option<Vec<u8>> {
     let wanted = match mode {
-        MouseProtocolMode::None => false,
-        MouseProtocolMode::Press => m.press && !m.motion(),
-        MouseProtocolMode::PressRelease => !m.motion(),
-        MouseProtocolMode::ButtonMotion => !m.motion() || m.button & 3 != 3,
-        MouseProtocolMode::AnyMotion => true,
+        MouseMode::None => false,
+        MouseMode::PressRelease => !m.motion(),
+        MouseMode::ButtonMotion => !m.motion() || m.button & 3 != 3,
+        MouseMode::AnyMotion => true,
     };
     if !wanted {
         return None;
     }
     Some(match encoding {
-        MouseProtocolEncoding::Sgr => format!(
+        MouseEncoding::Sgr => format!(
             "\x1b[<{};{};{}{}",
             m.button,
             m.col,
@@ -269,7 +817,7 @@ pub fn for_program(
             if m.press { 'M' } else { 'm' }
         )
         .into_bytes(),
-        MouseProtocolEncoding::Default | MouseProtocolEncoding::Utf8 => {
+        MouseEncoding::Default | MouseEncoding::Utf8 => {
             // the old encoding has no release of a particular button: a release is button 3
             let button = if m.press {
                 m.button
@@ -285,15 +833,15 @@ pub fn for_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU16;
 
-    fn parser(rows: u16, cols: u16) -> vt100::Parser {
-        let nz = |n| std::num::NonZeroU16::new(n).unwrap();
-        vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK)
+    fn nz(n: u16) -> NonZeroU16 {
+        NonZeroU16::new(n).unwrap()
     }
 
     /// what a terminal of `rows` x `cols` shows after `bytes`
     fn shown(rows: u16, cols: u16, bytes: &[u8]) -> vt100::Parser {
-        let mut t = parser(rows, cols);
+        let mut t = vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK);
         t.process(bytes);
         t
     }
@@ -302,11 +850,30 @@ mod tests {
         t.screen().rows(0, cols).take(n).collect()
     }
 
+    fn screen_with(rows: u16, cols: u16, bytes: &[u8]) -> Screen {
+        let mut s = Screen::new(rows, cols);
+        s.feed(bytes);
+        s
+    }
+
+    /// the bytes that draw the screen as it is, whole
+    fn drawn(s: &mut Screen) -> String {
+        String::from_utf8(full(&frame(s, 0, None).0)).unwrap()
+    }
+
+    fn drag_to(row: u16, col: u16) -> Mouse {
+        Mouse {
+            button: 32,
+            col,
+            row,
+            press: true,
+        }
+    }
+
     #[test]
     fn a_larger_terminal_shows_a_wrapped_line_as_the_session_wraps_it() {
-        let mut p = parser(4, 10);
-        p.process("a".repeat(25).as_bytes());
-        let (f, _) = frame(&mut p, 0, None);
+        let mut s = screen_with(4, 10, "a".repeat(25).as_bytes());
+        let (f, _) = frame(&mut s, 0, None);
         let big = shown(10, 40, &full(&f));
         assert_eq!(
             lines(&big, 3, 40),
@@ -317,11 +884,10 @@ mod tests {
 
     #[test]
     fn what_changed_is_drawn_and_leaves_the_terminal_as_a_full_draw_would() {
-        let mut p = parser(4, 10);
-        p.process(b"one\r\ntwo");
-        let (a, _) = frame(&mut p, 0, None);
-        p.process(b"\r\nthree\x1b[1;1Hx");
-        let (b, _) = frame(&mut p, 0, None);
+        let mut s = screen_with(4, 10, b"one\r\ntwo");
+        let (a, _) = frame(&mut s, 0, None);
+        s.feed(b"\r\nthree\x1b[1;1Hx");
+        let (b, _) = frame(&mut s, 0, None);
         let mut bytes = full(&a);
         let d = diff(&b, &a);
         assert!(d.len() < full(&b).len());
@@ -337,11 +903,11 @@ mod tests {
 
     #[test]
     fn scrolled_back_the_view_shows_older_lines_and_where_it_is() {
-        let mut p = parser(3, 20);
+        let mut s = Screen::new(3, 20);
         for i in 0..10 {
-            p.process(format!("line {i}\r\n").as_bytes());
+            s.feed(format!("line {i}\r\n").as_bytes());
         }
-        let (f, back) = frame(&mut p, 2, None);
+        let (f, back) = frame(&mut s, 2, None);
         assert_eq!(back, 2);
         let t = shown(3, 20, &full(&f));
         let rows = lines(&t, 3, 20);
@@ -349,42 +915,354 @@ mod tests {
         assert!(rows[0].ends_with(" 2/8 "), "{rows:?}");
         assert_eq!(rows[1], "line 7");
         assert!(t.screen().hide_cursor());
-        assert_eq!(p.screen().scrollback(), 0, "the shared screen is left live");
+        assert_eq!(
+            s.term.grid().display_offset(),
+            0,
+            "the shared screen is left live"
+        );
     }
 
     #[test]
     fn scrolling_past_the_oldest_line_stops_there() {
-        let mut p = parser(3, 20);
+        let mut s = Screen::new(3, 20);
         for i in 0..5 {
-            p.process(format!("line {i}\r\n").as_bytes());
+            s.feed(format!("line {i}\r\n").as_bytes());
         }
-        assert_eq!(frame(&mut p, 1000, None).1, 3);
+        assert_eq!(frame(&mut s, 1000, None).1, 3);
     }
 
     #[test]
     fn the_programs_modes_reach_the_terminal_but_not_the_mouse_or_alternate_screen() {
-        let mut p = parser(3, 20);
-        p.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h");
-        let bytes = String::from_utf8(full(&frame(&mut p, 0, None).0)).unwrap();
+        let mut s = screen_with(
+            3,
+            20,
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h\x1b[?1004h",
+        );
+        let bytes = drawn(&mut s);
         assert!(bytes.contains("\x1b[?2004h") && bytes.contains("\x1b[?1h"));
+        assert!(bytes.contains("\x1b[?1004h"), "focus reporting is passed");
         assert!(!bytes.contains("1000h") && !bytes.contains("1006h") && !bytes.contains("1049"));
+        s.feed(b"\x1b[?1004l");
+        assert!(drawn(&mut s).contains("\x1b[?1004l"));
+    }
+
+    #[test]
+    fn the_cursor_shape_comes_out_as_the_program_set_it() {
+        let mut s = Screen::new(3, 20);
+        assert!(drawn(&mut s).contains("\x1b[0 q"), "the terminal's own");
+        for (set, want) in [
+            ("\x1b[1 q", "\x1b[1 q"),
+            ("\x1b[2 q", "\x1b[2 q"),
+            ("\x1b[3 q", "\x1b[3 q"),
+            ("\x1b[4 q", "\x1b[4 q"),
+            ("\x1b[5 q", "\x1b[5 q"),
+            ("\x1b[6 q", "\x1b[6 q"),
+            ("\x1b[0 q", "\x1b[0 q"),
+        ] {
+            s.feed(set.as_bytes());
+            assert!(drawn(&mut s).contains(want), "{set:?}");
+        }
+        let before = frame(&mut s, 0, None).0;
+        s.feed(b"\x1b[5 q");
+        let d = diff(&frame(&mut s, 0, None).0, &before);
+        assert!(String::from_utf8(d).unwrap().contains("\x1b[5 q"));
+    }
+
+    #[test]
+    fn the_kitty_keyboard_flags_the_program_enabled_come_out_as_modes() {
+        let mut s = Screen::new(3, 20);
+        assert!(drawn(&mut s).contains("\x1b[=0;1u"));
+        s.feed(b"\x1b[>1u");
+        assert!(drawn(&mut s).contains("\x1b[=1;1u"));
+        s.feed(b"\x1b[>9u");
+        assert!(drawn(&mut s).contains("\x1b[=9;1u"));
+        s.feed(b"\x1b[<2u");
+        assert!(drawn(&mut s).contains("\x1b[=0;1u"));
+    }
+
+    #[test]
+    fn a_hyperlink_comes_out_as_osc_8_around_its_cells_and_no_others() {
+        let mut s = screen_with(
+            3,
+            30,
+            b"a \x1b]8;id=k;http://e.com/x\x1b\\link\x1b]8;;\x1b\\ b",
+        );
+        let bytes = drawn(&mut s);
+        assert!(
+            bytes.contains("a \x1b]8;id=k;http://e.com/x\x1b\\link\x1b]8;;\x1b\\ b"),
+            "{bytes:?}"
+        );
+        assert_eq!(bytes.matches("\x1b]8;").count(), 2);
+        let t = shown(3, 30, bytes.as_bytes());
+        assert_eq!(lines(&t, 1, 30), ["a link b"]);
+        // one the program gave no id for gets one of its own, and ends at the row's end
+        let mut s = screen_with(3, 30, b"\x1b]8;;http://e.com/y\x1b\\go\r\nnext");
+        let bytes = drawn(&mut s);
+        assert!(
+            bytes.contains("http://e.com/y\x1b\\go\x1b]8;;\x1b\\"),
+            "{bytes:?}"
+        );
+        assert!(bytes.contains("\x1b]8;id="), "{bytes:?}");
+    }
+
+    #[test]
+    fn colours_weights_wide_and_combining_characters_are_drawn_cell_for_cell() {
+        let mut s = screen_with(
+            3,
+            30,
+            "\x1b[1;31;48;2;1;2;3mX\x1b[m\x1b[38;5;200mY\x1b[m\x1b[94mB\x1b[m\x1b[3;7mI\x1b[m 漢字e\u{301}x"
+                .as_bytes(),
+        );
+        let t = shown(3, 30, drawn(&mut s).as_bytes());
+        let cell = |c| t.screen().cell(0, c).unwrap();
+        assert!(cell(0).bold());
+        assert_eq!(cell(0).fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(cell(0).bgcolor(), vt100::Color::Rgb(1, 2, 3));
+        assert_eq!(cell(1).fgcolor(), vt100::Color::Idx(200));
+        assert_eq!(cell(2).fgcolor(), vt100::Color::Idx(12));
+        assert!(cell(3).italic() && cell(3).inverse());
+        assert_eq!(cell(5).contents(), "漢");
+        assert_eq!(cell(7).contents(), "字");
+        assert_eq!(cell(9).contents(), "e\u{301}");
+        assert_eq!(cell(10).contents(), "x");
+        assert_eq!(t.screen().cursor_position(), (0, 11));
+    }
+
+    #[test]
+    fn underline_styles_and_their_colours_come_out_as_sgr_4_and_58() {
+        let mut s = screen_with(
+            3,
+            40,
+            b"\x1b[4mA\x1b[m\x1b[4:2mB\x1b[m\x1b[4:3mC\x1b[m\x1b[4:4mD\x1b[m\x1b[4:5mE\x1b[m\x1b[4:3;58:2::9:8:7mF\x1b[m\x1b[4;58:5:99mG",
+        );
+        let bytes = drawn(&mut s);
+        for want in [
+            "\x1b[0;4mA",
+            "\x1b[0;4:2mB",
+            "\x1b[0;4:3mC",
+            "\x1b[0;4:4mD",
+            "\x1b[0;4:5mE",
+            "\x1b[0;4:3;58:2::9:8:7mF",
+            "\x1b[0;4;58:5:99mG",
+        ] {
+            assert!(bytes.contains(want), "{want:?} in {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_synchronized_update_is_on_the_screen_whole_when_it_ends_or_when_its_time_is_up() {
+        let mut s = screen_with(3, 20, b"before");
+        s.feed(b"\x1b[?2026h\x1b[2J\x1b[Hone\r\ntwo");
+        assert!(s.syncing().is_some());
+        let mid = drawn(&mut s);
+        assert!(mid.contains("before") && !mid.contains("one"), "{mid:?}");
+        s.feed(b"\r\nthree\x1b[?2026l");
+        assert!(s.syncing().is_none());
+        let after = shown(3, 20, drawn(&mut s).as_bytes());
+        assert_eq!(lines(&after, 3, 20), ["one", "two", "three"]);
+        // an update the program never ends is applied once its time is up
+        s.feed(b"\x1b[?2026h\x1b[2J\x1b[Hlost");
+        let until = s.syncing().unwrap();
+        s.settle(until - Duration::from_millis(1));
+        assert!(!drawn(&mut s).contains("lost"));
+        s.settle(until);
+        assert!(s.syncing().is_none());
+        assert!(drawn(&mut s).contains("lost"));
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_while_scrolled_back_and_where_the_program_left_it_live() {
+        let mut s = Screen::new(3, 20);
+        for i in 0..6 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let live = shown(3, 20, drawn(&mut s).as_bytes());
+        assert!(!live.screen().hide_cursor());
+        assert_eq!(live.screen().cursor_position(), (2, 0));
+        let back = shown(3, 20, &full(&frame(&mut s, 1, None).0));
+        assert!(back.screen().hide_cursor());
+        s.feed(b"\x1b[?25l");
+        assert!(
+            shown(3, 20, drawn(&mut s).as_bytes())
+                .screen()
+                .hide_cursor()
+        );
     }
 
     #[test]
     fn a_selection_is_shown_reversed_and_its_text_is_what_the_view_shows() {
-        let mut p = parser(3, 20);
-        p.process(b"hello world\r\nsecond line");
-        let sel = Selection {
-            from: (1, 3),
-            to: (0, 6),
-        };
-        assert_eq!(selected(&mut p, 0, sel), "world\nseco");
-        let t = shown(3, 20, &full(&frame(&mut p, 0, Some(sel)).0));
+        let mut s = screen_with(4, 20, b"hello world\r\nsecond line");
+        let mut p = Pointer::default();
+        p.press(&s, 0, (1, 3), Instant::now());
+        assert_eq!(p.drag(&s, 0, &drag_to(1, 7), 4, 20), 0);
+        assert_eq!(p.release(&mut s).as_deref(), Some("world\nseco"));
+        let sel = p.selection.clone();
+        let t = shown(4, 20, &full(&frame(&mut s, 0, sel.as_ref()).0));
         assert!(!t.screen().cell(0, 5).unwrap().inverse());
         assert!(t.screen().cell(0, 6).unwrap().inverse());
         assert!(t.screen().cell(1, 3).unwrap().inverse());
         assert!(!t.screen().cell(1, 4).unwrap().inverse());
-        assert_eq!(lines(&t, 2, 20), ["hello world", "second line"]);
+        // the reversed blanks to the row's end are cells too, like a terminal's own selection
+        let rows: Vec<_> = lines(&t, 2, 20)
+            .iter()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        assert_eq!(rows, ["hello world", "second line"]);
+    }
+
+    #[test]
+    fn a_click_that_does_not_move_selects_nothing() {
+        let mut s = screen_with(4, 20, b"hello world");
+        let mut p = Pointer::default();
+        p.press(&s, 0, (0, 3), Instant::now());
+        assert_eq!(p.release(&mut s), None);
+        assert!(p.selection.is_none());
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_and_a_triple_click_the_line() {
+        let mut s = screen_with(4, 30, b"foo bar-baz qux\r\nsecond line");
+        let mut p = Pointer::default();
+        let t0 = Instant::now();
+        let at = (0, 5);
+        p.press(&s, 0, at, t0);
+        assert_eq!(p.release(&mut s), None);
+        p.press(&s, 0, at, t0 + Duration::from_millis(100));
+        assert_eq!(p.release(&mut s).as_deref(), Some("bar-baz"));
+        p.press(&s, 0, at, t0 + Duration::from_millis(200));
+        assert_eq!(p.release(&mut s).as_deref(), Some("foo bar-baz qux\n"));
+        // a fourth begins again
+        p.press(&s, 0, at, t0 + Duration::from_millis(300));
+        assert_eq!(p.release(&mut s), None);
+        // too slow, or on another cell, is a click
+        p.press(&s, 0, at, t0 + Duration::from_millis(300) + MULTI_CLICK * 2);
+        assert_eq!(p.release(&mut s), None);
+        p.press(
+            &s,
+            0,
+            (0, 6),
+            t0 + Duration::from_millis(300) + MULTI_CLICK * 2,
+        );
+        assert_eq!(p.release(&mut s), None);
+        // the word under the double click is drawn reversed while it is held
+        p.press(&s, 0, (1, 8), t0 + Duration::from_secs(10));
+        p.release(&mut s);
+        p.press(
+            &s,
+            0,
+            (1, 8),
+            t0 + Duration::from_secs(10) + Duration::from_millis(50),
+        );
+        let t = shown(4, 30, &full(&frame(&mut s, 0, p.selection.as_ref()).0));
+        assert!(t.screen().cell(1, 7).unwrap().inverse());
+        assert!(!t.screen().cell(1, 6).unwrap().inverse());
+    }
+
+    #[test]
+    fn dragging_past_the_top_scrolls_the_view_and_the_selection_goes_with_it() {
+        let mut s = Screen::new(4, 20);
+        for i in 0..10 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let mut p = Pointer::default();
+        p.press(&s, 0, (2, 0), Instant::now());
+        let mut back = 0;
+        back = p.drag(&s, back, &drag_to(1, 3), 4, 20);
+        assert_eq!(back, 1);
+        back = p.drag(&s, back, &drag_to(0, 3), 4, 20);
+        assert_eq!(back, 2);
+        let text = p.release(&mut s).unwrap();
+        assert!(text.starts_with("ne 5\nline 6\nline 7"), "{text:?}");
+        // and back down, past the bottom
+        p.press(&s, back, (1, 0), Instant::now());
+        assert_eq!(p.drag(&s, back, &drag_to(4, 3), 4, 20), 1);
+        assert_eq!(p.drag(&s, 0, &drag_to(4, 3), 4, 20), 0);
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_lines_as_the_screen_scrolls() {
+        let mut s = Screen::new(4, 20);
+        for i in 0..10 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let mut p = Pointer::default();
+        p.press(&s, 0, (1, 0), Instant::now());
+        p.drag(&s, 0, &drag_to(3, 5), 4, 20);
+        p.release(&mut s);
+        let before = s.scrollback();
+        s.feed(b"more\r\nmore\r\n");
+        let moved = s.scrolled(p.selection.clone().unwrap(), s.scrollback() - before);
+        assert_eq!(s.text(&moved.unwrap()), "line 8\nline ");
+    }
+
+    #[test]
+    fn the_programs_queries_are_answered_for_its_input() {
+        let mut s = Screen::new(10, 40);
+        let ask = |s: &mut Screen, q: &str| String::from_utf8(s.feed(q.as_bytes()).reply).unwrap();
+        assert_eq!(ask(&mut s, "\x1b[3;7H\x1b[6n"), "\x1b[3;7R");
+        assert_eq!(ask(&mut s, "\x1b[c"), "\x1b[?6c");
+        assert_eq!(ask(&mut s, "\x1b[5n"), "\x1b[0n");
+        assert_eq!(ask(&mut s, "\x1b[14t"), "\x1b[4;160;320t");
+        assert_eq!(ask(&mut s, "\x1b[18t"), "\x1b[8;10;40t");
+        assert_eq!(
+            ask(&mut s, "\x1b]11;?\x1b\\"),
+            "\x1b]11;rgb:0000/0000/0000\x1b\\"
+        );
+        assert_eq!(
+            ask(&mut s, "\x1b]10;?\x07"),
+            "\x1b]10;rgb:d8d8/d8d8/d8d8\x07"
+        );
+        assert_eq!(
+            ask(&mut s, "\x1b]4;1;?\x1b\\"),
+            "\x1b]4;1;rgb:cdcd/0000/0000\x1b\\"
+        );
+        assert_eq!(
+            ask(&mut s, "\x1b]4;196;?\x1b\\"),
+            "\x1b]4;196;rgb:ffff/0000/0000\x1b\\"
+        );
+        assert_eq!(
+            ask(&mut s, "\x1b]4;244;?\x1b\\"),
+            "\x1b]4;244;rgb:8080/8080/8080\x1b\\"
+        );
+        // a colour the program set is the one it gets back
+        s.feed(b"\x1b]11;rgb:12/34/56\x1b\\");
+        assert_eq!(
+            ask(&mut s, "\x1b]11;?\x1b\\"),
+            "\x1b]11;rgb:1212/3434/5656\x1b\\"
+        );
+        assert_eq!(ask(&mut s, "\x1b[?u"), "\x1b[?0u");
+    }
+
+    #[test]
+    fn what_the_program_says_to_its_terminal_is_told_to_every_client() {
+        let mut s = Screen::new(10, 40);
+        let tell = |s: &mut Screen, b: &str| s.feed(b.as_bytes());
+        let h = tell(&mut s, "\x1b]2;my title\x07");
+        assert_eq!(h.tell, b"\x1b]2;my title\x1b\\");
+        assert!(h.reply.is_empty());
+        assert_eq!(s.title(), Some("my title"));
+        assert_eq!(tell(&mut s, "\x07").tell, b"\x07");
+        assert_eq!(
+            tell(&mut s, "\x1b]52;c;aGkgdGhlcmU=\x07").tell,
+            b"\x1b]52;c;aGkgdGhlcmU=\x07"
+        );
+        assert_eq!(
+            tell(&mut s, "\x1b]52;p;aGk=\x1b\\").tell,
+            b"\x1b]52;p;aGk=\x07"
+        );
+        assert!(
+            tell(&mut s, "\x1b]52;c;?\x07").tell.is_empty(),
+            "a client's clipboard is not the program's to read"
+        );
+        // a title pushed and popped is the one before again
+        tell(&mut s, "\x1b[22;0t\x1b]2;other\x07");
+        assert_eq!(s.title(), Some("other"));
+        let h = tell(&mut s, "\x1b[23;0t");
+        assert_eq!(h.tell, b"\x1b]2;my title\x1b\\");
+        assert_eq!(s.title(), Some("my title"));
+        // control characters stay out of what is forwarded
+        let h = tell(&mut s, "\x1b]2;a\x01b\x07");
+        assert_eq!(h.tell, b"\x1b]2;ab\x1b\\");
     }
 
     #[test]
@@ -392,6 +1270,20 @@ mod tests {
         assert_eq!(clipboard("hi there"), b"\x1b]52;c;aGkgdGhlcmU=\x07");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn the_mouse_and_alternate_screen_the_program_asked_for_are_known() {
+        let mut s = Screen::new(3, 20);
+        assert_eq!(s.mouse(), (MouseMode::None, MouseEncoding::Default));
+        assert!(!s.alternate());
+        s.feed(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert_eq!(s.mouse(), (MouseMode::PressRelease, MouseEncoding::Sgr));
+        assert!(s.alternate());
+        s.feed(b"\x1b[?1002h");
+        assert_eq!(s.mouse().0, MouseMode::ButtonMotion);
+        s.feed(b"\x1b[?1003h");
+        assert_eq!(s.mouse().0, MouseMode::AnyMotion);
     }
 
     #[test]
@@ -428,14 +1320,13 @@ mod tests {
             button: 32,
             ..press
         };
-        use MouseProtocolEncoding as E;
-        use MouseProtocolMode as M;
+        use MouseEncoding as E;
+        use MouseMode as M;
         assert_eq!(for_program(&press, M::None, E::Sgr), None);
         assert_eq!(
             for_program(&press, M::PressRelease, E::Sgr).unwrap(),
             b"\x1b[<0;3;4M"
         );
-        assert_eq!(for_program(&release, M::Press, E::Sgr), None);
         assert_eq!(for_program(&drag, M::PressRelease, E::Sgr), None);
         assert!(for_program(&drag, M::ButtonMotion, E::Sgr).is_some());
         assert_eq!(

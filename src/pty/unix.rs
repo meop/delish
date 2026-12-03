@@ -111,6 +111,11 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     };
     cmd.current_dir(cwd);
     cmd.envs(s.env.iter().map(|(k, v)| (k, v)));
+    if pty.is_some() {
+        // the terminal the command sees is delish's own screen, whatever the client's terminal is
+        cmd.env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor");
+    }
 
     let slave = |pty: &Option<(OwnedFd, OwnedFd)>| -> io::Result<Stdio> {
         Ok(Stdio::from(

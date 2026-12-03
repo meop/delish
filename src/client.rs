@@ -707,9 +707,12 @@ struct Taken {
     drawn: bool,
 }
 
-/// the alternate screen, and the mouse reported: buttons, drags with one held, in SGR's encoding
-const TAKE: &str = "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-const GIVE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l";
+/// the terminal's title kept (to be given back), the alternate screen, and the mouse reported: buttons, drags with one
+/// held, in SGR's encoding
+const TAKE: &str = "\x1b[22;0t\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+/// everything the session's frames may have set on the terminal, undone: the mouse, focus reports, the cursor's shape,
+/// the keyboard's extended keys, the title; then the alternate screen is left
+const GIVE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[0 q\x1b[=0;1u\x1b[?2004l\x1b[?1l\x1b>\x1b[23;0t\x1b[?1049l";
 
 impl Taken {
     fn new(raw: term::Raw, drawn: bool) -> Taken {
@@ -733,17 +736,12 @@ impl Drop for Taken {
 enum Pressed {
     /// keys for the session
     Typed(Vec<u8>),
-    /// a mouse report (`ESC [ < b ; x ; y M` or `m`), for delishd to give the program or to scroll with
+    /// a mouse report (`ESC [ < b ; x ; y M` or `m`), for delishd to give the program or to scroll and select with
     Mouse(Vec<u8>),
-    /// Shift+PageUp (true) or Shift+PageDown: a page of scrollback
-    Page(bool),
 }
 
-const PAGE_UP: &[u8] = b"\x1b[5;2~";
-const PAGE_DOWN: &[u8] = b"\x1b[6;2~";
-
-/// the keyboard's bytes as keys, mouse reports and pages; a report or a page cut off at the end waits in `held` for
-/// the rest
+/// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest. Every
+/// other key is the session's, delishd deciding which of them (Shift+PageUp) it takes for itself
 fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
@@ -767,22 +765,6 @@ fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
                 }
             }
             continue;
-        }
-        let page = [(PAGE_UP, true), (PAGE_DOWN, false)]
-            .into_iter()
-            .find(|(p, _)| rest.starts_with(p));
-        if let Some((p, up)) = page {
-            if !typed.is_empty() {
-                out.push(Pressed::Typed(std::mem::take(&mut typed)));
-            }
-            out.push(Pressed::Page(up));
-            i += p.len();
-            continue;
-        }
-        // the start of a page key, cut off: a lone ESC or ESC [ goes on at once, as a key of its own
-        if rest.len() > 2 && (PAGE_UP.starts_with(rest) || PAGE_DOWN.starts_with(rest)) {
-            *held = rest.to_vec();
-            break;
         }
         typed.push(all[i]);
         i += 1;
@@ -1071,14 +1053,10 @@ impl Live {
         }
         let mut typed = Vec::new();
         if self.raw.as_ref().is_some_and(|r| r.drawn) {
-            let page = i32::from(self.size.rows.saturating_sub(2).max(1));
             for piece in split_keys(&mut self.held, bytes) {
                 match piece {
                     Pressed::Typed(b) => typed.extend(b),
                     Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
-                    Pressed::Page(up) => self.send(&Msg::Scroll {
-                        lines: if up { page } else { -page },
-                    }),
                 }
             }
         } else {
@@ -1205,25 +1183,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_go_on_as_they_are_and_mouse_reports_and_pages_are_taken_out_in_order() {
+    fn keys_go_on_as_they_are_and_mouse_reports_are_taken_out_in_order() {
         let mut held = Vec::new();
-        let got = split_keys(&mut held, b"ab\x1b[<64;3;4Mc\x1b[5;2~d\x1b[6;2~");
+        let got = split_keys(&mut held, b"ab\x1b[<64;3;4Mc\x1b[5;2~d\x1b[6;2~\x1b[I");
         assert_eq!(
             got,
             [
                 Pressed::Typed(b"ab".to_vec()),
                 Pressed::Mouse(b"\x1b[<64;3;4M".to_vec()),
-                Pressed::Typed(b"c".to_vec()),
-                Pressed::Page(true),
-                Pressed::Typed(b"d".to_vec()),
-                Pressed::Page(false),
-            ]
+                Pressed::Typed(b"c\x1b[5;2~d\x1b[6;2~\x1b[I".to_vec()),
+            ],
+            "the page keys and the terminal's focus reports are the session's to read"
         );
         assert!(held.is_empty());
     }
 
     #[test]
-    fn a_mouse_report_or_page_cut_off_waits_for_its_rest() {
+    fn a_mouse_report_cut_off_waits_for_its_rest() {
         let mut held = Vec::new();
         assert_eq!(
             split_keys(&mut held, b"x\x1b[<0;1"),
@@ -1233,8 +1209,6 @@ mod tests {
             split_keys(&mut held, b";2m"),
             [Pressed::Mouse(b"\x1b[<0;1;2m".to_vec())]
         );
-        assert_eq!(split_keys(&mut held, b"\x1b[5;"), []);
-        assert_eq!(split_keys(&mut held, b"2~"), [Pressed::Page(true)]);
     }
 
     #[test]
