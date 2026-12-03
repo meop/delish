@@ -314,10 +314,11 @@ A name is free the moment its session is gone: closed, or its command exited wit
 A session on a pty is drawn, as zellij and tmux draw theirs: delish keeps its screen and scrollback, and each client's
 terminal shows them, the same in every terminal at every size.
 
-- Its screen is kept by a [vt100](https://crates.io/crates/vt100) parser fed every byte of output, with 10,000 lines of
-  scrollback. Every client is drawn that screen, each row placed where it belongs: first all of it, then the rows that
-  changed. Nothing leans on a terminal wrapping or scrolling at the session's width, so text is cell for cell the same
-  in every terminal.
+- Its screen is kept by [alacritty_terminal](https://crates.io/crates/alacritty_terminal)'s emulator, fed every byte of
+  output, with 10,000 lines of scrollback. Every client is drawn that screen, each row placed where it belongs: first
+  all of it, then the rows that changed. Nothing leans on a terminal wrapping or scrolling at the session's width, so
+  text is cell for cell the same in every terminal. The command's `TERM` is `xterm-256color` and `COLORTERM` is
+  `truecolor`, whatever the client's terminal is: it describes delish's screen, as tmux's does.
 - Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger terminal
   shows the session in its top left corner. `attach -d` detaches the others first, so the size is this one's.
 - While attached, the client's terminal is on its alternate screen: what it showed before comes back when the client
@@ -327,9 +328,19 @@ terminal shows them, the same in every terminal at every size.
   the top right corner says how far back the view is; output that comes meanwhile leaves the view where it is, and
   typing brings it back to the live screen.
 - The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
-  encoding it asked for. Otherwise a drag with the left button selects text, shown reversed in that client's terminal,
-  and letting go puts it on the clipboard of the machine the terminal runs on (OSC 52, which ghostty, Windows Terminal,
-  iTerm2 and kitty take), over any number of hops.
+  encoding it asked for. Otherwise delish's own: a drag with the left button selects text, a double click a word, a
+  triple click a line (clicks within 0.4 s on the same cell); a drag past the top or bottom row scrolls the view a line
+  for each movement, the selection going with it. The selection is shown reversed in that client's terminal, and letting
+  go puts its text on the clipboard of the machine the terminal runs on (OSC 52, which ghostty, Windows Terminal, iTerm2
+  and kitty take), over any number of hops.
+- What the program says to its terminal passes through to every client's: OSC 8 hyperlinks (cell by cell), the window
+  title (and a client's own title comes back when it detaches), the bell, the cursor's shape, focus reports when it asks
+  for them, the kitty keyboard protocol's extended keys, bracketed paste, application keys, underline styles and
+  colours, and the program's own clipboard copies (OSC 52). Synchronized updates (`?2026`) are drawn whole. Inline
+  images (sixel, the kitty graphics protocol) do not pass through a delish layer.
+- What a program asks its terminal is answered by delish's own screen, never by the client's terminal: the cursor's
+  position, the device attributes, the colours (`OSC 4`, `10`, `11`; a dark theme with xterm's palette unless the
+  program set them), the window's size in cells and pixels.
 - A session on pipes is not drawn: its output is byte for byte, as above.
 - A 4 MB window of output is kept, numbered by offset, and each client acknowledges what it has.
 - With no client attached, a session on a pty keeps running; its output keeps the screen current and is otherwise
@@ -337,6 +348,22 @@ terminal shows them, the same in every terminal at every size.
 - When the command exits, every client gets its exit code, and the terminal is closed after at most two seconds, as sshd
   closes a session's: a background job still holding it gets the hangup a closed window gives.
 - `close` gives the command the hangup of a closed terminal and ends every client with `129`.
+
+#### Nesting
+
+delish can be the outermost layer over zellij, tmux, nvim, another delish client or any of them nested, to any depth.
+The rule is tmux's: the program that claimed the mouse or the screen gets the input, and delish acts only on input
+nobody claimed, which it decides in `delishd`, where the program's state is known.
+
+- Mouse reports go to the program when it asked for the mouse, in its encoding; otherwise the wheel scrolls and the left
+  button selects. A delish client in a session asks for the mouse, so the next delish down is given the outer terminal's
+  mouse, and is the one that scrolls or selects.
+- Shift+PageUp and Shift+PageDown scroll the view a page only when the program is on the normal screen and has not asked
+  for the mouse; otherwise they go to the program as any key does.
+- `~~` after Enter sends a `~` on (as ssh's does): the next delish in gets `Enter ~` and acts on the key after it.
+- A clipboard copy made in an inner layer is the outer layer's program's own OSC 52, so it reaches the outermost
+  terminal through every layer; the same for hyperlinks, the title, the bell and the cursor's shape. A query is answered
+  by the innermost screen and never passed up.
 
 ### Resume
 
