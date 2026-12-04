@@ -140,3 +140,31 @@ fn an_announcement_reaches_every_neighbor_but_the_one_it_came_from() {
     assert!(ap.heard.lock().unwrap().is_empty());
     assert_eq!(cp.heard.lock().unwrap()[0], (kb, b"news".to_vec()));
 }
+
+#[test]
+fn every_address_of_ipv6_binds_ipv4_on_the_same_port() {
+    if std::net::UdpSocket::bind("[::]:0").is_err() {
+        return;
+    }
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let net = Net::start(
+        SecretKey::generate(),
+        SocketAddr::from(([0u16; 8], port)),
+        false,
+        Arc::new(Host::default()),
+    )
+    .unwrap();
+    let bound = net.bound();
+    assert!(
+        bound.iter().any(|a| a.is_ipv4() && a.port() == port),
+        "{bound:?}"
+    );
+    assert!(
+        bound.iter().any(|a| a.is_ipv6() && a.port() == port),
+        "{bound:?}"
+    );
+}

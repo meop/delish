@@ -30,14 +30,21 @@ const NEIGHBORS_EVERY: Duration = Duration::from_secs(2);
 const FORGET_AFTER: Duration = Duration::from_secs(95);
 
 pub fn log(msg: &str) {
-    let path = sock::dir().join("delishd.log");
-    rotate(&path, LOG_LIMIT);
+    log_to(&sock::dir().join("delishd.log"), msg);
+}
+
+/// a line on the log, whole: one write, and one thread at a time between the rotation and it
+fn log_to(path: &std::path::Path, msg: &str) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let line = format!("{} {msg}\n", unix_secs());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    rotate(path, LOG_LIMIT);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{} {msg}", unix_secs());
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -1109,6 +1116,36 @@ fn session_check() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lines_logged_from_many_threads_at_once_are_each_whole() {
+        let dir = std::env::temp_dir().join(format!("delish-log-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delishd.log");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        super::log_to(&path, &format!("thread {t} line {i}"));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text.lines().count(), 1600);
+        for l in text.lines() {
+            let words: Vec<&str> = l.split(' ').collect();
+            assert!(
+                words.len() == 5 && words[0].parse::<u64>().is_ok() && words[1] == "thread",
+                "{l:?}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

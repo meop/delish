@@ -98,6 +98,17 @@ fn hold(links: &Links, id: EndpointId, conn: &Connection) {
 type Routes = Arc<Mutex<HashMap<EndpointId, EndpointId>>>;
 type Inbox = Arc<Mutex<Option<mpsc::Receiver<(EndpointId, Bytes)>>>>;
 
+/// the sockets for `listen`: every address of both families when it is IPv6's every address, so that IPv4 has the
+/// port too, rather than one the endpoint picks, which a firewall opened for the port does not let in and which
+/// changes with every start
+pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
+    if listen.is_ipv6() && listen.ip().is_unspecified() {
+        vec![listen, SocketAddr::from(([0u8; 4], listen.port()))]
+    } else {
+        vec![listen]
+    }
+}
+
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -132,7 +143,11 @@ impl Net {
         };
         let addresses = MemoryLookup::new();
         let ep = handle.block_on(async {
-            Endpoint::builder(presets::Minimal)
+            let mut builder = Endpoint::builder(presets::Minimal);
+            for addr in bind_addrs(listen) {
+                builder = builder.bind_addr(addr).map_err(io::Error::other)?;
+            }
+            builder
                 .secret_key(secret)
                 .alpns(vec![ALPN.to_vec()])
                 .transport_config(
@@ -143,8 +158,6 @@ impl Net {
                         .build(),
                 )
                 .hooks(Gate(policy.clone()))
-                .bind_addr(listen)
-                .map_err(io::Error::other)?
                 .add_custom_transport(Arc::new(transport))
                 .address_lookup(addresses.clone())
                 .address_lookup(RoutedLookup {
