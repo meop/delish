@@ -19,7 +19,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Item, MemoryLookup};
 use iroh::endpoint::transports::{
-    CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
+    CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
+    PathSelector, RecvInfo, Transmit,
 };
 use iroh::endpoint::{AfterHandshakeOutcome, EndpointHooks};
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
@@ -109,6 +110,50 @@ pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
     }
 }
 
+/// how much lower another direct path's round trip has to be for it to take over from the one in use, as iroh's own
+/// selector has it, so that jitter does not flip between them
+const SWITCH_FOR: Duration = Duration::from_millis(5);
+
+/// the path to a host: a direct one whenever there is one, the route through other hosts only while there is none.
+/// iroh's own selector ranks a custom transport with IP and keeps the path in use unless another is 5 ms quicker, so
+/// a route taken while a host was starting, a few ms slower than direct on a LAN, was kept for good
+#[derive(Debug)]
+struct DirectFirst;
+
+impl PathSelector for DirectFirst {
+    fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+        let current = ctx.current();
+        let mut best = None;
+        let mut now = None;
+        for p in ctx.paths() {
+            let Some(stats) = p.stats() else { continue };
+            let rank = (!p.network_path().is_ip(), stats.rtt);
+            if Some(p.network_path()) == current && now.is_none_or(|n| rank < n) {
+                now = Some(rank);
+            }
+            if best.as_ref().is_none_or(|(_, b)| rank < *b) {
+                best = Some((p, rank));
+            }
+        }
+        let mut selection = PathSelection::none();
+        if let Some((p, rank)) = best
+            && switches(now, rank)
+        {
+            selection.set(&p);
+        }
+        selection
+    }
+}
+
+/// whether the best path, ranked (routed, round trip), takes over from the one in use, ranked the same
+fn switches(now: Option<(bool, Duration)>, best: (bool, Duration)) -> bool {
+    match now {
+        None => true,
+        Some((routed, _)) if routed != best.0 => !best.0,
+        Some((_, rtt)) => best.1 + SWITCH_FOR <= rtt,
+    }
+}
+
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -158,6 +203,7 @@ impl Net {
                         .build(),
                 )
                 .hooks(Gate(policy.clone()))
+                .path_selector(Arc::new(DirectFirst))
                 .add_custom_transport(Arc::new(transport))
                 .address_lookup(addresses.clone())
                 .address_lookup(RoutedLookup {
@@ -909,5 +955,39 @@ impl Write for Stream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_direct_path_takes_over_from_a_route_however_close_their_round_trips() {
+        assert!(switches(Some((true, ms(3))), (false, ms(2))));
+        assert!(
+            switches(Some((true, ms(3))), (false, ms(7))),
+            "a slower direct path too: the route is through hosts that may go"
+        );
+    }
+
+    #[test]
+    fn a_route_never_takes_over_from_a_direct_path() {
+        assert!(!switches(Some((false, ms(50))), (true, ms(1))));
+    }
+
+    #[test]
+    fn between_direct_paths_only_one_5_ms_quicker_takes_over() {
+        assert!(!switches(Some((false, ms(8))), (false, ms(4))));
+        assert!(switches(Some((false, ms(9))), (false, ms(4))));
+    }
+
+    #[test]
+    fn with_no_path_in_use_the_best_is_taken() {
+        assert!(switches(None, (true, ms(9))));
     }
 }
