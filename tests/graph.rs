@@ -79,7 +79,8 @@ impl Graph {
 
     fn port(&self, n: &str) -> Option<SocketAddr> {
         let log = std::fs::read_to_string(self.home(n).join(".delish/delishd.log")).ok()?;
-        let line = log.lines().find(|l| l.contains("for other hosts"))?;
+        // the last start's: a host restarted in the test listens on a new port
+        let line = log.lines().rfind(|l| l.contains("for other hosts"))?;
         let at = line.find("127.0.0.1:")?;
         line[at..]
             .split(|c: char| c == ']' || c == ',' || c.is_whitespace())
@@ -509,4 +510,89 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
 
     t.type_in("\r~.");
     assert_eq!(t.exit(), Some(129));
+}
+
+/// the last `links:` line in `n`'s log
+fn last_links(g: &Graph, n: &str) -> String {
+    std::fs::read_to_string(g.home(n).join(".delish/delishd.log"))
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("links: ").map(|(_, s)| s.to_string()))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_stopped_delishd_closes_its_links_so_its_peers_drop_them_at_once() {
+    let mut g = Graph::new("stop", &["a", "b"]);
+    g.peers("a", "b");
+    until("b linked to a", 20, || {
+        last_links(&g, "b").starts_with("a ")
+    });
+    let (_, a) = g.servers.iter_mut().find(|(n, _)| n == "a").unwrap();
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
+    let _ = a.wait();
+    // well inside the 30 s a link with no close takes to time out
+    until("b dropped its link to a", 5, || {
+        last_links(&g, "b") == "none"
+    });
+}
+
+/// whether `from`'s route to `to` is direct
+fn direct(g: &Graph, from: &str, to: &str) -> bool {
+    let out = g.delish(from, &["route", to]);
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .trim_end()
+            .ends_with("direct")
+}
+
+#[test]
+fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_and_restarted() {
+    let mut g = Graph::new("killed", &["a", "b", "c"]);
+    // as in `a_host_is_reached_through_the_one_between_when_it_has_no_address`: a and c know only b's address
+    g.peer("a", "b", true);
+    g.peer("c", "b", true);
+    g.peer("b", "a", false);
+    g.peer("b", "c", false);
+    g.peer("a", "c", false);
+    g.peer("c", "a", false);
+    until("a and c direct both ways", 90, || {
+        direct(&g, "a", "c") && direct(&g, "c", "a")
+    });
+    for (round, n) in ["c", "a", "c", "a"].into_iter().enumerate() {
+        // killed, as a forced stop on windows does: no close reaches the others, whose links to it time out
+        let old_port = g.port(n);
+        let i = g.servers.iter().position(|(s, _)| s == n).unwrap();
+        let (_, mut old) = g.servers.remove(i);
+        old.kill().unwrap();
+        old.wait().unwrap();
+        let home = g.home(n);
+        let child = Command::new(bin("delishd"))
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        g.servers.push((n.to_string(), child));
+        until(&format!("{n} listening again"), 10, || {
+            g.port(n).is_some_and(|p| Some(p) != old_port)
+        });
+        let port = g.port(n).unwrap().to_string();
+        let other = if n == "a" { "c" } else { "a" };
+        // the other still holds the killed one's link, direct, until it times out: what counts is the new one's
+        until(
+            &format!("a and c direct both ways after {n} restarted, round {round}"),
+            90,
+            || {
+                let links = last_links(&g, other);
+                links
+                    .split(", ")
+                    .any(|l| l.starts_with(&format!("{n} ")) && l.contains(&port))
+                    && direct(&g, "a", "c")
+                    && direct(&g, "c", "a")
+            },
+        );
+    }
 }

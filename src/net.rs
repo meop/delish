@@ -284,9 +284,12 @@ impl Net {
         self.me
     }
 
-    /// closes every connection and the endpoint, telling each peer; accepting and dialing end with it
+    /// closes every connection and the endpoint, telling each peer; accepting and dialing end with it. A peer that
+    /// does not answer holds it up a second at most
     pub fn stop(&self) {
-        self.handle.block_on(self.ep.close());
+        self.handle.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.ep.close()).await;
+        });
     }
 
     /// how many routed packets this host has passed on for others

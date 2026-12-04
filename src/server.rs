@@ -1096,6 +1096,10 @@ fn stop_on_signal(server: Arc<Server>) -> io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(300));
+        // peers hear the links close now, not after the idle timeout, and take the restarted delishd's new ones
+        if let Some(net) = server.net.get() {
+            net.stop();
+        }
         crate::pty::hang_up_all(Duration::from_secs(2));
         std::process::exit(0);
     });
