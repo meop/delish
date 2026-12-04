@@ -92,10 +92,29 @@ On a terminal, right after Enter, as ssh's are:
 | `~d` | detach: the session keeps running, this client exits |
 | `~.` | close: the session ends for every client             |
 | `~s` | this session's name, host and size                   |
+| `~m` | the sessions box, below                              |
 | `~?` | the escapes                                          |
 | `~~` | a literal `~`                                        |
 
 A client whose standard input is not a terminal has no escapes. The end of a terminal's input detaches.
+
+The escape character waits for the key after it, and anything other than one of these goes to the session as typed:
+`~/bin/x` at the start of a line is typed as it is. On a session drawn on a terminal, a `~` left waiting 0.3 s shows the
+escapes on the bottom row; `~s` and `~?` show their lines there until the next key.
+
+`~m` opens the sessions box over a session drawn on a terminal: every session in the graph but those on pipes, with this
+client's marked `*`.
+
+| key                | what it does                                                           |
+| ------------------ | ---------------------------------------------------------------------- |
+| up, down, `k`, `j` | choose a session                                                       |
+| Enter              | switch to it: this client attaches there, the one it was on runs on    |
+| `n`                | a new login shell on the chosen session's host, switched to            |
+| `x` `x`            | close the chosen session for every client                              |
+| `o`                | detach every other client from this session, so the size is this one's |
+| `d`                | detach                                                                 |
+| `r`                | ask for the sessions again                                             |
+| Esc, `q`, `m`      | close the box                                                          |
 
 ### How a client ends
 

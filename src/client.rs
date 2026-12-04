@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{self, Command};
 use crate::escape::{Action, Escaper};
+use crate::menu::{self, Choice, Item, Menu};
 use crate::msg::{self, Cid, Entry, Key, Msg, Resume, Sid, Size, Spawn};
 use crate::sock::{self, Stream};
 use crate::term;
@@ -190,6 +191,20 @@ fn ask(request: &Msg) -> Result<(Stream, Msg), i32> {
         Some(Msg::Error(why)) => Err(fail(why)),
         Some(answer) => Ok((stream, answer)),
         None => Err(fail("delishd closed the connection before answering")),
+    }
+}
+
+/// the answer to a request, any failure as a line: for a session's terminal, where nothing is said on stderr
+fn try_ask(request: &Msg) -> Result<(Stream, Msg), String> {
+    let mut s = sock::connect().map_err(|e| format!("no delishd here: {e}"))?;
+    let _ = s.set_read_timeout(Some(HELLO_WITHIN));
+    msg::check_hello(msg::read(&mut s).map_err(|e| e.to_string())?)?;
+    let _ = s.set_read_timeout(None);
+    msg::write(&mut s, request).map_err(|e| e.to_string())?;
+    match msg::read(&mut s).map_err(|e| e.to_string())? {
+        Some(Msg::Error(why)) => Err(why),
+        Some(answer) => Ok((s, answer)),
+        None => Err("delishd closed the connection before answering".into()),
     }
 }
 
@@ -507,8 +522,13 @@ pub struct Outgoing {
 
 impl Outgoing {
     pub fn new() -> Outgoing {
+        Outgoing::starting_at(0)
+    }
+
+    /// for a session that already has this much of this client's input, from an attach before
+    pub fn starting_at(sent: u64) -> Outgoing {
         Outgoing {
-            sent: 0,
+            sent,
             kept: VecDeque::new(),
         }
     }
@@ -692,9 +712,46 @@ pub fn help(esc: u8) -> Vec<String> {
         format!("{e}d  detach: the session keeps running, this client exits"),
         format!("{e}.  close: the session ends for every client"),
         format!("{e}s  this session's name, host and size"),
+        format!("{e}m  the sessions: switch, start, close"),
         format!("{e}?  these escapes"),
         format!("{e}{e}  a literal {e}"),
     ]
+}
+
+/// the sessions a list answered, as the sessions box shows them: those on pipes left out, as a terminal cannot be
+/// switched to one, and `sid`'s marked as this client's
+pub fn items(l: Listing, sid: &Sid, home: &str, now: u64) -> Vec<Item> {
+    let known: Vec<(String, Key)> = l.names.into_iter().map(|(k, n)| (n, k)).collect();
+    let w = Where {
+        known: &known,
+        me: &l.here,
+        home,
+        now,
+    };
+    let mut items: Vec<Item> = l
+        .entries
+        .iter()
+        .filter(|e| !e.pipes)
+        .map(|e| Item {
+            name: e.name.clone(),
+            host: w.host(&e.host).into(),
+            key: e.host,
+            command: e.command.clone(),
+            cwd: tilde(&e.cwd, home),
+            age: format_age(w.age(e)),
+            clients: e.clients,
+            here: e.sid == *sid,
+        })
+        .collect();
+    items.sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
+    items
+}
+
+/// a list's answer
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub names: Vec<(Key, String)>,
+    pub here: String,
 }
 
 // the session loop
@@ -782,6 +839,16 @@ enum Event {
     Keys(Vec<u8>),
     KeysEnd,
     Resized(Size),
+    /// the sessions, for the box, and what a request made before asking for them came to
+    Listed(Result<Listing, String>, Option<String>),
+}
+
+/// what is drawn over the session
+enum Overlay {
+    None,
+    Strip,
+    Note(Vec<String>),
+    Menu(Menu),
 }
 
 fn read_loop(generation: u64, mut stream: Stream, tx: Sender<Event>) {
@@ -826,6 +893,9 @@ struct Live {
     closing: bool,
     pending: Arc<AtomicUsize>,
     tx: Sender<Event>,
+    overlay: Overlay,
+    /// when the strip shows, while the escape character waits
+    hint_at: Option<Instant>,
 }
 
 fn session(
@@ -864,6 +934,8 @@ fn session(
         closing: false,
         pending: pending.clone(),
         tx: tx.clone(),
+        overlay: Overlay::None,
+        hint_at: None,
     };
     live.connected(stream);
     spawn_keys(tx.clone(), pending);
@@ -872,10 +944,14 @@ fn session(
     }
     loop {
         let now = Instant::now();
-        let by = [live.inc.ack_by(), live.down.as_ref().map(|r| r.at)]
-            .into_iter()
-            .flatten()
-            .min();
+        let by = [
+            live.inc.ack_by(),
+            live.down.as_ref().map(|r| r.at),
+            live.hint_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let wait = by.map_or(ACK_AFTER, |t| t.saturating_duration_since(now));
         let end = match rx.recv_timeout(wait) {
             Ok(ev) => live.event(ev),
@@ -892,6 +968,7 @@ fn session(
         if let Some(ack) = live.inc.ack_due(Instant::now()) {
             live.send(&ack);
         }
+        live.hint_due();
     }
 }
 
@@ -1002,6 +1079,25 @@ impl Live {
                 self.pending.fetch_sub(bytes.len(), Ordering::Relaxed);
                 self.keys(&bytes)
             }
+            Event::Listed(got, said) => {
+                if let Overlay::Menu(m) = &mut self.overlay {
+                    match got {
+                        Ok(l) => {
+                            let home = sock::home().to_string_lossy().into_owned();
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            m.fill(items(l, &self.sid, &home, now));
+                        }
+                        Err(e) => m.say(e),
+                    }
+                    if let Some(said) = said {
+                        m.say(said);
+                    }
+                    self.paint();
+                }
+                None
+            }
             Event::KeysEnd => {
                 if self.keys.is_some() {
                     return Some(self.detach());
@@ -1019,7 +1115,11 @@ impl Live {
         }
         for step in steps {
             let wrote = match step {
-                Step::Stdout(d) => write_all(&mut io::stdout().lock(), &d),
+                Step::Stdout(mut d) => {
+                    // a frame draws over what is shown over it, which is drawn again after it
+                    d.extend(self.overlay_paint().into_bytes());
+                    write_all(&mut io::stdout().lock(), &d)
+                }
                 Step::Stderr(d) => write_all(&mut io::stderr().lock(), &d),
                 Step::Say(s) => {
                     self.say(&s);
@@ -1043,6 +1143,18 @@ impl Live {
     }
 
     fn keys(&mut self, bytes: &[u8]) -> Option<i32> {
+        if matches!(self.overlay, Overlay::Menu(_)) {
+            let mut typed = Vec::new();
+            for piece in split_keys(&mut self.held, bytes) {
+                if let Pressed::Typed(b) = piece {
+                    typed.extend(b);
+                }
+            }
+            return self.menu_keys(&typed);
+        }
+        if matches!(self.overlay, Overlay::Note(_)) {
+            self.unshow();
+        }
         if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
             return Some(self.detach());
         }
@@ -1076,16 +1188,256 @@ impl Live {
                 }
                 Action::Status => {
                     let (n, h, s) = (self.inc.name(), &self.host, self.size);
-                    self.say(&format!("{n} on {h}, {}x{}", s.rows, s.cols));
+                    self.tell(vec![format!("{n} on {h}, {}x{}", s.rows, s.cols)]);
                 }
-                Action::Help => {
-                    for l in help(self.escape.unwrap_or(b'~')) {
-                        self.say(&l);
-                    }
+                Action::Help => self.tell(help(self.escape.unwrap_or(b'~'))),
+                Action::Menu if self.drawn() => {
+                    self.show(Overlay::Menu(Menu::loading()));
+                    self.list(None);
                 }
+                Action::Menu => self.say(
+                    "the sessions box is for a session drawn on a terminal: delish list shows them",
+                ),
+            }
+        }
+        if self.keys.as_ref().is_some_and(Escaper::held) {
+            if self.drawn() && self.hint_at.is_none() && matches!(self.overlay, Overlay::None) {
+                self.hint_at = Some(Instant::now() + menu::HINT_AFTER);
+            }
+        } else {
+            self.hint_at = None;
+            if matches!(self.overlay, Overlay::Strip) {
+                self.unshow();
             }
         }
         None
+    }
+
+    fn drawn(&self) -> bool {
+        self.raw.as_ref().is_some_and(|r| r.drawn)
+    }
+
+    /// lines for the user: over a drawn session until the next key, else on stderr
+    fn tell(&mut self, lines: Vec<String>) {
+        if self.drawn() {
+            self.show(Overlay::Note(lines));
+        } else {
+            for l in lines {
+                self.say(&l);
+            }
+        }
+    }
+
+    /// the strip, once the escape character has waited long enough for its key
+    fn hint_due(&mut self) {
+        if self.hint_at.is_some_and(|t| Instant::now() >= t) {
+            self.hint_at = None;
+            if self.keys.as_ref().is_some_and(Escaper::held)
+                && matches!(self.overlay, Overlay::None)
+            {
+                self.show(Overlay::Strip);
+            }
+        }
+    }
+
+    fn overlay_paint(&self) -> String {
+        let (rows, cols) = (self.size.rows, self.size.cols);
+        match &self.overlay {
+            Overlay::None => String::new(),
+            Overlay::Strip => menu::strip(self.escape.unwrap_or(b'~'), rows, cols),
+            Overlay::Note(lines) => menu::note(lines, rows, cols),
+            Overlay::Menu(m) => m.paint(rows, cols),
+        }
+    }
+
+    fn paint(&self) {
+        let p = self.overlay_paint();
+        if !p.is_empty() {
+            let _ = write_all(&mut io::stdout().lock(), p.as_bytes());
+        }
+    }
+
+    /// `o` drawn over the session, in place of whatever was
+    fn show(&mut self, o: Overlay) {
+        let was = std::mem::replace(&mut self.overlay, o);
+        if !matches!(was, Overlay::None) {
+            self.redraw();
+        }
+        self.paint();
+    }
+
+    /// nothing over the session any more
+    fn unshow(&mut self) {
+        if !matches!(self.overlay, Overlay::None) {
+            self.overlay = Overlay::None;
+            self.redraw();
+        }
+    }
+
+    /// the session's whole frame drawn again: a resize to the size it is draws one
+    fn redraw(&mut self) {
+        let m = Msg::Resize(self.size);
+        self.send(&m);
+    }
+
+    /// the sessions asked for on a thread of their own, as every host is asked; `first`, a request made before
+    fn list(&self, first: Option<Msg>) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let said = first.map(|req| match try_ask(&req) {
+                Ok((_, Msg::Done { lines, .. })) => lines.join("; "),
+                Ok((_, m)) => format!("delishd answered with {m:?}"),
+                Err(e) => e,
+            });
+            let got = match try_ask(&Msg::List) {
+                Ok((
+                    _,
+                    Msg::Sessions {
+                        entries,
+                        names,
+                        here,
+                        ..
+                    },
+                )) => Ok(Listing {
+                    entries,
+                    names,
+                    here,
+                }),
+                Ok((_, m)) => Err(format!("delishd answered with {m:?}")),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Event::Listed(got, said));
+        });
+    }
+
+    fn menu_say(&mut self, line: impl Into<String>) {
+        if let Overlay::Menu(m) = &mut self.overlay {
+            m.say(line);
+        }
+        self.paint();
+    }
+
+    fn menu_keys(&mut self, bytes: &[u8]) -> Option<i32> {
+        let Overlay::Menu(m) = &mut self.overlay else {
+            return None;
+        };
+        let choices = m.feed(bytes);
+        let item = |live: &Live, i: usize| match &live.overlay {
+            Overlay::Menu(m) => m.item(i).cloned(),
+            _ => None,
+        };
+        for c in choices {
+            match c {
+                Choice::Close => {
+                    self.unshow();
+                    return None;
+                }
+                Choice::Detach => return Some(self.detach()),
+                Choice::Refresh => {
+                    self.menu_say("asking every host…");
+                    self.list(None);
+                }
+                Choice::Alone => {
+                    let request = Msg::Attach {
+                        name: self.inc.name().to_string(),
+                        host: Some(crate::keys::show(&self.key)),
+                        size: self.size,
+                        create: None,
+                        exclusive: true,
+                        resume: None,
+                        client: cid(),
+                    };
+                    self.go(&request, "detaching the other clients…");
+                }
+                Choice::Switch(i) => {
+                    if let Some(it) = item(self, i) {
+                        let request = Msg::Attach {
+                            name: it.name.clone(),
+                            host: Some(crate::keys::show(&it.key)),
+                            size: self.size,
+                            create: None,
+                            exclusive: false,
+                            resume: None,
+                            client: cid(),
+                        };
+                        self.go(&request, format!("switching to {}…", it.name));
+                    }
+                }
+                Choice::New(i) => {
+                    if let Some(it) = item(self, i) {
+                        let request = Msg::Open {
+                            name: None,
+                            host: Some(crate::keys::show(&it.key)),
+                            spawn: spawn(true, Vec::new(), false),
+                            client: cid(),
+                        };
+                        self.go(&request, format!("opening a session on {}…", it.host));
+                    }
+                }
+                Choice::End(i) => match item(self, i) {
+                    Some(it) if it.here => {
+                        self.closing = true;
+                        self.send(&Msg::CloseIt);
+                    }
+                    Some(it) => {
+                        self.menu_say(format!("closing {}…", it.name));
+                        self.list(Some(Msg::Close {
+                            names: vec![it.name],
+                            detached_on: None,
+                        }));
+                    }
+                    None => {}
+                },
+            }
+        }
+        if matches!(self.overlay, Overlay::Menu(_)) {
+            self.paint();
+        }
+        None
+    }
+
+    /// this client on the session the request attaches to, once it has: the one it was on keeps running
+    fn go(&mut self, request: &Msg, doing: impl Into<String>) {
+        self.menu_say(doing);
+        let (stream, attached) = match try_ask(request) {
+            Ok(a) => a,
+            Err(e) => return self.menu_say(e),
+        };
+        let Msg::Attached {
+            sid,
+            name,
+            host,
+            key,
+            pipes,
+            input,
+        } = attached
+        else {
+            return self.menu_say(format!("delishd answered with {attached:?}"));
+        };
+        if pipes {
+            // let go without a word, so that the session waits out its grace rather than ending
+            drop(stream);
+            return self.menu_say(format!(
+                "{name} is on pipes, which a terminal cannot switch to"
+            ));
+        }
+        if let Some(mut old) = self.conn.take() {
+            let _ = msg::write(&mut old, &Msg::DetachMe);
+            let _ = old.shutdown(Shutdown::Write);
+        }
+        self.sid = sid;
+        self.host = host;
+        self.key = key;
+        self.inc = Incoming::new(name);
+        self.out = Outgoing::starting_at(input);
+        self.down = None;
+        self.eof = false;
+        self.closing = false;
+        self.held.clear();
+        self.keys = self.keys.as_ref().map(|_| Escaper::new(self.escape));
+        self.overlay = Overlay::None;
+        self.hint_at = None;
+        self.connected(stream);
     }
 
     /// leave the session running, and say how to come back
@@ -1540,6 +1892,51 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
+    #[test]
+    fn the_sessions_box_leaves_out_pipes_marks_this_clients_session_and_sorts_by_host() {
+        let mut piped = entry("pipe", 2, "make", "/home/m", NOW, 1);
+        piped.pipes = true;
+        let mut mine = entry("kugel", 2, "zsh", "/home/m/x", NOW - 7200, 2);
+        mine.sid = [9; 16];
+        let l = Listing {
+            entries: vec![mine, piped, entry("ramen", 1, "zsh", "/tmp", NOW - 30, 1)],
+            names: vec![([1; 32], "metal".into()), ([2; 32], "felt".into())],
+            here: "stone".into(),
+        };
+        let got = items(l, &[9; 16], "/home/m", NOW);
+        let shown: Vec<_> = got
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    i.host.as_str(),
+                    i.cwd.as_str(),
+                    i.age.as_str(),
+                    i.here,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("kugel", "felt", "~/x", "2h", true),
+                ("ramen", "metal", "/tmp", "30s", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn input_to_a_session_switched_back_to_goes_on_from_what_it_has() {
+        let mut o = Outgoing::starting_at(40);
+        assert_eq!(
+            o.input(b"ab"),
+            input(40, "ab"),
+            "from 0, the session would take it for input it had"
+        );
+        o.acked(41);
+        assert_eq!(o.resend(0), [input(41, "b")]);
+    }
+
     fn known() -> Vec<(String, Key)> {
         vec![("stone".into(), [1; 32]), ("glass".into(), [2; 32])]
     }
@@ -1673,7 +2070,7 @@ acrylic  not reachable: no route
         let h = help(b'^');
         assert!(h[1].starts_with("^d"));
         assert!(h.iter().any(|l| l.starts_with("^^  a literal ^")));
-        assert_eq!(help(b'~').len(), 6);
+        assert_eq!(help(b'~').len(), 7);
     }
 
     #[test]

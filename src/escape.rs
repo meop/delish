@@ -13,6 +13,8 @@ pub enum Action {
     Status,
     /// `~?`
     Help,
+    /// `~m`: the sessions box
+    Menu,
 }
 
 /// Reads a client's keys. After a [`Action::Detach`] or [`Action::Close`] it ignores whatever follows.
@@ -32,6 +34,11 @@ impl Escaper {
             held: false,
             ended: false,
         }
+    }
+
+    /// whether the escape character was the last key, waiting for the one after it
+    pub fn held(&self) -> bool {
+        self.held
     }
 
     pub fn feed(&mut self, input: &[u8]) -> Vec<Action> {
@@ -57,6 +64,7 @@ impl Escaper {
                     b'.' => Action::Close,
                     b's' => Action::Status,
                     b'?' => Action::Help,
+                    b'm' => Action::Menu,
                     _ => {
                         plain.extend([esc, b]);
                         self.line_start = is_newline(b);
@@ -125,6 +133,7 @@ mod tests {
     fn the_escape_at_the_very_start_is_held_until_the_next_key() {
         let mut e = Escaper::new(Some(b'~'));
         assert_eq!(e.feed(b"~"), vec![]);
+        assert!(e.held(), "what the strip waits on");
         assert_eq!(e.feed(b"d"), vec![Action::Detach]);
     }
 
@@ -135,6 +144,7 @@ mod tests {
             ("~.", Action::Close),
             ("~s", Action::Status),
             ("~?", Action::Help),
+            ("~m", Action::Menu),
         ] {
             assert_eq!(run(Some(b'~'), keys), vec![action], "{keys}");
         }

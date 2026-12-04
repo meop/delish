@@ -12,6 +12,7 @@ pub mod hub;
 pub mod keys;
 pub mod lan;
 pub mod manage;
+pub mod menu;
 pub mod msg;
 pub mod names;
 pub mod net;
