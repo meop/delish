@@ -284,6 +284,11 @@ impl Net {
         self.me
     }
 
+    /// closes every connection and the endpoint, telling each peer; accepting and dialing end with it
+    pub fn stop(&self) {
+        self.handle.block_on(self.ep.close());
+    }
+
     /// how many routed packets this host has passed on for others
     pub fn forwarded(&self) -> u64 {
         self.forwarded.load(std::sync::atomic::Ordering::Relaxed)
@@ -493,7 +498,7 @@ async fn accept(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(Endpoi
 }
 
 async fn dial(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(EndpointId, Bytes)>) {
-    loop {
+    while !net.ep.is_closed() {
         // `dial` reads a file and resolves an anchor's name, which block: not on the runtime's few threads
         let hosts = {
             let policy = policy.clone();
