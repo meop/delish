@@ -543,6 +543,50 @@ fn a_stopped_delishd_closes_its_links_so_its_peers_drop_them_at_once() {
     });
 }
 
+/// the ports `n` listens on for other hosts, from its last start's line in the log
+fn listening(g: &Graph, n: &str) -> Vec<u16> {
+    let log = std::fs::read_to_string(g.home(n).join(".delish/delishd.log")).unwrap_or_default();
+    let Some(line) = log.lines().rfind(|l| l.contains("for other hosts")) else {
+        return Vec::new();
+    };
+    let (Some(start), Some(end)) = (line.find("on ["), line.rfind("] for other hosts")) else {
+        return Vec::new();
+    };
+    line[start + 4..end]
+        .split(", ")
+        .filter_map(|a| a.parse::<SocketAddr>().ok())
+        .map(|a| a.port())
+        .collect()
+}
+
+/// the ports of the direct paths in `host`'s entry of a `links:` line, as `format_links` writes it: `a dialed
+/// [[::1]:5000*, route], c accepted [127.0.0.1:6000]`
+fn link_ports(links: &str, host: &str) -> Vec<u16> {
+    let Some(start) = [format!("{host} dialed ["), format!("{host} accepted [")]
+        .iter()
+        .filter_map(|p| links.find(p.as_str()).map(|i| i + p.len()))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let rest = &links[start..];
+    let paths = &rest[..rest.find("], ").unwrap_or(rest.len().saturating_sub(1))];
+    paths
+        .split(", ")
+        .filter_map(|p| p.trim_end_matches('*').parse::<SocketAddr>().ok())
+        .map(|a| a.port())
+        .collect()
+}
+
+#[test]
+fn a_links_line_gives_each_hosts_direct_ports() {
+    let links = "a dialed [[2600::1]:44045*, 127.0.0.1:46929, route], c accepted [127.0.0.1:6000]";
+    assert_eq!(link_ports(links, "a"), vec![44045, 46929]);
+    assert_eq!(link_ports(links, "c"), vec![6000]);
+    assert_eq!(link_ports("c accepted [route*]", "c"), Vec::<u16>::new());
+    assert_eq!(link_ports("none", "a"), Vec::<u16>::new());
+}
+
 /// whether `from`'s route to `to` is direct
 fn direct(g: &Graph, from: &str, to: &str) -> bool {
     let out = g.delish(from, &["route", to]);
@@ -567,7 +611,7 @@ fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_a
     });
     for (round, n) in ["c", "a", "c", "a"].into_iter().enumerate() {
         // killed, as a forced stop on windows does: no close reaches the others, whose links to it time out
-        let old_port = g.port(n);
+        let old_ports = listening(&g, n);
         let i = g.servers.iter().position(|(s, _)| s == n).unwrap();
         let (_, mut old) = g.servers.remove(i);
         old.kill().unwrap();
@@ -582,19 +626,20 @@ fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_a
             .unwrap();
         g.servers.push((n.to_string(), child));
         until(&format!("{n} listening again"), 10, || {
-            g.port(n).is_some_and(|p| Some(p) != old_port)
+            let now = listening(&g, n);
+            !now.is_empty() && now != old_ports
         });
-        let port = g.port(n).unwrap().to_string();
+        let ports = listening(&g, n);
         let other = if n == "a" { "c" } else { "a" };
-        // the other still holds the killed one's link, direct, until it times out: what counts is the new one's
+        // the other still holds the killed one's link, direct, until it times out: what counts is the new one's, on
+        // any socket the restarted host listens on
         until(
             &format!("a and c direct both ways after {n} restarted, round {round}"),
             90,
             || {
-                let links = last_links(&g, other);
-                links
-                    .split(", ")
-                    .any(|l| l.starts_with(&format!("{n} ")) && l.contains(&port))
+                link_ports(&last_links(&g, other), n)
+                    .iter()
+                    .any(|p| ports.contains(p))
                     && direct(&g, "a", "c")
                     && direct(&g, "c", "a")
             },
