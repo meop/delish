@@ -121,9 +121,13 @@ pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
 }
 
 /// the round trip of a link whose data goes directly, from its paths, each (direct, selected, round trip): the
-/// selected path when it is direct, or with none selected the quickest direct one. iroh can leave a link with no path
-/// selected (its selection kept from a connection before, with a local address no path of this one has), and its
-/// data then goes on the paths it has; a link with only a route has none
+/// selected path when it is direct, or with none selected the quickest direct one; a link with only a route has none.
+///
+/// Workaround for an iroh bug: after a host is killed and comes back, the other end's new connection can be left with
+/// no path selected, as iroh keeps one selection per host, still on the old connection's path, and does not select
+/// again when that connection closes. Its data goes on its direct path all the same. Fixed by
+/// <https://github.com/n0-computer/iroh/pull/4717> (issue <https://github.com/n0-computer/iroh/issues/4600>): once
+/// an iroh with it is in, the selected path alone can decide, and the none-selected case can go
 fn direct_rtt(paths: &[(bool, bool, Duration)]) -> Option<Duration> {
     match paths.iter().find(|(_, selected, _)| *selected) {
         Some((direct, _, rtt)) => direct.then_some(*rtt),
