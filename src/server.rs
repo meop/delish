@@ -51,8 +51,14 @@ fn format_links(mut links: Vec<(String, crate::net::Link)>) -> String {
         .join(", ")
 }
 
+/// whether this process is a server, which keeps the log: tests that start pieces of one in-process write nothing to
+/// the user's
+static LOGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn log(msg: &str) {
-    log_to(&sock::dir().join("delishd.log"), msg);
+    if LOGGING.load(std::sync::atomic::Ordering::Relaxed) {
+        log_to(&sock::dir().join("delishd.log"), msg);
+    }
 }
 
 /// a line on the log, whole: one write, and one thread at a time between the rotation and it
@@ -125,6 +131,7 @@ pub struct Server {
 }
 
 pub fn serve() -> io::Result<()> {
+    LOGGING.store(true, std::sync::atomic::Ordering::Relaxed);
     session_check()?;
     let secret = keys::mine()?;
     let me = *secret.public().as_bytes();

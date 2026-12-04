@@ -120,6 +120,21 @@ pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
     }
 }
 
+/// the round trip of a link whose data goes directly, from its paths, each (direct, selected, round trip): the
+/// selected path when it is direct, or with none selected the quickest direct one. iroh can leave a link with no path
+/// selected (its selection kept from a connection before, with a local address no path of this one has), and its
+/// data then goes on the paths it has; a link with only a route has none
+fn direct_rtt(paths: &[(bool, bool, Duration)]) -> Option<Duration> {
+    match paths.iter().find(|(_, selected, _)| *selected) {
+        Some((direct, _, rtt)) => direct.then_some(*rtt),
+        None => paths
+            .iter()
+            .filter(|(direct, _, _)| *direct)
+            .map(|(_, _, rtt)| *rtt)
+            .min(),
+    }
+}
+
 /// how much lower another direct path's round trip has to be for it to take over from the one in use, as iroh's own
 /// selector has it, so that jitter does not flip between them
 const SWITCH_FOR: Duration = Duration::from_millis(5);
@@ -283,12 +298,13 @@ impl Net {
         let mut out: Vec<(Key, u32)> = all_links(&self.links)
             .into_iter()
             .filter_map(|(id, c)| {
-                let paths = c.paths();
-                let direct = paths.iter().find(|p| p.is_selected() && p.is_ip())?;
-                Some((
-                    *id.as_bytes(),
-                    direct.rtt().as_millis().min(u32::MAX as u128) as u32,
-                ))
+                let paths: Vec<(bool, bool, Duration)> = c
+                    .paths()
+                    .iter()
+                    .map(|p| (p.is_ip(), p.is_selected(), p.rtt()))
+                    .collect();
+                let rtt = direct_rtt(&paths)?;
+                Some((*id.as_bytes(), rtt.as_millis().min(u32::MAX as u128) as u32))
             })
             .collect();
         out.sort();
@@ -1021,6 +1037,30 @@ mod tests {
     fn between_direct_paths_only_one_5_ms_quicker_takes_over() {
         assert!(!switches(Some((false, ms(8))), (false, ms(4))));
         assert!(switches(Some((false, ms(9))), (false, ms(4))));
+    }
+
+    #[test]
+    fn a_link_is_direct_on_its_selected_path_or_with_none_selected_on_a_direct_one() {
+        assert_eq!(
+            direct_rtt(&[(true, true, ms(2)), (false, false, ms(1))]),
+            Some(ms(2))
+        );
+        assert_eq!(
+            direct_rtt(&[(false, true, ms(9)), (true, false, ms(2))]),
+            None,
+            "the route carries it"
+        );
+        assert_eq!(
+            direct_rtt(&[
+                (true, false, ms(4)),
+                (true, false, ms(3)),
+                (false, false, ms(1))
+            ]),
+            Some(ms(3)),
+            "nothing selected: glass's link with metal after metal restarted"
+        );
+        assert_eq!(direct_rtt(&[(false, false, ms(1))]), None);
+        assert_eq!(direct_rtt(&[]), None);
     }
 
     #[test]
