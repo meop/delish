@@ -102,8 +102,9 @@ The escape character waits for the key after it, and anything other than one of 
 `~/bin/x` at the start of a line is typed as it is. On a session drawn on a terminal, a `~` left waiting 0.3 s shows the
 escapes on the bottom row; `~s` and `~?` show their lines there until the next key.
 
-`~m` opens the sessions box over a session drawn on a terminal: every session in the graph but those on pipes, with this
-client's marked `*`.
+On a session that is not drawn (its output piped or redirected), `~m` prints the sessions as `delish list` does, on
+stderr. `~m` opens the sessions box over a session drawn on a terminal: every session in the graph but those on pipes,
+with this client's marked `*`.
 
 | key                | what it does                                                           |
 | ------------------ | ---------------------------------------------------------------------- |

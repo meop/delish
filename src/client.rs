@@ -712,7 +712,9 @@ pub fn help(esc: u8) -> Vec<String> {
         format!("{e}d  detach: the session keeps running, this client exits"),
         format!("{e}.  close: the session ends for every client"),
         format!("{e}s  this session's name, host and size"),
-        format!("{e}m  the sessions: switch, start, close"),
+        format!(
+            "{e}m  the sessions: a box to switch, start or close them; a list on a session not drawn"
+        ),
         format!("{e}?  these escapes"),
         format!("{e}{e}  a literal {e}"),
     ]
@@ -747,9 +749,26 @@ pub fn items(l: Listing, sid: &Sid, home: &str, now: u64) -> Vec<Item> {
     items
 }
 
+/// a list's answer as `delish list` prints it
+fn listed(l: Listing) -> String {
+    let known: Vec<(String, Key)> = l.names.into_iter().map(|(k, n)| (n, k)).collect();
+    let home = sock::home().to_string_lossy().into_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let w = Where {
+        known: &known,
+        me: &l.here,
+        home: &home,
+        now,
+    };
+    format_list(&l.entries, &l.unreachable, &w)
+}
+
 /// a list's answer
 pub struct Listing {
     pub entries: Vec<Entry>,
+    pub unreachable: Vec<(String, String)>,
     pub names: Vec<(Key, String)>,
     pub here: String,
 }
@@ -1079,6 +1098,17 @@ impl Live {
                 self.pending.fetch_sub(bytes.len(), Ordering::Relaxed);
                 self.keys(&bytes)
             }
+            Event::Listed(got, _) if !self.drawn() => {
+                match got {
+                    Ok(l) => {
+                        for line in listed(l).lines() {
+                            self.say(line);
+                        }
+                    }
+                    Err(e) => self.say(&format!("delish: {e}")),
+                }
+                None
+            }
             Event::Listed(got, said) => {
                 if let Overlay::Menu(m) = &mut self.overlay {
                     match got {
@@ -1195,9 +1225,8 @@ impl Live {
                     self.show(Overlay::Menu(Menu::loading()));
                     self.list(None);
                 }
-                Action::Menu => self.say(
-                    "the sessions box is for a session drawn on a terminal: delish list shows them",
-                ),
+                // as ssh's escapes are, on a session not drawn: the list as lines, as `delish list` prints it
+                Action::Menu => self.list(None),
             }
         }
         if self.keys.as_ref().is_some_and(Escaper::held) {
@@ -1294,12 +1323,13 @@ impl Live {
                     _,
                     Msg::Sessions {
                         entries,
+                        unreachable,
                         names,
                         here,
-                        ..
                     },
                 )) => Ok(Listing {
                     entries,
+                    unreachable,
                     names,
                     here,
                 }),
@@ -1900,6 +1930,7 @@ mod tests {
         mine.sid = [9; 16];
         let l = Listing {
             entries: vec![mine, piped, entry("ramen", 1, "zsh", "/tmp", NOW - 30, 1)],
+            unreachable: Vec::new(),
             names: vec![([1; 32], "metal".into()), ([2; 32], "felt".into())],
             here: "stone".into(),
         };
