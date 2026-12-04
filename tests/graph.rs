@@ -34,11 +34,16 @@ fn bin(name: &str) -> PathBuf {
 }
 
 fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(secs);
+    let start = Instant::now();
     while !f() {
-        assert!(Instant::now() < end, "timed out waiting for {what}");
+        assert!(
+            start.elapsed() < Duration::from_secs(secs),
+            "timed out waiting for {what}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
+    // shown with --nocapture, or under a failure: how near each wait comes to its limit
+    eprintln!("{what}: {:.1?} of {secs}s", start.elapsed());
 }
 
 impl Graph {
