@@ -29,6 +29,28 @@ const NEIGHBORS_EVERY: Duration = Duration::from_secs(2);
 /// a host not heard from for this long is taken for gone
 const FORGET_AFTER: Duration = Duration::from_secs(95);
 
+/// the links as the log shows them, by host: `metal dialed [192.168.0.86:7397*, route]`, the path carrying the data
+/// starred
+fn format_links(mut links: Vec<(String, crate::net::Link)>) -> String {
+    if links.is_empty() {
+        return "none".into();
+    }
+    links.sort_by(|a, b| a.0.cmp(&b.0));
+    links
+        .iter()
+        .map(|(name, l)| {
+            let paths: Vec<String> = l
+                .paths
+                .iter()
+                .map(|(to, on)| format!("{to}{}", if *on { "*" } else { "" }))
+                .collect();
+            let how = if l.dialed { "dialed" } else { "accepted" };
+            format!("{name} {how} [{}]", paths.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn log(msg: &str) {
     log_to(&sock::dir().join("delishd.log"), msg);
 }
@@ -98,6 +120,7 @@ pub struct Server {
     wake: (Mutex<bool>, Condvar),
     known: Mutex<(Instant, HashSet<Key>)>,
     routes_shown: Mutex<String>,
+    links_shown: Mutex<String>,
     announcing: Mutex<()>,
 }
 
@@ -118,6 +141,7 @@ pub fn serve() -> io::Result<()> {
         wake: (Mutex::new(false), Condvar::new()),
         known: Mutex::new((Instant::now() - Duration::from_secs(60), HashSet::new())),
         routes_shown: Mutex::default(),
+        links_shown: Mutex::default(),
         announcing: Mutex::default(),
     });
     let _ = SELF.set(server.clone());
@@ -843,6 +867,7 @@ impl Server {
                     .get()
                     .map(|n| n.neighbors().into_iter().map(|(k, _)| k).collect())
                     .unwrap_or_default();
+                self.log_links();
                 let due = *woken || neighbors != last.1 || last.0.elapsed() >= ANNOUNCE_EVERY;
                 *woken = false;
                 if !due {
@@ -878,6 +903,22 @@ impl Server {
                     self.lost.lock().unwrap().insert(sid);
                 }
             }
+        }
+    }
+
+    /// the links and their paths, on the log when they change
+    fn log_links(&self) {
+        let Some(net) = self.net.get() else { return };
+        let links: Vec<(String, crate::net::Link)> = net
+            .links()
+            .into_iter()
+            .map(|l| (self.name_of(&l.host), l))
+            .collect();
+        let shown = format_links(links);
+        let mut last = self.links_shown.lock().unwrap();
+        if *last != shown {
+            log(&format!("links: {shown}"));
+            *last = shown;
         }
     }
 
@@ -1116,6 +1157,26 @@ fn session_check() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn links_are_shown_by_host_with_how_each_came_and_the_path_carrying_it_starred() {
+        let link = |dialed, paths: &[(&str, bool)]| crate::net::Link {
+            host: [0; 32],
+            dialed,
+            paths: paths.iter().map(|(t, on)| (t.to_string(), *on)).collect(),
+        };
+        assert_eq!(super::format_links(Vec::new()), "none");
+        assert_eq!(
+            super::format_links(vec![
+                (
+                    "metal".into(),
+                    link(false, &[("route", true), ("192.168.0.86:7397", false)])
+                ),
+                ("glass".into(), link(true, &[("192.168.0.30:7397", true)])),
+            ]),
+            "glass dialed [192.168.0.30:7397*], metal accepted [route*, 192.168.0.86:7397]"
+        );
+    }
+
     #[test]
     fn lines_logged_from_many_threads_at_once_are_each_whole() {
         let dir = std::env::temp_dir().join(format!("delish-log-lines-{}", std::process::id()));

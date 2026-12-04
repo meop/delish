@@ -97,6 +97,16 @@ fn hold(links: &Links, id: EndpointId, conn: &Connection) {
     links.lock().unwrap().insert(id, (stable, conn));
 }
 type Routes = Arc<Mutex<HashMap<EndpointId, EndpointId>>>;
+
+/// a held link as the log shows it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub host: Key,
+    /// this host dialed it, rather than accepting it
+    pub dialed: bool,
+    /// each path's direct address, or `route`, and whether it carries the link's data
+    pub paths: Vec<(String, bool)>,
+}
 type Inbox = Arc<Mutex<Option<mpsc::Receiver<(EndpointId, Bytes)>>>>;
 
 /// the sockets for `listen`: every address of both families when it is IPv6's every address, so that IPv4 has the
@@ -283,6 +293,33 @@ impl Net {
             .collect();
         out.sort();
         out
+    }
+
+    /// each held link, for the log: whether this host dialed it, and its paths, each a direct address or the route
+    /// through other hosts, and whether it is the one carrying the link's data
+    pub fn links(&self) -> Vec<Link> {
+        all_links(&self.links)
+            .into_iter()
+            .map(|(id, c)| {
+                let mut paths: Vec<(String, bool)> = c
+                    .paths()
+                    .iter()
+                    .map(|p| {
+                        let to = match p.remote_addr() {
+                            TransportAddr::Ip(a) if p.is_ip() => a.to_string(),
+                            _ => "route".to_string(),
+                        };
+                        (to, p.is_selected())
+                    })
+                    .collect();
+                paths.sort();
+                Link {
+                    host: *id.as_bytes(),
+                    dialed: c.side().is_client(),
+                    paths,
+                }
+            })
+            .collect()
     }
 
     /// the next host toward each host not reached directly, from the directory's routes
