@@ -502,3 +502,83 @@ fn host_add_adds_and_replaces_by_name_or_key_and_host_remove_removes_by_name_or_
         assert!(!out.status.success(), "{gone} is still a command");
     }
 }
+
+/// what a client on `master` has drawn, read on a thread into a screen the test can look at
+fn screen_of(
+    master: &File,
+    rows: u16,
+    cols: u16,
+) -> std::sync::Arc<std::sync::Mutex<vt100::Parser>> {
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(master),
+            libc::TIOCSWINSZ,
+            &size,
+        )
+    };
+    let parser = std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(
+        std::num::NonZeroU16::new(rows).unwrap(),
+        std::num::NonZeroU16::new(cols).unwrap(),
+        0,
+    )));
+    let (mut reader, shared) = (master.try_clone().unwrap(), parser.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            shared.lock().unwrap().process(&buf[..n]);
+        }
+    });
+    parser
+}
+
+#[test]
+fn the_escapes_help_stays_up_under_a_program_that_asks_for_the_mouse_and_focus_until_a_key() {
+    let s = server("help-under-mouse");
+    let (mut master, slave) = terminal();
+    let screen = screen_of(&master, 30, 120);
+    // as zellij does: every mouse motion and the terminal's focus reported to the program
+    let asks = "printf '\\033[?1003h\\033[?1006h\\033[?1004h'; exec sleep 60";
+    let mut client = delish(&s)
+        .args(["open", "under-mouse", "sh", "-c", asks])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let shows = |what: &str| screen.lock().unwrap().screen().contents().contains(what);
+    until("the session listed", 10, || {
+        list(&s).contains("under-mouse")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    master.write_all(b"\r~").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    master.write_all(b"?").unwrap();
+    until("the escapes' help", 5, || shows("typed right after Enter"));
+    for col in 10..30 {
+        master
+            .write_all(format!("\x1b[<35;{col};10M").as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    master.write_all(b"\x1b[O\x1b[I").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        shows("typed right after Enter"),
+        "the mouse or focus took the help away"
+    );
+    master.write_all(b"x").unwrap();
+    until("the help gone on a key", 5, || {
+        !shows("typed right after Enter")
+    });
+    let _ = delish(&s).args(["close", "under-mouse"]).output();
+    finish(&mut client, "the client ends with its session");
+}
