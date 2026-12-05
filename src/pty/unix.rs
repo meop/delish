@@ -97,7 +97,7 @@ fn openpty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
 pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     let ttys = [s.stdin_tty, s.stdout_tty, s.stderr_tty];
     let pty = if ttys.contains(&true) {
-        Some(openpty(s.size)?)
+        Some(openpty(s.size).map_err(|e| io::Error::new(e.kind(), format!("no pty for it: {e}")))?)
     } else {
         None
     };
@@ -299,5 +299,66 @@ impl Control {
     /// let go of the master, that holder gets the hangup a closed terminal gives, as sshd's sessions do
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
+    fn others(pid: i32) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return Vec::new();
+        };
+        dir.flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n > 2)
+            })
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .map(|l| l.to_string_lossy().into_owned())
+            .filter(|l| l.starts_with("/dev/ptmx") || l.starts_with("/dev/pts/"))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_started_beside_others_holds_no_other_sessions_terminal() {
+        let spawn_on_pty = Spawn {
+            size: Size { rows: 24, cols: 80 },
+            login: false,
+            stdin_tty: true,
+            stdout_tty: true,
+            stderr_tty: true,
+            cwd: "/".into(),
+            argv: vec!["sleep".into(), "5".into()],
+            env: Vec::new(),
+        };
+        let started: Vec<_> = (0..8)
+            .map(|_| {
+                let s = spawn_on_pty.clone();
+                std::thread::spawn(move || (0..25).map(|_| spawn(&s).unwrap()).collect::<Vec<_>>())
+            })
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let held: Vec<(i32, Vec<String>)> = started
+            .iter()
+            .map(|(_, _, c)| (c.pid, others(c.pid)))
+            .filter(|(_, o)| !o.is_empty())
+            .collect();
+        for (_, _, c) in &started {
+            c.kill();
+        }
+        for (_, _, c) in &started {
+            let _ = c.wait();
+        }
+        assert!(
+            held.is_empty(),
+            "{} of {} commands hold another session's terminal: {held:?}",
+            held.len(),
+            started.len()
+        );
     }
 }

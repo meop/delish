@@ -1182,12 +1182,32 @@ mod tests {
     const ME: Key = [7; 32];
     const SMALL: Size = Size { rows: 24, cols: 80 };
 
-    fn hub() -> Arc<Hub> {
-        Hub::new(ME)
+    /// a hub whose sessions are closed when the test ends, passed or failed: none outlives its test holding a terminal
+    struct TestHub(Arc<Hub>);
+
+    impl std::ops::Deref for TestHub {
+        type Target = Arc<Hub>;
+        fn deref(&self) -> &Arc<Hub> {
+            &self.0
+        }
     }
 
-    fn small_hub(cap: usize) -> Arc<Hub> {
-        Hub::with_limits(ME, cap, PIPES_GRACE)
+    impl Drop for TestHub {
+        fn drop(&mut self) {
+            for e in self.0.entries() {
+                if let Some(s) = self.0.by_sid(&e.sid) {
+                    s.close("the test");
+                }
+            }
+        }
+    }
+
+    fn hub() -> TestHub {
+        TestHub(Hub::new(ME))
+    }
+
+    fn small_hub(cap: usize) -> TestHub {
+        TestHub(Hub::with_limits(ME, cap, PIPES_GRACE))
     }
 
     fn spawn(argv: &[&str], pipes: bool) -> Spawn {
@@ -1217,13 +1237,20 @@ mod tests {
         s.attach(SMALL, None, false).unwrap()
     }
 
-    /// stops a test that would otherwise wait forever
-    fn watchdog(c: &Client) {
+    /// stops a test that would otherwise wait forever; it ends with the guard it gives, so it holds the session no
+    /// longer than the test does
+    #[must_use]
+    fn watchdog(c: &Client) -> std::sync::mpsc::Sender<()> {
         let w = c.waker();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(20));
-            w.wake();
+            if rx.recv_timeout(Duration::from_secs(20))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                w.wake();
+            }
         });
+        tx
     }
 
     fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -1243,7 +1270,7 @@ mod tests {
 
     /// messages until one of them has `needle` in its bytes
     fn until_has(c: &mut Client, needle: &[u8]) -> Vec<Msg> {
-        watchdog(c);
+        let _watchdog = watchdog(c);
         let mut seen = Vec::new();
         while let Some(m) = c.next() {
             let found = data(&m).windows(needle.len()).any(|w| w == needle);
@@ -1261,7 +1288,7 @@ mod tests {
     }
 
     fn drain(c: &mut Client) -> Vec<Msg> {
-        watchdog(c);
+        let _watchdog = watchdog(c);
         let mut seen = Vec::new();
         while let Some(m) = c.next() {
             seen.push(m);
@@ -1325,7 +1352,7 @@ mod tests {
 
     /// the client's messages, each drawn on `t`, up to the one after which `t` shows `needle`
     fn until_shows(c: &mut Client, t: &mut vt100::Parser, needle: &str) -> Vec<Msg> {
-        watchdog(c);
+        let _watchdog = watchdog(c);
         let mut seen = Vec::new();
         while !t.screen().contents().contains(needle) {
             let Some(m) = c.next() else {
@@ -1342,7 +1369,7 @@ mod tests {
 
     /// the client's next message, which must be a redraw, drawn on `t`
     fn redraw(c: &mut Client, t: &mut vt100::Parser) {
-        watchdog(c);
+        let _watchdog = watchdog(c);
         let Some(m @ Msg::Redraw { .. }) = c.next() else {
             panic!("no redraw");
         };
@@ -1740,7 +1767,7 @@ mod tests {
         assert_eq!(tail, 0);
         assert!(head < (cap + MERGE) as u64, "{head}");
         let mut total = 0;
-        watchdog(&c);
+        let _watchdog = watchdog(&c);
         while let Some(m) = c.next() {
             if let Msg::Output { offset, data, .. } = &m {
                 total = offset + data.len() as u64;
@@ -1775,7 +1802,7 @@ mod tests {
 
     #[test]
     fn a_pipes_session_with_no_client_is_closed_after_the_grace() {
-        let h = Hub::with_limits(ME, LOG_CAP, Duration::from_millis(300));
+        let h = TestHub(Hub::with_limits(ME, LOG_CAP, Duration::from_millis(300)));
         let s = h.open("a".into(), pipes_or_sleep(true)).unwrap();
         let c = attach(&s);
         drop(c);
@@ -1786,7 +1813,7 @@ mod tests {
 
     #[test]
     fn a_pipes_session_nobody_ever_attaches_to_is_closed_after_the_grace() {
-        let h = Hub::with_limits(ME, LOG_CAP, Duration::from_millis(200));
+        let h = TestHub(Hub::with_limits(ME, LOG_CAP, Duration::from_millis(200)));
         let s = h.open("a".into(), pipes_or_sleep(true)).unwrap();
         until("the grace", || h.by_name("a").is_none());
         until("the hangup", || s.session.get().unwrap().has_ended());
@@ -1794,7 +1821,7 @@ mod tests {
 
     #[test]
     fn a_pipes_client_that_resumes_within_the_grace_keeps_the_session() {
-        let h = Hub::with_limits(ME, LOG_CAP, Duration::from_millis(400));
+        let h = TestHub(Hub::with_limits(ME, LOG_CAP, Duration::from_millis(400)));
         let s = h.open("a".into(), pipes_or_sleep(true)).unwrap();
         drop(attach(&s));
         let c = s.attach(SMALL, Some(0), false).unwrap();
@@ -2052,7 +2079,7 @@ mod tests {
         let top = number(&before[0]);
         assert!(before[0].contains(" 8/"), "{before:?}");
         other.input(0, b"\n");
-        watchdog(&c);
+        let _watchdog = watchdog(&c);
         while !rows(&t)[0].contains(" 18/") {
             let Some(m) = c.next() else {
                 panic!("the stream ended: {before:?}");
@@ -2367,7 +2394,7 @@ mod tests {
         let (mut a, mut b) = (attach(&s), attach(&s));
         assert!(h.rename(&s.sid(), "b".into()));
         for c in [&mut a, &mut b] {
-            watchdog(c);
+            let _watchdog = watchdog(c);
             let mut seen = Vec::new();
             while let Some(m) = c.next() {
                 seen.push(m);
