@@ -60,6 +60,43 @@ pub fn hang_up_all(wait: Duration) {
     live(Some(libc::SIGKILL));
 }
 
+#[cfg(target_os = "linux")]
+fn cwd_of(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn cwd_of(pid: i32) -> Option<String> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    let bytes: Vec<u8> = path
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cwd_of(_pid: i32) -> Option<String> {
+    None
+}
+
 fn winsize(size: Size) -> libc::winsize {
     libc::winsize {
         ws_row: size.rows,
@@ -280,6 +317,21 @@ impl Control {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// the directory the program in front on the terminal is in, as tmux finds it: the terminal's foreground process
+    /// group, or the command itself on pipes; none once it is gone or where the system will not say
+    pub fn cwd(&self) -> Option<String> {
+        if self.done.load(Ordering::SeqCst) {
+            return None;
+        }
+        let front = self
+            .master
+            .as_ref()
+            .map(|m| unsafe { libc::tcgetpgrp(m.as_raw_fd()) })
+            .filter(|p| *p > 0)
+            .unwrap_or(self.pid);
+        cwd_of(front).or_else(|| cwd_of(self.pid))
     }
 
     /// the exit code, or 128 + the signal that ended it, as a shell reports one

@@ -78,7 +78,12 @@ impl Hub {
             cap: self.cap,
             grace: self.grace,
             command: argv.join(" "),
-            cwd: spawn.cwd.clone(),
+            // where pty::spawn starts it: a client elsewhere sends none, and it starts in the user's home
+            cwd: if !spawn.cwd.is_empty() && std::path::Path::new(&spawn.cwd).is_dir() {
+                spawn.cwd.clone()
+            } else {
+                crate::sock::home().to_string_lossy().into_owned()
+            },
             started: now(),
             hub: Arc::downgrade(self),
             state: Mutex::new(State {
@@ -512,7 +517,11 @@ impl Shared {
             name: s.name.clone(),
             host: self.me,
             command: self.command.clone(),
-            cwd: self.cwd.clone(),
+            cwd: self
+                .session
+                .get()
+                .and_then(Session::cwd)
+                .unwrap_or_else(|| self.cwd.clone()),
             started: self.started,
             clients: s.live() as u32,
             pipes: self.pipes,
@@ -2353,6 +2362,36 @@ mod tests {
         assert!(h.by_name("a").is_some());
         assert!(matches!(drain(&mut b).last(), Some(Msg::Exit { code: 5 })));
         assert!(h.by_name("a").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sessions_cwd_is_where_its_program_is_now_and_the_home_when_a_client_elsewhere_started_it()
+    {
+        let h = hub();
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let dir = dir.to_string_lossy().into_owned();
+        let moves = format!("cd '{dir}' && exec sleep 30");
+        h.open("pty".into(), spawn(&["sh", "-c", &moves], false))
+            .unwrap();
+        h.open("pipes".into(), pipes(&moves)).unwrap();
+        until(
+            "both sessions say the directory their program moved to",
+            || h.entries().iter().all(|e| e.cwd == dir),
+        );
+        let elsewhere = Spawn {
+            cwd: String::new(),
+            ..spawn(&["sleep", "30"], true)
+        };
+        let s = h.open("elsewhere".into(), elsewhere).unwrap();
+        let home = crate::sock::home().canonicalize().unwrap();
+        let cwd = h
+            .entries()
+            .into_iter()
+            .find(|e| e.sid == s.sid())
+            .unwrap()
+            .cwd;
+        assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), home);
     }
 
     #[test]

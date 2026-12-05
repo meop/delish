@@ -118,6 +118,11 @@ impl Session {
         }
     }
 
+    /// the directory the command, or what it runs in front, is in now; none where that cannot be told
+    pub fn cwd(&self) -> Option<String> {
+        self.control.cwd()
+    }
+
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }

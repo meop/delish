@@ -334,6 +334,11 @@ impl Control {
         Ok(code as i32)
     }
 
+    /// where the command is now is in its own memory on windows, and not read: the directory it started in stands
+    pub fn cwd(&self) -> Option<String> {
+        None
+    }
+
     pub fn kill(&self) {
         unsafe { TerminateProcess(self.process.0, 1) };
     }

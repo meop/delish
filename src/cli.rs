@@ -1,25 +1,62 @@
 //! What `delish`'s arguments ask for.
 
-pub const USAGE: &str = "usage: delish open [-e <char>] [name][@host] [command...]
-       delish attach [-e <char>] [-d] name[@host]
-       delish attach [-e <char>] [-d] name[@host] -c [@host] [command...]
-       delish detach name...
-       delish close name...
-       delish close --detached [@host...]
-       delish list [@host...] [--json]   (ls)
-       delish [-e <char>] <host> [command...]
-       delish route <host>
-       delish run [--] <command> [args...]
-       delish shell [-c <command>]
-       delish status
-       delish --version
-       delish key
-       delish peer <name> <key> [address[:port]]
-       delish unpeer <name or key>
-       delish peers
-       delish ping <host>
+pub const USAGE: &str = "usage: delish <command> [arguments]
+       delish [-e <char>] <host> [command...]       open @host [command...], as ssh reads
 
--e <char> (or DELISH_ESCAPE) is the escape character, -e none for none; a host of . is this machine";
+sessions                                                         aliases
+  open    [-e <char>] [name][@host] [command...]                 o, op, new
+  attach  [-e <char>] [-d] name[@host]                           a, at, join
+          [-e <char>] [-d] name[@host] -c [@host] [command...]
+  detach  name...                                                d, de, leave
+  close   name...                                                c, cl, kill
+          --detached [@host...]
+  list    [@host...] [--json]                                    l, li, ls
+
+this machine
+  run     [--] <command> [args...]                               ru
+  shell   [-c <command>]                                         sh
+  status                                                         st, stat
+
+hosts
+  route   <host>                                                 ro
+  ping    <host>                                                 pi
+  key
+  peer    <name> <key> [address[:port]]                          pe
+  unpeer  <name or key>                                          un, unp
+  peers
+
+  -h, --help, help    this help
+  -V, --version       the version
+
+-e <char> (or DELISH_ESCAPE) is the escape character, -e none for none. a host of . is this
+machine, and a host named like a command is reached as open @host";
+
+/// every command word and its aliases, as the usage lists them
+pub const COMMANDS: &[(&str, &[&str])] = &[
+    ("open", &["o", "op", "new"]),
+    ("attach", &["a", "at", "join"]),
+    ("detach", &["d", "de", "leave"]),
+    ("close", &["c", "cl", "kill"]),
+    ("list", &["l", "li", "ls"]),
+    ("run", &["ru"]),
+    ("shell", &["sh"]),
+    ("status", &["st", "stat"]),
+    ("route", &["ro"]),
+    ("ping", &["pi"]),
+    ("key", &[]),
+    ("peer", &["pe"]),
+    ("unpeer", &["un", "unp"]),
+    ("peers", &[]),
+    ("help", &[]),
+];
+
+/// the command a word names, through its aliases; any other word as it is
+fn command_word(word: &str) -> &str {
+    COMMANDS
+        .iter()
+        .find(|(name, aliases)| *name == word || aliases.contains(&word))
+        .map_or(word, |(name, _)| name)
+}
 
 /// A host of this name is this machine.
 pub const THIS_MACHINE: &str = ".";
@@ -89,14 +126,14 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
     let Some((first, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
-    match first.as_str() {
+    match command_word(first) {
         "open" => open(rest, escape_env),
         "attach" => attach(rest, escape_env),
         "detach" => Ok(Command::Detach {
             names: names("detach", rest)?,
         }),
         "close" => close(rest),
-        "list" | "ls" => list(rest),
+        "list" => list(rest),
         "route" => match rest {
             [host] => Ok(Command::Route {
                 host: host_word(host.strip_prefix('@').unwrap_or(host))?,
@@ -122,7 +159,7 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         },
         "status" => no_arguments("status", rest, Command::Status),
         "-V" | "--version" => no_arguments("--version", rest, Command::Version),
-        "-h" | "--help" => Ok(Command::Help),
+        "-h" | "--help" | "help" => Ok(Command::Help),
         c @ ("key" | "peer" | "unpeer" | "peers" | "ping") => Ok(Command::Manage {
             command: c.to_string(),
             args: rest.to_vec(),
@@ -389,7 +426,7 @@ mod tests {
 
     #[test]
     fn no_arguments_and_help_flags_are_help() {
-        for line in ["", "-h", "--help"] {
+        for line in ["", "-h", "--help", "help"] {
             assert_eq!(ok(line), Command::Help, "{line:?}");
         }
     }
@@ -405,6 +442,41 @@ mod tests {
     fn status_takes_no_arguments() {
         assert_eq!(ok("status"), Command::Status);
         assert!(err("status x").contains("takes no arguments"));
+    }
+
+    #[test]
+    fn every_alias_is_its_command_and_the_usage_lists_it_on_the_commands_line() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, aliases) in COMMANDS {
+            assert!(seen.insert(*name), "{name} twice");
+            for a in *aliases {
+                assert!(seen.insert(*a), "{a} twice");
+                assert_eq!(command_word(a), *name);
+            }
+            if *name == "help" {
+                continue;
+            }
+            let line = USAGE
+                .lines()
+                .find(|l| l.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is not in the usage"));
+            if !aliases.is_empty() {
+                assert!(line.ends_with(&aliases.join(", ")), "{line:?}");
+            }
+        }
+        assert_eq!(ok("o gumbo@stone"), ok("open gumbo@stone"));
+        assert_eq!(ok("join gumbo"), ok("attach gumbo"));
+        assert_eq!(ok("kill --detached"), ok("close --detached"));
+        assert_eq!(ok("leave gumbo"), ok("detach gumbo"));
+        assert_eq!(ok("un stone"), ok("unpeer stone"));
+        assert_eq!(ok("pi stone"), ok("ping stone"));
+    }
+
+    #[test]
+    fn the_usage_fits_a_terminal_100_columns_wide() {
+        for l in USAGE.lines() {
+            assert!(l.chars().count() <= 100, "{l:?}");
+        }
     }
 
     #[test]

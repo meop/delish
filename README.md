@@ -41,7 +41,7 @@ delish attach name[@host]                # join it, wherever it is: its screen r
 delish detach name...                    # detach every client from it; it keeps running
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
-delish list [@host...] [--json]          # (ls) every session: name, host, command, cwd, age, clients
+delish list [@host...] [--json]          # every session: name, host, command, cwd, age, clients
 delish <host> [command...]               # `open @host [command...]`, as ssh reads
 
 delish run [--] <cmd> [args...]          # this machine, argv as given
@@ -50,6 +50,11 @@ delish route <host>                      # the path to a host, and each hop's ro
 delish status | --version
 delish key | peer | unpeer | peers | ping <host>   # see Keys and peers
 ```
+
+Each command has short and other names, which `delish help` lists beside it, as wut's and gitbin's do: a letter, two or
+three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`; `d`, `de`,
+`leave` for `detach`; `c`, `cl`, `kill` for `close`; `l`, `li`, `ls` for `list`). A host named like one is reached as
+`open @host`.
 
 `open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
 of `.` is this machine.
@@ -138,7 +143,9 @@ terminal window closed) is detached, as zellij's is; a session on pipes waits fo
 
 `list` reads the directory this `delishd` holds, with no round trip, and shows peers that the graph has no route to as
 one line each, with why. `--json` prints one array of objects (`name`, `host`, `command`, `cwd`, `age` in seconds,
-`clients`, `pipes`) and says the unreachable hosts on stderr.
+`clients`, `pipes`) and says the unreachable hosts on stderr. The cwd is where the program in front on the session's
+terminal is now, as tmux finds it, on linux and macos; on windows, and once that cannot be told, it is where the session
+started, which for a session opened from another host is the user's home.
 
 ```
 NAME     HOST   COMMAND                CWD         AGE  CLIENTS

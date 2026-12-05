@@ -241,11 +241,6 @@ pub fn valid(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const COMMANDS: &[&str] = &[
-        "open", "attach", "detach", "close", "list", "ls", "run", "shell", "status", "key", "peer",
-        "unpeer", "peers", "ping", "route",
-    ];
-
     #[test]
     fn about_two_hundred_dishes_are_named() {
         assert!((180..=260).contains(&DISHES.len()), "{}", DISHES.len());
@@ -269,7 +264,8 @@ mod tests {
     #[test]
     fn no_dish_is_a_command_word() {
         for d in DISHES {
-            assert!(!COMMANDS.contains(d), "{d}");
+            let word = |(name, aliases): &(&str, &[&str])| name == d || aliases.contains(d);
+            assert!(!crate::cli::COMMANDS.iter().any(word), "{d}");
         }
     }
 
