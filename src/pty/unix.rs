@@ -75,6 +75,12 @@ fn cloexec(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// see `pty::starting`
+pub fn starting<T>(start: impl FnOnce() -> T) -> T {
+    let _starting = OPENING.read().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
+
 fn openpty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut ws = winsize(size);
     let (mut m, mut sl) = (-1, -1);
@@ -174,10 +180,7 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
             Ok(())
         });
     }
-    let child = {
-        let _starting = OPENING.read().unwrap_or_else(PoisonError::into_inner);
-        cmd.spawn()?
-    };
+    let child = starting(|| cmd.spawn())?;
     // the slave's copies go with the command: once the child's are gone too, a read of the master ends
     drop(cmd);
     let master = pty.map(|(master, _slave)| File::from(master));

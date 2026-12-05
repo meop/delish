@@ -50,13 +50,15 @@ pub fn newly_installed<'a>(
 
 /// the version of the program at path, or none when it does not answer in time
 pub fn version_at(path: &Path) -> Option<String> {
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::pty::starting(|| {
+        Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    })
+    .ok()?;
     let end = Instant::now() + VERSION_TIMEOUT;
     loop {
         match child.try_wait() {

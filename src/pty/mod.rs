@@ -19,6 +19,12 @@ use windows as os;
 pub use os::hang_up_all;
 pub use os::{Control, Reader, Writer};
 
+/// `start`, which starts a process, run where no pty is half opened: a process started by anything other than `spawn`
+/// would otherwise keep a session's terminal it was never given
+pub fn starting<T>(start: impl FnOnce() -> T) -> T {
+    os::starting(start)
+}
+
 /// the command's outputs (the terminal, and stdout when it is a pipe), its input and its control
 pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     os::spawn(s)

@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -107,10 +107,22 @@ fn hresult(hr: i32) -> io::Error {
     }
 }
 
+/// held to write from making a command's inheritable pipe ends until they are closed again after it starts, and to
+/// read while anything else starts a process: one started in between, by `spawn` or by std, inherits every
+/// inheritable handle there is, and would keep another command's pipe open
+static OPENING: RwLock<()> = RwLock::new(());
+
+/// see `pty::starting`
+pub fn starting<T>(start: impl FnOnce() -> T) -> T {
+    let _starting = OPENING.read().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
+
 /// the command runs with the server's own environment: it is the desktop session's, which is the point. what the
 /// client sends (its TERM) is for a unix terminal and is not applied here. a console (ConPTY) for the streams the
 /// client has a terminal for, and none when it has none; a pipe for each of the others
 pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
+    let _opening = OPENING.write().unwrap_or_else(PoisonError::into_inner);
     let stdin_pipe = (!s.stdin_tty).then(|| child_pipe(true)).transpose()?;
     let stdout_pipe = (!s.stdout_tty).then(|| child_pipe(false)).transpose()?;
     let stderr_pipe = (!s.stderr_tty).then(|| child_pipe(false)).transpose()?;
