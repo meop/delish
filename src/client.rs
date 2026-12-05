@@ -707,15 +707,15 @@ pub fn detached_from(name: &str) -> String {
 pub fn help(esc: u8) -> Vec<String> {
     let e = esc as char;
     vec![
-        "Escapes, right after Enter:".into(),
-        format!("{e}d  detach: the session keeps running, this client exits"),
-        format!("{e}.  close: the session ends for every client"),
-        format!("{e}s  this session's name, host and size"),
+        "escapes, typed right after Enter".into(),
+        format!("<{e}d>  detach    │ the session keeps running, this client exits"),
+        format!("<{e}.>  close     │ the session ends for every client"),
+        format!("<{e}s>  status    │ this session's name, host and size"),
         format!(
-            "{e}m  the sessions: a box to switch, start or close them; a list on a session not drawn"
+            "<{e}m>  sessions  │ a box to switch, start or close them; a list on a session not drawn"
         ),
-        format!("{e}?  these escapes"),
-        format!("{e}{e}  a literal {e}"),
+        format!("<{e}?>  help      │ these escapes"),
+        format!("<{e}{e}>  literal   │ a {e} typed through"),
     ]
 }
 
@@ -817,6 +817,33 @@ enum Pressed {
 
 /// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest. Every
 /// other key is the session's, delishd deciding which of them (Shift+PageUp) it takes for itself
+/// whether bytes from the terminal hold a key typed: not only the terminal reporting its focus (`ESC [ I`, `ESC [ O`),
+/// a key let go (kitty's keyboard, event type 3) or an answer to what a program asked the terminal (`ESC [ ? … n`,
+/// `ESC [ ? … c`, `ESC [ … $ y`)
+fn key_typed(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
+            rest = &rest[3..];
+            continue;
+        }
+        if rest.starts_with(b"\x1b[")
+            && let Some(end) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b))
+        {
+            let (params, last) = (&rest[2..2 + end], rest[2 + end]);
+            let released = params.windows(2).any(|w| w == b":3");
+            let answer = (params.starts_with(b"?") && matches!(last, b'n' | b'c'))
+                || (params.ends_with(b"$") && last == b'y');
+            if released || answer {
+                rest = &rest[3 + end..];
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
@@ -1181,9 +1208,6 @@ impl Live {
             }
             return self.menu_keys(&typed);
         }
-        if matches!(self.overlay, Overlay::Note(_)) {
-            self.unshow();
-        }
         if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
             return Some(self.detach());
         }
@@ -1194,7 +1218,14 @@ impl Live {
         }
         let mut typed = Vec::new();
         if self.raw.as_ref().is_some_and(|r| r.drawn) {
-            for piece in split_keys(&mut self.held, bytes) {
+            let pieces = split_keys(&mut self.held, bytes);
+            // a note stays until a key is typed: the mouse a program like zellij asks for, the terminal saying it was
+            // focused, and a key let go (kitty's keyboard) are no key
+            let pressed = |p: &Pressed| matches!(p, Pressed::Typed(b) if key_typed(b));
+            if matches!(self.overlay, Overlay::Note(_)) && pieces.iter().any(pressed) {
+                self.unshow();
+            }
+            for piece in pieces {
                 match piece {
                     Pressed::Typed(b) => typed.extend(b),
                     Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
@@ -2097,9 +2128,37 @@ acrylic  not reachable: no route
     #[test]
     fn the_escapes_table_names_the_escape_character_in_use() {
         let h = help(b'^');
-        assert!(h[1].starts_with("^d"));
-        assert!(h.iter().any(|l| l.starts_with("^^  a literal ^")));
+        assert!(h[1].starts_with("<^d>"));
+        assert!(
+            h.iter()
+                .any(|l| l.starts_with("<^^>") && l.ends_with("a ^ typed through"))
+        );
         assert_eq!(help(b'~').len(), 7);
+    }
+
+    #[test]
+    fn a_key_is_typed_but_not_by_the_mouse_focus_a_key_let_go_or_the_terminals_answers() {
+        for typed in [
+            &b"q"[..],
+            b"\x1b[A",
+            b"\x1b[113u",
+            b"\x1b[I q",
+            b"\x1b[113;1:2u",
+            b"\x1b",
+        ] {
+            assert!(key_typed(typed), "{typed:?}");
+        }
+        for not in [
+            &b"\x1b[I"[..],
+            b"\x1b[O\x1b[I",
+            b"\x1b[113;1:3u",
+            b"\x1b[?997;1n",
+            b"\x1b[?62;22c",
+            b"\x1b[?2026;2$y",
+            b"",
+        ] {
+            assert!(!key_typed(not), "{not:?}");
+        }
     }
 
     #[test]

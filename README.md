@@ -111,7 +111,10 @@ A client whose standard input is not a terminal has no escapes. The end of a ter
 
 The escape character waits for the key after it, and anything other than one of these goes to the session as typed:
 `~/bin/x` at the start of a line is typed as it is. On a session drawn on a terminal, a `~` left waiting 0.3 s shows the
-escapes on the bottom row; `~s` and `~?` show their lines there until the next key.
+escapes on the bottom row; `~s` and `~?` show their lines there until the next key typed (the mouse, a terminal
+reporting its focus and a key let go are none, so a program that asks for them, such as zellij, leaves them up). Keys
+are drawn in angle brackets, bold in amber on a bar of delish's own, with `│` between one and the next, as zellij draws
+its own; with `NO_COLOR` set the bar is reversed and the keys bold.
 
 On a session that is not drawn (its output piped or redirected), `~m` prints the sessions as `delish list` does, on
 stderr. `~m` opens the sessions box over a session drawn on a terminal: every session in the graph but those on pipes,

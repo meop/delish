@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "delish"
-version = "0.11.4"
+version = "0.12.0"
 dependencies = [
  "alacritty_terminal",
  "bytes",

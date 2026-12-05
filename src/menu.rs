@@ -10,33 +10,104 @@ use crate::msg::Key;
 /// how long the escape character waits before the strip shows, so that keys typed quickly never see it
 pub const HINT_AFTER: Duration = Duration::from_millis(300);
 
-/// the escapes as the strip names them, after the escape character
+/// the escapes as the strip names them, after the escape character: each key in angle brackets, as zellij shows its
+/// keys, and a bar between one and the next
 pub fn strip_text(esc: u8) -> String {
     let e = esc as char;
-    format!(" {e} then:  d detach   . close   s status   m sessions   ? help   {e} a literal {e}")
+    format!(
+        "<{e}> then  <d> detach │ <.> close │ <s> status │ <m> sessions │ <?> help │ <{e}> a literal {e}"
+    )
 }
 
 /// the strip on the bottom row, the cursor and its attributes kept
 pub fn strip(esc: u8, rows: u16, cols: u16) -> String {
+    let bar = Style::now().bar;
     format!(
-        "\x1b7\x1b[{rows};1H\x1b[m\x1b[7m{}\x1b[m\x1b8",
-        fit(&strip_text(esc), cols as usize)
+        "\x1b7\x1b[{rows};1H{}\x1b[m\x1b8",
+        styled(&format!(" {}", strip_text(esc)), cols as usize, bar)
     )
 }
 
-/// lines on the bottom rows, the last on the last row
+/// lines on the bottom rows, the last on the last row, on the strip's bar
 pub fn note(lines: &[String], rows: u16, cols: u16) -> String {
+    let bar = Style::now().bar;
     let n = lines.len().min(rows as usize);
     let mut out = String::from("\x1b7");
     for (i, l) in lines[lines.len() - n..].iter().enumerate() {
         let r = rows as usize - n + i + 1;
         out.push_str(&format!(
-            "\x1b[{r};1H\x1b[m\x1b[7m{}\x1b[m",
-            fit(&format!(" {l}"), cols as usize)
+            "\x1b[{r};1H{}\x1b[m",
+            styled(&format!(" {l}"), cols as usize, bar)
         ));
     }
     out.push_str("\x1b8");
     out
+}
+
+/// what delish draws its own text in: a bar of its own colours, keys bold in amber, their brackets and the bars between
+/// them dimmed; with NO_COLOR set, the bar reversed and the keys bold
+struct Style {
+    bar: &'static str,
+    key: &'static str,
+    mark: &'static str,
+}
+
+impl Style {
+    fn now() -> Style {
+        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            Style {
+                bar: "\x1b[0;7m",
+                key: "\x1b[1m",
+                mark: "",
+            }
+        } else {
+            Style {
+                bar: "\x1b[0;48;5;236;38;5;252m",
+                key: "\x1b[1;38;5;214m",
+                mark: "\x1b[38;5;244m",
+            }
+        }
+    }
+}
+
+/// `text` cut or padded to `width` characters as they show, in `base`: what is in angle brackets is a key, drawn as one,
+/// and `│` divides one key and what it does from the next
+fn styled(text: &str, width: usize, base: &str) -> String {
+    let st = Style::now();
+    let mut out = String::from(base);
+    let mut shown = 0;
+    let mut in_key = false;
+    for c in text.chars() {
+        if shown == width {
+            break;
+        }
+        match c {
+            '<' if !in_key && text_has_key_after(text, shown) => {
+                in_key = true;
+                out.push_str(&format!("{}<\x1b[m{base}{}", st.mark, st.key));
+            }
+            '>' if in_key => {
+                in_key = false;
+                out.push_str(&format!("\x1b[m{base}{}>\x1b[m{base}", st.mark));
+            }
+            '│' => out.push_str(&format!("{}│\x1b[m{base}", st.mark)),
+            c => out.push(c),
+        }
+        shown += 1;
+    }
+    if in_key {
+        out.push_str(&format!("\x1b[m{base}"));
+    }
+    out.extend(std::iter::repeat_n(' ', width - shown));
+    out
+}
+
+/// whether the `<` at character `at` of `text` opens a key: a `>` closes it before any space
+fn text_has_key_after(text: &str, at: usize) -> bool {
+    text.chars()
+        .skip(at + 1)
+        .take_while(|c| *c != ' ')
+        .any(|c| c == '>')
 }
 
 /// `s` cut or padded to `width` characters
@@ -215,8 +286,8 @@ impl Menu {
     /// the box's rows, each the text between its borders, the chosen one marked; `height` rows at most
     fn rows(&self, width: usize, height: usize) -> (Vec<String>, Option<usize>) {
         let mut rows = Vec::new();
-        let foot =
-            "enter switch  n new on its host  x close  o only me  d detach  r refresh  esc back";
+        let foot = "<enter> switch │ <n> new on its host │ <x> close │ <o> only me │ <d> detach │ <r> refresh │ \
+                    <esc> back";
         let line = (!self.line.is_empty()).then(|| self.line.clone());
         let fixed = 1 + 1 + usize::from(line.is_some()) + 1;
         let room = height.saturating_sub(fixed).max(1);
@@ -259,7 +330,13 @@ impl Menu {
         rows.truncate(height);
         (
             rows.into_iter()
-                .map(|r| fit(&format!(" {r}"), width))
+                .map(|r| {
+                    if r == foot {
+                        styled(&format!(" {r}"), width, "\x1b[0m")
+                    } else {
+                        fit(&format!(" {r}"), width)
+                    }
+                })
                 .collect(),
             chosen,
         )
@@ -288,13 +365,7 @@ impl Menu {
                 .replacen("─sessions─", " sessions ", 1);
         let mut out = format!("\x1b7\x1b[{top};{left}H\x1b[m┌{title}┐");
         for (n, r) in body.iter().enumerate() {
-            let style = if Some(n) == chosen {
-                "\x1b[7m"
-            } else if n + 1 == body.len() {
-                "\x1b[2m"
-            } else {
-                ""
-            };
+            let style = if Some(n) == chosen { "\x1b[7m" } else { "" };
             out.push_str(&format!(
                 "\x1b[{};{left}H\x1b[m│{style}{r}\x1b[m│",
                 top + 1 + n
@@ -424,7 +495,7 @@ mod tests {
         assert_eq!(rows[0], "session text", "outside the box the session shows");
         let top = rows.iter().position(|r| r.contains("┌ sessions ")).unwrap();
         assert!(rows[top + 2].contains("kugel") && rows[top + 3].contains("* ramen"));
-        assert!(rows.iter().any(|r| r.contains("enter switch")));
+        assert!(rows.iter().any(|r| r.contains("<enter> switch │ <n> new on its host")));
         for (r, c) in [(5, 10), (3, 20), (1, 1), (50, 300)] {
             for row in shown(r, c, &m.paint(r, c)) {
                 assert!(row.chars().count() <= c as usize);
@@ -444,9 +515,18 @@ mod tests {
     #[test]
     fn the_strip_and_notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
         let rows = shown(10, 100, &strip(b'~', 10, 100));
-        assert!(rows[9].contains("~ then:") && rows[9].contains("m sessions"));
+        assert!(rows[9].contains("<~> then  <d> detach │") && rows[9].contains("<m> sessions"));
         let rows = shown(10, 40, &note(&["one".into(), "two".into()], 10, 40));
         assert_eq!((rows[8].trim(), rows[9].trim()), ("one", "two"));
+        // a key is drawn in its own style, and its brackets, and each piece of a line cut short still fits
+        let key = |s: &vt100::Screen, col| s.cell(9, col).map(|c| (c.contents().to_string(), c.bold()));
+        let mut t = vt100::Parser::new(nz(10), nz(100), 0);
+        t.process(strip(b'~', 10, 100).as_bytes());
+        assert_eq!(key(t.screen(), 2), Some(("~".into(), true)));
+        assert_eq!(key(t.screen(), 5), Some(("t".into(), false)));
+        for c in [1, 7, 12, 30] {
+            assert!(shown(10, c, &strip(b'~', 10, c))[9].chars().count() <= c as usize);
+        }
         let mut t = vt100::Parser::new(nz(10), nz(40), 0);
         t.process(b"\x1b[3;5H");
         t.process(strip(b'~', 10, 40).as_bytes());
