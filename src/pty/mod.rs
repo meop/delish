@@ -19,8 +19,9 @@ use windows as os;
 pub use os::hang_up_all;
 pub use os::{Control, Reader, Writer};
 
-/// `start`, which starts a process, run where no pty is half opened: a process started by anything other than `spawn`
-/// would otherwise keep a session's terminal it was never given
+/// `start`, which starts a process, run where no pty or pipe is half opened: a process started by anything other than
+/// `spawn` would otherwise keep a session's terminal or pipe it was never given. every process the server starts
+/// outside `spawn` goes through here
 pub fn starting<T>(start: impl FnOnce() -> T) -> T {
     os::starting(start)
 }

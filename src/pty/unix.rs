@@ -27,8 +27,10 @@ pub struct Control {
     stop: Arc<AtomicBool>,
 }
 
-/// held to write while a pty is opened and its fds made close-on-exec, and to read while a command is started: openpty
-/// cannot open them close-on-exec at once, and a command started in between would keep another session's terminal
+/// held to write while a pty or a pipe is opened and its fds made close-on-exec, and to read while a command is
+/// started: openpty, and std's pipe on macos, cannot open them close-on-exec at once, and a command started in between
+/// would keep another session's terminal or pipe. a start that hangs (an exec from a dead network mount) holds up the
+/// next open, and the starts behind it, until it returns: a terminal kept open forever is the worse of the two
 static OPENING: RwLock<()> = RwLock::new(());
 
 /// every command not yet waited on, by the pid that leads its session, for the server's stop to hang up
@@ -73,6 +75,12 @@ fn cloexec(fd: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// a pipe, its ends close-on-exec before any command can start
+fn pipe() -> io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    let _opening = OPENING.write().unwrap_or_else(PoisonError::into_inner);
+    std::io::pipe()
 }
 
 /// see `pty::starting`
@@ -140,7 +148,7 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     if s.stdin_tty {
         cmd.stdin(slave(&pty)?);
     } else {
-        let (read, write) = std::io::pipe()?;
+        let (read, write) = pipe()?;
         cmd.stdin(read);
         input = Some(File::from(OwnedFd::from(write)));
     }
@@ -148,14 +156,14 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     if s.stdout_tty {
         cmd.stdout(slave(&pty)?);
     } else {
-        let (read, write) = std::io::pipe()?;
+        let (read, write) = pipe()?;
         cmd.stdout(write);
         out_pipe = Some(File::from(OwnedFd::from(read)));
     }
     if s.stderr_tty {
         cmd.stderr(slave(&pty)?);
     } else {
-        let (read, write) = std::io::pipe()?;
+        let (read, write) = pipe()?;
         cmd.stderr(write);
         err_pipe = Some(File::from(OwnedFd::from(read)));
     }
@@ -319,8 +327,9 @@ mod tests {
 
     /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
     fn others(pid: i32) -> Vec<String> {
-        let dir = std::fs::read_dir(format!("/proc/{pid}/fd"))
-            .unwrap_or_else(|e| panic!("the fds of command {pid}, which should still run: {e}"));
+        let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap_or_else(|e| {
+            panic!("command {pid} ended before its fds were read, though it sleeps a minute: {e}")
+        });
         dir.flatten()
             .filter(|e| {
                 e.file_name()
@@ -367,14 +376,22 @@ mod tests {
                 std::thread::spawn(move || (0..25).map(|_| spawn(&s)).collect::<Vec<_>>())
             })
             .collect();
+        // every thread joined before anything is asserted, so what each started is killed whatever happened
+        let mut panicked = 0;
         for t in threads {
-            for r in t.join().unwrap() {
-                match r {
-                    Ok(c) => started.0.push(c),
-                    Err(e) => failed.push(e.to_string()),
+            match t.join() {
+                Ok(results) => {
+                    for r in results {
+                        match r {
+                            Ok(c) => started.0.push(c),
+                            Err(e) => failed.push(e.to_string()),
+                        }
+                    }
                 }
+                Err(_) => panicked += 1,
             }
         }
+        assert_eq!(panicked, 0, "threads that panicked starting commands");
         assert!(
             failed.is_empty(),
             "{} commands did not start: {failed:?}",
