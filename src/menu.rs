@@ -10,34 +10,77 @@ use crate::msg::Key;
 /// how long the escape character waits before the strip shows, so that keys typed quickly never see it
 pub const HINT_AFTER: Duration = Duration::from_millis(300);
 
-/// the escapes as the strip names them, after the escape character: each key in angle brackets, as zellij shows its
-/// keys, and a bar between one and the next
-pub fn strip_text(esc: u8) -> String {
-    let e = esc as char;
-    format!(
-        "<{e}> then  <d> detach │ <.> close │ <s> status │ <m> sessions │ <?> help │ <{e}> a literal {e}"
-    )
+/// a piece of a line delish draws over a session: a key, drawn as one in angle brackets, as zellij draws its keys;
+/// text; or the bar between one key and what it does and the next
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Key(String),
+    Text(String),
+    Bar,
+}
+
+/// each key and what it does, a bar between one pair and the next
+fn keyed(pairs: &[(&str, &str)]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for (i, (key, does)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.extend([Piece::Text(" ".into()), Piece::Bar, Piece::Text(" ".into())]);
+        }
+        out.extend([Piece::Key(key.to_string()), Piece::Text(format!(" {does}"))]);
+    }
+    out
+}
+
+/// a line of pieces as plain text, for a terminal delish does not draw on
+pub fn plain(line: &[Piece]) -> String {
+    line.iter()
+        .map(|p| match p {
+            Piece::Key(k) => format!("<{k}>"),
+            Piece::Text(t) => t.clone(),
+            Piece::Bar => "│".into(),
+        })
+        .collect()
+}
+
+/// the escapes as the strip names them, after the escape character
+pub fn strip_line(esc: u8) -> Vec<Piece> {
+    let e = (esc as char).to_string();
+    let literal = format!("a literal {e}");
+    let mut line = vec![Piece::Key(e.clone()), Piece::Text(" then  ".into())];
+    line.extend(keyed(&[
+        ("d", "detach"),
+        (".", "close"),
+        ("s", "status"),
+        ("m", "sessions"),
+        ("?", "help"),
+        (&e, &literal),
+    ]));
+    line
 }
 
 /// the strip on the bottom row, the cursor and its attributes kept
 pub fn strip(esc: u8, rows: u16, cols: u16) -> String {
+    let mut line = vec![Piece::Text(" ".into())];
+    line.extend(strip_line(esc));
     let bar = Style::now().bar;
     format!(
         "\x1b7\x1b[{rows};1H{}\x1b[m\x1b8",
-        styled(&format!(" {}", strip_text(esc)), cols as usize, bar)
+        styled(&line, cols as usize, bar)
     )
 }
 
 /// lines on the bottom rows, the last on the last row, on the strip's bar
-pub fn note(lines: &[String], rows: u16, cols: u16) -> String {
+pub fn note(lines: &[Vec<Piece>], rows: u16, cols: u16) -> String {
     let bar = Style::now().bar;
     let n = lines.len().min(rows as usize);
     let mut out = String::from("\x1b7");
     for (i, l) in lines[lines.len() - n..].iter().enumerate() {
         let r = rows as usize - n + i + 1;
+        let mut line = vec![Piece::Text(" ".into())];
+        line.extend(l.iter().cloned());
         out.push_str(&format!(
             "\x1b[{r};1H{}\x1b[m",
-            styled(&format!(" {l}"), cols as usize, bar)
+            styled(&line, cols as usize, bar)
         ));
     }
     out.push_str("\x1b8");
@@ -70,44 +113,31 @@ impl Style {
     }
 }
 
-/// `text` cut or padded to `width` characters as they show, in `base`: what is in angle brackets is a key, drawn as one,
-/// and `│` divides one key and what it does from the next
-fn styled(text: &str, width: usize, base: &str) -> String {
+/// `line` cut or padded to `width` characters as they show, on `base`, each piece in its own style
+fn styled(line: &[Piece], width: usize, base: &str) -> String {
     let st = Style::now();
     let mut out = String::from(base);
-    let mut shown = 0;
-    let mut in_key = false;
-    for c in text.chars() {
-        if shown == width {
-            break;
+    let mut left = width;
+    let mut put = |out: &mut String, style: &str, text: &str| {
+        let shown: String = text.chars().take(left).collect();
+        left -= shown.chars().count();
+        if !shown.is_empty() {
+            out.push_str(&format!("{style}{shown}\x1b[m{base}"));
         }
-        match c {
-            '<' if !in_key && text_has_key_after(text, shown) => {
-                in_key = true;
-                out.push_str(&format!("{}<\x1b[m{base}{}", st.mark, st.key));
+    };
+    for p in line {
+        match p {
+            Piece::Key(k) => {
+                put(&mut out, st.mark, "<");
+                put(&mut out, st.key, k);
+                put(&mut out, st.mark, ">");
             }
-            '>' if in_key => {
-                in_key = false;
-                out.push_str(&format!("\x1b[m{base}{}>\x1b[m{base}", st.mark));
-            }
-            '│' => out.push_str(&format!("{}│\x1b[m{base}", st.mark)),
-            c => out.push(c),
+            Piece::Text(t) => put(&mut out, "", t),
+            Piece::Bar => put(&mut out, st.mark, "│"),
         }
-        shown += 1;
     }
-    if in_key {
-        out.push_str(&format!("\x1b[m{base}"));
-    }
-    out.extend(std::iter::repeat_n(' ', width - shown));
+    out.extend(std::iter::repeat_n(' ', left));
     out
-}
-
-/// whether the `<` at character `at` of `text` opens a key: a `>` closes it before any space
-fn text_has_key_after(text: &str, at: usize) -> bool {
-    text.chars()
-        .skip(at + 1)
-        .take_while(|c| *c != ' ')
-        .any(|c| c == '>')
 }
 
 /// `s` cut or padded to `width` characters
@@ -286,8 +316,16 @@ impl Menu {
     /// the box's rows, each the text between its borders, the chosen one marked; `height` rows at most
     fn rows(&self, width: usize, height: usize) -> (Vec<String>, Option<usize>) {
         let mut rows = Vec::new();
-        let foot = "<enter> switch │ <n> new on its host │ <x> close │ <o> only me │ <d> detach │ <r> refresh │ \
-                    <esc> back";
+        let foot = keyed(&[
+            ("enter", "switch"),
+            ("n", "new on its host"),
+            ("x", "close"),
+            ("o", "only me"),
+            ("d", "detach"),
+            ("r", "refresh"),
+            ("esc", "back"),
+        ]);
+        let foot_text = plain(&foot);
         let line = (!self.line.is_empty()).then(|| self.line.clone());
         let fixed = 1 + 1 + usize::from(line.is_some()) + 1;
         let room = height.saturating_sub(fixed).max(1);
@@ -326,13 +364,15 @@ impl Menu {
         if let Some(l) = line {
             rows.push(l);
         }
-        rows.push(foot.to_string());
+        rows.push(foot_text.clone());
         rows.truncate(height);
         (
             rows.into_iter()
                 .map(|r| {
-                    if r == foot {
-                        styled(&format!(" {r}"), width, "\x1b[0m")
+                    if r == foot_text {
+                        let mut line = vec![Piece::Text(" ".into())];
+                        line.extend(foot.iter().cloned());
+                        styled(&line, width, "\x1b[0m")
                     } else {
                         fit(&format!(" {r}"), width)
                     }
@@ -495,7 +535,10 @@ mod tests {
         assert_eq!(rows[0], "session text", "outside the box the session shows");
         let top = rows.iter().position(|r| r.contains("┌ sessions ")).unwrap();
         assert!(rows[top + 2].contains("kugel") && rows[top + 3].contains("* ramen"));
-        assert!(rows.iter().any(|r| r.contains("<enter> switch │ <n> new on its host")));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("<enter> switch │ <n> new on its host"))
+        );
         for (r, c) in [(5, 10), (3, 20), (1, 1), (50, 300)] {
             for row in shown(r, c, &m.paint(r, c)) {
                 assert!(row.chars().count() <= c as usize);
@@ -516,10 +559,30 @@ mod tests {
     fn the_strip_and_notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
         let rows = shown(10, 100, &strip(b'~', 10, 100));
         assert!(rows[9].contains("<~> then  <d> detach │") && rows[9].contains("<m> sessions"));
-        let rows = shown(10, 40, &note(&["one".into(), "two".into()], 10, 40));
+        let text = |t: &str| vec![Piece::Text(t.into())];
+        let rows = shown(10, 40, &note(&[text("one"), text("two")], 10, 40));
+        // a key is a key whatever its character, and text is text whatever it holds
+        let mut t = vt100::Parser::new(nz(10), nz(40), 0);
+        t.process(
+            note(
+                &[vec![Piece::Key(">".into()), Piece::Text(" <prod>".into())]],
+                10,
+                40,
+            )
+            .as_bytes(),
+        );
+        let bold: Vec<bool> = (1..9)
+            .map(|c| t.screen().cell(9, c).unwrap().bold())
+            .collect();
+        assert_eq!(t.screen().rows(0, 40).nth(9).unwrap().trim(), "<>> <prod>");
+        assert_eq!(
+            bold,
+            [false, true, false, false, false, false, false, false]
+        );
         assert_eq!((rows[8].trim(), rows[9].trim()), ("one", "two"));
         // a key is drawn in its own style, and its brackets, and each piece of a line cut short still fits
-        let key = |s: &vt100::Screen, col| s.cell(9, col).map(|c| (c.contents().to_string(), c.bold()));
+        let key =
+            |s: &vt100::Screen, col| s.cell(9, col).map(|c| (c.contents().to_string(), c.bold()));
         let mut t = vt100::Parser::new(nz(10), nz(100), 0);
         t.process(strip(b'~', 10, 100).as_bytes());
         assert_eq!(key(t.screen(), 2), Some(("~".into(), true)));

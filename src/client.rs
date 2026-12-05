@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{self, Command};
 use crate::escape::{Action, Escaper};
-use crate::menu::{self, Choice, Item, Menu};
+use crate::menu::{self, Choice, Item, Menu, Piece};
 use crate::msg::{self, Cid, Entry, Key, Msg, Resume, Sid, Size, Spawn};
 use crate::sock::{self, Stream};
 use crate::term;
@@ -704,18 +704,32 @@ pub fn detached_from(name: &str) -> String {
 }
 
 /// the escapes, one line each
-pub fn help(esc: u8) -> Vec<String> {
+pub fn help(esc: u8) -> Vec<Vec<Piece>> {
     let e = esc as char;
+    let row = |key: char, name: &str, does: &str| {
+        vec![
+            Piece::Key(format!("{e}{key}")),
+            Piece::Text(format!("  {name:<9} ")),
+            Piece::Bar,
+            Piece::Text(format!(" {does}")),
+        ]
+    };
     vec![
-        "escapes, typed right after Enter".into(),
-        format!("<{e}d>  detach    │ the session keeps running, this client exits"),
-        format!("<{e}.>  close     │ the session ends for every client"),
-        format!("<{e}s>  status    │ this session's name, host and size"),
-        format!(
-            "<{e}m>  sessions  │ a box to switch, start or close them; a list on a session not drawn"
+        vec![Piece::Text("escapes, typed right after Enter".into())],
+        row(
+            'd',
+            "detach",
+            "the session keeps running, this client exits",
         ),
-        format!("<{e}?>  help      │ these escapes"),
-        format!("<{e}{e}>  literal   │ a {e} typed through"),
+        row('.', "close", "the session ends for every client"),
+        row('s', "status", "this session's name, host and size"),
+        row(
+            'm',
+            "sessions",
+            "a box to switch, start or close them; a list on a session not drawn",
+        ),
+        row('?', "help", "these escapes"),
+        row(e, "literal", &format!("a {e} typed through")),
     ]
 }
 
@@ -815,11 +829,9 @@ enum Pressed {
     Mouse(Vec<u8>),
 }
 
-/// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest. Every
-/// other key is the session's, delishd deciding which of them (Shift+PageUp) it takes for itself
-/// whether bytes from the terminal hold a key typed: not only the terminal reporting its focus (`ESC [ I`, `ESC [ O`),
-/// a key let go (kitty's keyboard, event type 3) or an answer to what a program asked the terminal (`ESC [ ? … n`,
-/// `ESC [ ? … c`, `ESC [ … $ y`)
+/// whether bytes from the terminal hold a key typed, and not only: the terminal reporting its focus (`ESC [ I`,
+/// `ESC [ O`); a key let go (kitty's keyboard: event type 3, after the modifiers); or an answer to what a program
+/// asked the terminal (a CSI that starts with `?` or `>`, or ends in `t` or `$y`; an OSC, DCS or APC string)
 fn key_typed(bytes: &[u8]) -> bool {
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -827,12 +839,29 @@ fn key_typed(bytes: &[u8]) -> bool {
             rest = &rest[3..];
             continue;
         }
+        if let [0x1b, b']' | b'P' | b'_', ..] = rest {
+            // a string, to BEL or ESC backslash
+            let bel = rest.iter().position(|&b| b == 7).map(|i| i + 1);
+            let st = rest.windows(2).position(|w| w == b"\x1b\\").map(|i| i + 2);
+            match bel.into_iter().chain(st).min() {
+                Some(end) => {
+                    rest = &rest[end..];
+                    continue;
+                }
+                None => return false,
+            }
+        }
         if rest.starts_with(b"\x1b[")
             && let Some(end) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b))
         {
             let (params, last) = (&rest[2..2 + end], rest[2 + end]);
-            let released = params.windows(2).any(|w| w == b":3");
-            let answer = (params.starts_with(b"?") && matches!(last, b'n' | b'c'))
+            let released = params
+                .split(|&b| b == b';')
+                .nth(1)
+                .and_then(|mods| mods.split(|&b| b == b':').nth(1))
+                == Some(&b"3"[..]);
+            let answer = matches!(params.first(), Some(b'?' | b'>'))
+                || last == b't'
                 || (params.ends_with(b"$") && last == b'y');
             if released || answer {
                 rest = &rest[3 + end..];
@@ -844,6 +873,8 @@ fn key_typed(bytes: &[u8]) -> bool {
     false
 }
 
+/// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest. Every
+/// other key is the session's, delishd deciding which of them (Shift+PageUp) it takes for itself
 fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
@@ -892,7 +923,7 @@ enum Event {
 enum Overlay {
     None,
     Strip,
-    Note(Vec<String>),
+    Note(Vec<Vec<Piece>>),
     Menu(Menu),
 }
 
@@ -1248,7 +1279,8 @@ impl Live {
                 }
                 Action::Status => {
                     let (n, h, s) = (self.inc.name(), &self.host, self.size);
-                    self.tell(vec![format!("{n} on {h}, {}x{}", s.rows, s.cols)]);
+                    let line = format!("{n} on {h}, {}x{}", s.rows, s.cols);
+                    self.tell(vec![vec![Piece::Text(line)]]);
                 }
                 Action::Help => self.tell(help(self.escape.unwrap_or(b'~'))),
                 Action::Menu if self.drawn() => {
@@ -1277,12 +1309,12 @@ impl Live {
     }
 
     /// lines for the user: over a drawn session until the next key, else on stderr
-    fn tell(&mut self, lines: Vec<String>) {
+    fn tell(&mut self, lines: Vec<Vec<Piece>>) {
         if self.drawn() {
             self.show(Overlay::Note(lines));
         } else {
             for l in lines {
-                self.say(&l);
+                self.say(&menu::plain(&l));
             }
         }
     }
@@ -2127,8 +2159,8 @@ acrylic  not reachable: no route
 
     #[test]
     fn the_escapes_table_names_the_escape_character_in_use() {
-        let h = help(b'^');
-        assert!(h[1].starts_with("<^d>"));
+        let h: Vec<String> = help(b'^').iter().map(|l| menu::plain(l)).collect();
+        assert!(h[1].starts_with("<^d>  detach"), "{h:?}");
         assert!(
             h.iter()
                 .any(|l| l.starts_with("<^^>") && l.ends_with("a ^ typed through"))
@@ -2144,6 +2176,8 @@ acrylic  not reachable: no route
             b"\x1b[113u",
             b"\x1b[I q",
             b"\x1b[113;1:2u",
+            b"\x1b[51:35;2u",
+            b"\x1b[1;5:1A",
             b"\x1b",
         ] {
             assert!(key_typed(typed), "{typed:?}");
@@ -2155,6 +2189,13 @@ acrylic  not reachable: no route
             b"\x1b[?997;1n",
             b"\x1b[?62;22c",
             b"\x1b[?2026;2$y",
+            b"\x1b[1;5:3A",
+            b"\x1b[>1;10;0c",
+            b"\x1b[?1u",
+            b"\x1b[4;600;800t",
+            b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\",
+            b"\x1b]10;rgb:ffff/ffff/ffff\x07",
+            b"\x1bP>|xterm(390)\x1b\\",
             b"",
         ] {
             assert!(!key_typed(not), "{not:?}");
