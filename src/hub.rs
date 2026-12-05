@@ -78,12 +78,7 @@ impl Hub {
             cap: self.cap,
             grace: self.grace,
             command: argv.join(" "),
-            // where pty::spawn starts it: a client elsewhere sends none, and it starts in the user's home
-            cwd: if !spawn.cwd.is_empty() && std::path::Path::new(&spawn.cwd).is_dir() {
-                spawn.cwd.clone()
-            } else {
-                crate::sock::home().to_string_lossy().into_owned()
-            },
+            cwd: start_dir(&spawn.cwd),
             started: now(),
             hub: Arc::downgrade(self),
             state: Mutex::new(State {
@@ -335,6 +330,16 @@ fn typing(bytes: &[u8]) -> bool {
     false
 }
 
+/// where pty::spawn starts a command asked to start in `cwd`: there, or the user's home when a client elsewhere sent none
+/// or it is not a directory here
+fn start_dir(cwd: &str) -> String {
+    if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+        cwd.into()
+    } else {
+        crate::sock::home().to_string_lossy().into_owned()
+    }
+}
+
 /// one session
 pub struct Shared {
     sid: Sid,
@@ -511,17 +516,19 @@ impl Shared {
     }
 
     fn entry(&self) -> Entry {
+        // asked of the system before the session's lock is taken, which its clients' input and output wait on
+        let cwd = self
+            .session
+            .get()
+            .and_then(Session::cwd)
+            .unwrap_or_else(|| self.cwd.clone());
         let s = self.state.lock().unwrap();
         Entry {
             sid: self.sid,
             name: s.name.clone(),
             host: self.me,
             command: self.command.clone(),
-            cwd: self
-                .session
-                .get()
-                .and_then(Session::cwd)
-                .unwrap_or_else(|| self.cwd.clone()),
+            cwd,
             started: self.started,
             clients: s.live() as u32,
             pipes: self.pipes,
@@ -2392,6 +2399,14 @@ mod tests {
             .unwrap()
             .cwd;
         assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), home);
+    }
+
+    #[test]
+    fn a_session_is_said_to_start_where_it_was_asked_to_and_else_in_the_home() {
+        let home = crate::sock::home().to_string_lossy().into_owned();
+        assert_eq!(start_dir("/"), "/");
+        assert_eq!(start_dir(""), home, "a client elsewhere sends no cwd");
+        assert_eq!(start_dir("/no/such/dir/here"), home);
     }
 
     #[test]

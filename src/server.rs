@@ -430,7 +430,11 @@ impl Server {
                 }
             }
             Msg::List => {
-                let entries = self.dir.lock().unwrap().entries();
+                // this host's own sessions as they are now, so a cwd moved since the last announcement shows
+                let mut entries: Vec<_> = self.dir.lock().unwrap().entries();
+                entries.retain(|e| e.host != self.me);
+                entries.extend(self.hub.entries());
+                entries.sort_by(|a, b| (&a.name, a.host, a.sid).cmp(&(&b.name, b.host, b.sid)));
                 let mut names: Vec<(Key, String)> = entries
                     .iter()
                     .map(|e| (e.host, self.name_of(&e.host)))

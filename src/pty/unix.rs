@@ -60,11 +60,13 @@ pub fn hang_up_all(wait: Duration) {
     live(Some(libc::SIGKILL));
 }
 
+/// none for a directory since removed, which linux names with " (deleted)" after it
 #[cfg(target_os = "linux")]
 fn cwd_of(pid: i32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.ends_with(" (deleted)"))
 }
 
 #[cfg(target_os = "macos")]
@@ -342,8 +344,21 @@ impl Control {
             .unwrap()
             .take()
             .ok_or_else(|| io::Error::other("already waited"))?;
-        let status = child.wait()?;
+        // done is said while the child is still a zombie, before the wait frees its pid for another process: what
+        // reads the pid after (its cwd, a kill) never reaches one that is not this command
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        while unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
         self.done.store(true, Ordering::SeqCst);
+        let status = child.wait()?;
         LIVE.lock().unwrap().retain(|(pid, _)| *pid != self.pid);
         Ok(status
             .code()

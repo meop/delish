@@ -51,10 +51,10 @@ delish status | --version
 delish key | peer | unpeer | peers | ping <host>   # see Keys and peers
 ```
 
-Each command has short and other names, which `delish help` lists beside it, as wut's and gitbin's do: a letter, two or
-three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`; `d`, `de`,
-`leave` for `detach`; `c`, `cl`, `kill` for `close`; `l`, `li`, `ls` for `list`). A host named like one is reached as
-`open @host`.
+Commands have aliases, which `delish help` lists beside each, as wut's and gitbin's do. The session commands have a
+letter, two or three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`;
+`d`, `de`, `leave` for `detach`; `c`, `cl`, `kill` for `close`; `l`, `li`, `ls` for `list`); most others have a short
+one (`sh`, `st`, `ro`, `pi`). A host named like a command or an alias is reached as `open @host`.
 
 `open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
 of `.` is this machine.
@@ -144,7 +144,8 @@ terminal window closed) is detached, as zellij's is; a session on pipes waits fo
 `list` reads the directory this `delishd` holds, with no round trip, and shows peers that the graph has no route to as
 one line each, with why. `--json` prints one array of objects (`name`, `host`, `command`, `cwd`, `age` in seconds,
 `clients`, `pipes`) and says the unreachable hosts on stderr. The cwd is where the program in front on the session's
-terminal is now, as tmux finds it, on linux and macos; on windows, and once that cannot be told, it is where the session
+terminal is now, as tmux finds it, on linux and macos: as it is when asked for this host's sessions, and as of the last
+announcement (30 seconds at most) for another's. On windows, and when that cannot be told, it is where the session
 started, which for a session opened from another host is the user's home.
 
 ```
