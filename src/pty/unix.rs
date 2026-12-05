@@ -5,7 +5,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::msg::{Size, Spawn};
@@ -26,6 +26,10 @@ pub struct Control {
     done: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
+
+/// held to write while a pty is opened and its fds made close-on-exec, and to read while a command is started: openpty
+/// cannot open them close-on-exec at once, and a command started in between would keep another session's terminal
+static OPENING: RwLock<()> = RwLock::new(());
 
 /// every command not yet waited on, by the pid that leads its session, for the server's stop to hang up
 static LIVE: Mutex<Vec<(i32, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
@@ -74,6 +78,7 @@ fn cloexec(fd: i32) -> io::Result<()> {
 fn openpty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut ws = winsize(size);
     let (mut m, mut sl) = (-1, -1);
+    let _opening = OPENING.write().unwrap_or_else(PoisonError::into_inner);
     if unsafe {
         libc::openpty(
             &mut m,
@@ -169,7 +174,10 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
             Ok(())
         });
     }
-    let child = cmd.spawn()?;
+    let child = {
+        let _starting = OPENING.read().unwrap_or_else(PoisonError::into_inner);
+        cmd.spawn()?
+    };
     // the slave's copies go with the command: once the child's are gone too, a read of the master ends
     drop(cmd);
     let master = pty.map(|(master, _slave)| File::from(master));
@@ -308,9 +316,8 @@ mod tests {
 
     /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
     fn others(pid: i32) -> Vec<String> {
-        let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return Vec::new();
-        };
+        let dir = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap_or_else(|e| panic!("the fds of command {pid}, which should still run: {e}"));
         dir.flatten()
             .filter(|e| {
                 e.file_name()
@@ -333,32 +340,55 @@ mod tests {
             stdout_tty: true,
             stderr_tty: true,
             cwd: "/".into(),
-            argv: vec!["sleep".into(), "5".into()],
+            // outlives the starting, so each is still there to look at; killed at the end
+            argv: vec!["sleep".into(), "60".into()],
             env: Vec::new(),
         };
-        let started: Vec<_> = (0..8)
+        /// kills and reaps every command started, the test passing or failing
+        struct Started(Vec<(Vec<Reader>, Writer, Control)>);
+        impl Drop for Started {
+            fn drop(&mut self) {
+                for (_, _, c) in &self.0 {
+                    c.kill();
+                }
+                for (_, _, c) in &self.0 {
+                    let _ = c.wait();
+                }
+            }
+        }
+        let mut started = Started(Vec::new());
+        let mut failed = Vec::new();
+        let threads: Vec<_> = (0..8)
             .map(|_| {
                 let s = spawn_on_pty.clone();
-                std::thread::spawn(move || (0..25).map(|_| spawn(&s).unwrap()).collect::<Vec<_>>())
+                std::thread::spawn(move || (0..25).map(|_| spawn(&s)).collect::<Vec<_>>())
             })
-            .flat_map(|t| t.join().unwrap())
             .collect();
+        for t in threads {
+            for r in t.join().unwrap() {
+                match r {
+                    Ok(c) => started.0.push(c),
+                    Err(e) => failed.push(e.to_string()),
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} commands did not start: {failed:?}",
+            failed.len()
+        );
         let held: Vec<(i32, Vec<String>)> = started
+            .0
             .iter()
             .map(|(_, _, c)| (c.pid, others(c.pid)))
             .filter(|(_, o)| !o.is_empty())
             .collect();
-        for (_, _, c) in &started {
-            c.kill();
-        }
-        for (_, _, c) in &started {
-            let _ = c.wait();
-        }
+        let started = started.0.len();
         assert!(
             held.is_empty(),
             "{} of {} commands hold another session's terminal: {held:?}",
             held.len(),
-            started.len()
+            started
         );
     }
 }
