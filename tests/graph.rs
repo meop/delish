@@ -1,4 +1,4 @@
-//! Real `delishd`s on this machine, each in a home of its own, peers of each other through the CLI: sessions opened
+//! Real `delishd`s on this machine, each in a home of its own, hosts of each other through the CLI: sessions opened
 //! on another host, found by name across the graph, routed through a host between, and closed from anywhere.
 #![cfg(unix)]
 
@@ -144,7 +144,7 @@ impl Graph {
     }
 
     fn key(&self, n: &str) -> String {
-        let out = self.delish(n, &["key"]);
+        let out = self.delish(n, &["host", "key"]);
         assert!(
             out.status.success(),
             "{}",
@@ -153,28 +153,28 @@ impl Graph {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
-    /// `on` lists `other` as a peer, with its address when `anchor`: `on` then reaches `other` across what mDNS does
+    /// `on` lists `other` as a host, with its address when `anchor`: `on` then reaches `other` across what mDNS does
     /// not join, as a laptop does a machine at home over a VPN. Hosts reach each other directly only by an anchor:
     /// mDNS is off, as on one machine every host would find every other
-    fn peer(&self, on: &str, other: &str, anchor: bool) {
+    fn trust(&self, on: &str, other: &str, anchor: bool) {
         let key = self.key(other);
         let addr = self.port(other).unwrap().to_string();
-        let mut args = vec!["peer", other, &key];
+        let mut args = vec!["host", "add", other, &key];
         if anchor {
             args.push(&addr);
         }
         let out = self.delish(on, &args);
         assert!(
             out.status.success(),
-            "peer: {}",
+            "host add: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
     /// `x` and `y` each list the other, each an anchor for the other
-    fn peers(&self, x: &str, y: &str) {
-        self.peer(x, y, true);
-        self.peer(y, x, true);
+    fn trust_both(&self, x: &str, y: &str) {
+        self.trust(x, y, true);
+        self.trust(y, x, true);
     }
 
     fn list(&self, n: &str) -> String {
@@ -194,7 +194,7 @@ fn text(o: &Output) -> String {
 #[test]
 fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
     let g = Graph::new("remote", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     let out = g.run(
         "a",
         &["open", "@b", "printf 'hello from'; printf ' b'; exit 3"],
@@ -207,7 +207,7 @@ fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
 #[test]
 fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
     let g = Graph::new("stdin", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     let input: Vec<u8> = (0..200_000u32)
         .flat_map(|i| format!("{i}\n").into_bytes())
         .collect();
@@ -220,7 +220,7 @@ fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
 fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
     let g = Graph::new("names", &["a", "b", "c"]);
     for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
-        g.peers(x, y);
+        g.trust_both(x, y);
     }
     let home = g.home("a");
     let mut long = Command::new(bin("delish"))
@@ -262,15 +262,15 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
 fn a_host_is_reached_through_the_one_between_when_it_has_no_address() {
     let g = Graph::new("route", &["a", "b", "c"]);
     // a and c are away from home, each anchored on b; b needs no address for either
-    g.peer("a", "b", true);
-    g.peer("c", "b", true);
-    g.peer("b", "a", false);
-    g.peer("b", "c", false);
+    g.trust("a", "b", true);
+    g.trust("c", "b", true);
+    g.trust("b", "a", false);
+    g.trust("b", "c", false);
     // a and c list each other, and neither knows where the other is
-    g.peer("a", "c", false);
-    g.peer("c", "a", false);
+    g.trust("a", "c", false);
+    g.trust("c", "a", false);
     until("a has a route to c", 20, || {
-        let out = g.delish("a", &["route", "c"]);
+        let out = g.delish("a", &["host", "route", "c"]);
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains('b')
     });
     let out = g.run_within(30, "a", &["open", "@c", "printf routed"]);
@@ -282,7 +282,7 @@ fn a_host_is_reached_through_the_one_between_when_it_has_no_address() {
 fn a_host_that_does_not_list_another_refuses_its_connection_and_its_sessions() {
     let g = Graph::new("refused", &["a", "b"]);
     // a lists b and where it is; b does not list a
-    g.peer("a", "b", true);
+    g.trust("a", "b", true);
     let out = g.run_within(30, "a", &["open", "@b", "true"]);
     assert_eq!(out.status.code(), Some(255), "{}", text(&out));
     assert!(
@@ -296,17 +296,17 @@ fn a_host_that_does_not_list_another_refuses_its_connection_and_its_sessions() {
 }
 
 #[test]
-fn a_host_taken_from_the_peers_may_no_longer_run_sessions() {
-    let g = Graph::new("unpeered", &["a", "b"]);
-    g.peers("a", "b");
+fn a_host_taken_from_the_hosts_may_no_longer_run_sessions() {
+    let g = Graph::new("removed", &["a", "b"]);
+    g.trust_both("a", "b");
     let out = g.run_within(30, "a", &["open", "@b", "printf here"]);
     assert!(out.status.success(), "{}", text(&out));
-    let out = g.delish("b", &["unpeer", "a"]);
+    let out = g.delish("b", &["host", "remove", "a"]);
     assert!(out.status.success(), "{}", text(&out));
     let out = g.run_within(30, "a", &["open", "@b", "printf here"]);
     assert_eq!(out.status.code(), Some(255), "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("is not a peer of b"),
+        String::from_utf8_lossy(&out.stderr).contains("is not one of b's hosts"),
         "{}",
         text(&out)
     );
@@ -423,7 +423,7 @@ const ECHOER: &str = "stty -echo; echo ready; while read l; do echo \"got:$l\"; 
 #[test]
 fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
     let g = Graph::new("shared", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     let mut first = g.on_terminal("a", &["open", "soup@b", ECHOER]);
     first.wait_for("ready");
     first.type_in("one\r");
@@ -454,9 +454,45 @@ fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
 }
 
 #[test]
+fn close_detached_closes_the_sessions_nobody_is_attached_to_and_close_all_every_one() {
+    let g = Graph::new("close-every", &["a", "b"]);
+    g.trust_both("a", "b");
+    let mut left = g.on_terminal("a", &["open", "left@b", ECHOER]);
+    left.wait_for("ready");
+    left.type_in("\r~d");
+    left.wait_for("detached from left");
+    assert_eq!(left.exit(), Some(0));
+    let mut kept = g.on_terminal("a", &["open", "kept@b", ECHOER]);
+    kept.wait_for("ready");
+    until("left listed with no client", 15, || {
+        g.list("a")
+            .lines()
+            .any(|l| l.starts_with("left") && l.trim_end().ends_with('0'))
+    });
+
+    // b decides by what it holds now, so kept is kept however a's directory lists it
+    let tidy = g.delish("a", &["close", "--detached"]);
+    assert!(tidy.status.success(), "{}", text(&tidy));
+    assert_eq!(
+        String::from_utf8_lossy(&tidy.stdout),
+        "closed left on b\n",
+        "{}",
+        text(&tidy)
+    );
+    until("left gone", 15, || !g.list("a").contains("left"));
+    assert!(g.list("a").contains("kept"));
+
+    let all = g.delish("a", &["c", "--all", "@b"]);
+    assert!(all.status.success(), "{}", text(&all));
+    kept.wait_for("was closed by");
+    assert_eq!(kept.exit(), Some(129));
+    until("kept gone", 15, || !g.list("a").contains("kept"));
+}
+
+#[test]
 fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
     let mut g = Graph::new("resume", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     let mut t = g.on_terminal("a", &["open", "stew@b", ECHOER]);
     t.wait_for("ready");
     t.type_in("before\r");
@@ -488,7 +524,7 @@ fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
 #[test]
 fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_both_layers() {
     let g = Graph::new("nesting", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     // the outer session runs on b, its command the delish client of b's own delishd opening the inner session on a
     let inner = "stty -echo; seq 1 60; echo INNER-END; read x";
     let home = g.home("b");
@@ -528,9 +564,9 @@ fn last_links(g: &Graph, n: &str) -> String {
 }
 
 #[test]
-fn a_stopped_delishd_closes_its_links_so_its_peers_drop_them_at_once() {
+fn a_stopped_delishd_closes_its_links_so_its_hosts_drop_them_at_once() {
     let mut g = Graph::new("stop", &["a", "b"]);
-    g.peers("a", "b");
+    g.trust_both("a", "b");
     until("b linked to a", 20, || {
         last_links(&g, "b").starts_with("a ")
     });
@@ -589,7 +625,7 @@ fn a_links_line_gives_each_hosts_direct_ports() {
 
 /// whether `from`'s route to `to` is direct
 fn direct(g: &Graph, from: &str, to: &str) -> bool {
-    let out = g.delish(from, &["route", to]);
+    let out = g.delish(from, &["host", "route", to]);
     out.status.success()
         && String::from_utf8_lossy(&out.stdout)
             .trim_end()
@@ -600,12 +636,12 @@ fn direct(g: &Graph, from: &str, to: &str) -> bool {
 fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_and_restarted() {
     let mut g = Graph::new("killed", &["a", "b", "c"]);
     // as in `a_host_is_reached_through_the_one_between_when_it_has_no_address`: a and c know only b's address
-    g.peer("a", "b", true);
-    g.peer("c", "b", true);
-    g.peer("b", "a", false);
-    g.peer("b", "c", false);
-    g.peer("a", "c", false);
-    g.peer("c", "a", false);
+    g.trust("a", "b", true);
+    g.trust("c", "b", true);
+    g.trust("b", "a", false);
+    g.trust("b", "c", false);
+    g.trust("a", "c", false);
+    g.trust("c", "a", false);
     until("a and c direct both ways", 90, || {
         direct(&g, "a", "c") && direct(&g, "c", "a")
     });

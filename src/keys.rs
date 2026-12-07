@@ -1,5 +1,5 @@
 //! What a server proves and trusts, in `~/.delish`, the same on every platform: `key`, this machine's private key,
-//! made on first use and never sent anywhere; `peers`, the other machines this one works with, each a name, the key
+//! made on first use and never sent anywhere; `hosts`, the other machines this one works with, each a name, the key
 //! it must prove and, for an anchor, where it is; `config`, where this server listens, whether it looks for hosts on
 //! the LAN and what it is called. Keys are iroh's Ed25519: a public key is written as iroh shows it, 64 lowercase hex
 //! characters, and the private one in `key` as its 32 secret bytes in the same hex.
@@ -88,10 +88,10 @@ pub fn public() -> io::Result<Key> {
 
 /// another machine this one works with: it may connect, gossip, run sessions here and be routed for, and this one
 /// dials and reaches it. mDNS finds it when it is on this machine's network; `address` (`host` or `host:port`) makes
-/// it an anchor: a peer this machine reaches across networks, where mDNS cannot find it. The anchor is where this
-/// machine joins the graph, and the graph's announcements and routes reach the other peers from there
+/// it an anchor: a host this machine reaches across networks, where mDNS cannot find it. The anchor is where this
+/// machine joins the graph, and the graph's announcements and routes reach the other hosts from there
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
+pub struct Host {
     pub name: String,
     pub key: Key,
     pub address: Option<String>,
@@ -117,18 +117,18 @@ fn write_lines(name: &str, rows: impl Iterator<Item = String>) -> io::Result<()>
 }
 
 /// `<name> <key> [address[:port]]`
-pub fn peers() -> Vec<Peer> {
-    lines("peers").iter().filter_map(|f| peer(f)).collect()
+pub fn hosts() -> Vec<Host> {
+    lines("hosts").iter().filter_map(|f| host_line(f)).collect()
 }
 
-fn peer(fields: &[String]) -> Option<Peer> {
+fn host_line(fields: &[String]) -> Option<Host> {
     match fields {
         [name, key] => Some((name, key, None)),
         [name, key, address] => Some((name, key, Some(address.clone()))),
         _ => None,
     }
     .and_then(|(name, key, address)| {
-        Some(Peer {
+        Some(Host {
             name: name.clone(),
             key: parse(key)?,
             address,
@@ -136,10 +136,10 @@ fn peer(fields: &[String]) -> Option<Peer> {
     })
 }
 
-pub fn write_peers(peers: &[Peer]) -> io::Result<()> {
+pub fn write_hosts(hosts: &[Host]) -> io::Result<()> {
     write_lines(
-        "peers",
-        peers.iter().map(|p| match &p.address {
+        "hosts",
+        hosts.iter().map(|p| match &p.address {
             Some(a) => format!("{} {} {a}", p.name, show(&p.key)),
             None => format!("{} {}", p.name, show(&p.key)),
         }),
@@ -274,22 +274,22 @@ mod tests {
     }
 
     #[test]
-    fn a_peers_line_has_a_name_a_key_and_maybe_an_address() {
+    fn a_hosts_line_has_a_name_a_key_and_maybe_an_address() {
         let k = show(&a_key());
         let fields = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        let without = peer(&fields(&format!("glass {k}"))).unwrap();
+        let without = host_line(&fields(&format!("glass {k}"))).unwrap();
         assert_eq!((without.name.as_str(), without.address), ("glass", None));
-        let with = peer(&fields(&format!("felt {k} metal.lan:7392"))).unwrap();
+        let with = host_line(&fields(&format!("felt {k} metal.lan:7392"))).unwrap();
         assert_eq!(with.address.as_deref(), Some("metal.lan:7392"));
         assert_eq!(with.key, parse(&k).unwrap());
         assert!(
-            peer(&fields(
+            host_line(&fields(
                 "glass glass.lan AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             ))
             .is_none()
         );
-        assert!(peer(&fields(&format!("glass {k} a b"))).is_none());
-        assert!(peer(&fields("glass")).is_none());
+        assert!(host_line(&fields(&format!("glass {k} a b"))).is_none());
+        assert!(host_line(&fields("glass")).is_none());
     }
 
     #[test]

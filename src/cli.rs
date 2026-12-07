@@ -8,8 +8,9 @@ sessions                                                         aliases
   attach  [-e <char>] [-d] name[@host]                           a, at, join
           [-e <char>] [-d] name[@host] -c [@host] [command...]
   detach  name...                                                d, de, leave
-  close   name...                                                c, cl, kill
-          --detached [@host...]
+  close   name...                                                c, kill
+          --detached [@host...]           every session with no client
+          --all [@host...]                every session
   list    [@host...] [--json]                                    l, li, ls
 
 this machine
@@ -18,12 +19,13 @@ this machine
   status                                                         st, stat
 
 hosts
-  route   <host>                                                 ro
-  ping    <host>                                                 pi
-  key
-  peer    <name> <key> [address[:port]]                          pe
-  unpeer  <name or key>                                          un, unp
-  peers
+  host    <op>, list when none                                   ho
+    list                                  the hosts trusted      l, li, ls
+    add     <name> <key> [address[:port]] or changes its line    a, ad
+    remove  <name or key>                                        r, rm, rem
+    key                                   this machine's key     k
+    ping    <host>                                               pi
+    route   <host>                                               ro
 
   -h, --help, help    this help
   -V, --version       the version
@@ -36,18 +38,23 @@ pub const COMMANDS: &[(&str, &[&str])] = &[
     ("open", &["o", "op", "new"]),
     ("attach", &["a", "at", "join"]),
     ("detach", &["d", "de", "leave"]),
-    ("close", &["c", "cl", "kill"]),
+    ("close", &["c", "kill"]),
     ("list", &["l", "li", "ls"]),
     ("run", &["ru"]),
     ("shell", &["sh"]),
     ("status", &["st", "stat"]),
-    ("route", &["ro"]),
-    ("ping", &["pi"]),
-    ("key", &[]),
-    ("peer", &["pe"]),
-    ("unpeer", &["un", "unp"]),
-    ("peers", &[]),
+    ("host", &["ho"]),
     ("help", &[]),
+];
+
+/// `host`'s ops and their aliases, as the usage lists them
+pub const HOST_OPS: &[(&str, &[&str])] = &[
+    ("list", &["l", "li", "ls"]),
+    ("add", &["a", "ad"]),
+    ("remove", &["r", "rm", "rem"]),
+    ("key", &["k"]),
+    ("ping", &["pi"]),
+    ("route", &["ro"]),
 ];
 
 /// the command a word names, through its aliases; any other word as it is
@@ -87,10 +94,13 @@ pub enum Command {
     Detach {
         names: Vec<String>,
     },
-    /// `detached_on` is `--detached`: on these hosts, or on every host when empty
     Close {
         names: Vec<String>,
-        detached_on: Option<Vec<String>>,
+    },
+    /// `close --detached` (`detached`) or `--all`: on these hosts, or every host when empty
+    CloseEvery {
+        hosts: Vec<String>,
+        detached: bool,
     },
     List {
         hosts: Vec<String>,
@@ -108,9 +118,12 @@ pub enum Command {
     Status,
     Version,
     Help,
-    /// `key`, `peer`, `unpeer`, `peers` or `ping`
-    Manage {
-        command: String,
+    Ping {
+        host: String,
+    },
+    /// `op` is `list`, `add`, `remove` or `key`
+    Host {
+        op: String,
         args: Vec<String>,
     },
 }
@@ -134,12 +147,6 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         }),
         "close" => close(rest),
         "list" => list(rest),
-        "route" => match rest {
-            [host] => Ok(Command::Route {
-                host: host_word(host.strip_prefix('@').unwrap_or(host))?,
-            }),
-            _ => Err("route takes one host".into()),
-        },
         "run" => {
             let argv = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
             if argv.is_empty() {
@@ -160,10 +167,7 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         "status" => no_arguments("status", rest, Command::Status),
         "-V" | "--version" => no_arguments("--version", rest, Command::Version),
         "-h" | "--help" | "help" => Ok(Command::Help),
-        c @ ("key" | "peer" | "unpeer" | "peers" | "ping") => Ok(Command::Manage {
-            command: c.to_string(),
-            args: rest.to_vec(),
-        }),
+        "host" => host(rest),
         _ => shorthand(args, escape_env),
     }
 }
@@ -266,14 +270,18 @@ fn attach(args: &[String], escape_env: Option<&str>) -> Result<Command, String> 
 }
 
 fn close(args: &[String]) -> Result<Command, String> {
-    let (flags, rest): (Vec<&String>, Vec<&String>) =
-        args.iter().partition(|a| a.as_str() == "--detached");
-    if flags.is_empty() {
-        return Ok(Command::Close {
-            names: names("close", args)?,
-            detached_on: None,
-        });
-    }
+    let (flags, rest): (Vec<&String>, Vec<&String>) = args
+        .iter()
+        .partition(|a| matches!(a.as_str(), "--detached" | "--all"));
+    let detached = match flags.as_slice() {
+        [] => {
+            return Ok(Command::Close {
+                names: names("close", args)?,
+            });
+        }
+        [f] => f.as_str() == "--detached",
+        _ => return Err("close takes one of --detached and --all".into()),
+    };
     let hosts = rest
         .into_iter()
         .map(|h| match h.strip_prefix('@') {
@@ -281,9 +289,39 @@ fn close(args: &[String]) -> Result<Command, String> {
             None => Err(format!("{h:?} is not a host: hosts are @host")),
         })
         .collect::<Result<_, _>>()?;
-    Ok(Command::Close {
-        names: vec![],
-        detached_on: Some(hosts),
+    Ok(Command::CloseEvery { hosts, detached })
+}
+
+fn host(args: &[String]) -> Result<Command, String> {
+    let Some((op, args)) = args.split_first() else {
+        return Ok(Command::Host {
+            op: "list".into(),
+            args: vec![],
+        });
+    };
+    let Some((op, _)) = HOST_OPS
+        .iter()
+        .find(|(name, aliases)| name == op || aliases.contains(&op.as_str()))
+    else {
+        return Err(format!(
+            "{op:?} is not a host op: list, add, remove, key, ping or route"
+        ));
+    };
+    let one_host = |what: &str| match args {
+        [h] => host_word(h.strip_prefix('@').unwrap_or(h)),
+        _ => Err(format!("host {what} takes one host")),
+    };
+    Ok(match *op {
+        "ping" => Command::Ping {
+            host: one_host("ping")?,
+        },
+        "route" => Command::Route {
+            host: one_host("route")?,
+        },
+        _ => Command::Host {
+            op: op.to_string(),
+            args: args.to_vec(),
+        },
     })
 }
 
@@ -466,10 +504,11 @@ mod tests {
         }
         assert_eq!(ok("o gumbo@stone"), ok("open gumbo@stone"));
         assert_eq!(ok("join gumbo"), ok("attach gumbo"));
-        assert_eq!(ok("kill --detached"), ok("close --detached"));
+        assert_eq!(ok("kill gumbo"), ok("close gumbo"));
+        assert_eq!(ok("c --all"), ok("close --all"));
         assert_eq!(ok("leave gumbo"), ok("detach gumbo"));
-        assert_eq!(ok("un stone"), ok("unpeer stone"));
-        assert_eq!(ok("pi stone"), ok("ping stone"));
+        assert_eq!(ok("ho rem stone"), ok("host remove stone"));
+        assert_eq!(ok("ho pi stone"), ok("host ping stone"));
     }
 
     #[test]
@@ -678,39 +717,28 @@ mod tests {
             ok("close a b"),
             Command::Close {
                 names: strings(&["a", "b"]),
-                detached_on: None
             }
         );
-    }
-
-    #[test]
-    fn close_detached_with_no_hosts_is_every_host() {
-        assert_eq!(
-            ok("close --detached"),
-            Command::Close {
-                names: vec![],
-                detached_on: Some(vec![])
-            }
-        );
-    }
-
-    #[test]
-    fn close_detached_takes_hosts() {
-        assert_eq!(
-            ok("close --detached @stone @glass"),
-            Command::Close {
-                names: vec![],
-                detached_on: Some(strings(&["stone", "glass"]))
-            }
-        );
-        assert_eq!(ok("close @stone --detached"), ok("close --detached @stone"));
-    }
-
-    #[test]
-    fn close_needs_names_or_detached_and_not_names_with_detached() {
         assert!(err("close").contains("close needs a name"));
-        assert!(err("close a --detached").contains("not a host"));
         assert!(err("close @stone").contains("not a session name"));
+    }
+
+    #[test]
+    fn close_detached_or_all_is_on_every_host_unless_told_hosts() {
+        for (line, hosts, detached) in [
+            ("close --detached", vec![], true),
+            ("close --all", vec![], false),
+            (
+                "close --detached @stone @glass",
+                strings(&["stone", "glass"]),
+                true,
+            ),
+            ("close @stone --all", strings(&["stone"]), false),
+        ] {
+            assert_eq!(ok(line), Command::CloseEvery { hosts, detached }, "{line}");
+        }
+        assert!(err("close --all gumbo").contains("not a host"));
+        assert!(err("close --all --detached").contains("one of"));
     }
 
     #[test]
@@ -733,16 +761,17 @@ mod tests {
     }
 
     #[test]
-    fn route_takes_one_host() {
-        assert_eq!(
-            ok("route stone"),
-            Command::Route {
-                host: "stone".into()
-            }
-        );
-        assert_eq!(ok("route @stone"), ok("route stone"));
-        assert!(err("route").contains("one host"));
-        assert!(err("route a b").contains("one host"));
+    fn host_ping_and_route_take_one_host() {
+        for op in ["ping", "route"] {
+            let want = |host: &str| match op {
+                "ping" => Command::Ping { host: host.into() },
+                _ => Command::Route { host: host.into() },
+            };
+            assert_eq!(ok(&format!("host {op} stone")), want("stone"));
+            assert_eq!(ok(&format!("host {op} @stone")), want("stone"));
+            assert!(err(&format!("host {op}")).contains("one host"));
+            assert!(err(&format!("host {op} a b")).contains("one host"));
+        }
     }
 
     #[test]
@@ -774,23 +803,54 @@ mod tests {
     }
 
     #[test]
-    fn the_manage_words_keep_the_rest_as_arguments() {
-        for c in ["key", "peer", "unpeer", "peers", "ping"] {
-            assert_eq!(
-                ok(&format!("{c} a -b")),
-                Command::Manage {
-                    command: c.into(),
-                    args: strings(&["a", "-b"])
-                }
+    fn host_takes_an_op_by_name_or_alias_and_is_list_alone() {
+        let host = |op: &str, args: &[&str]| Command::Host {
+            op: op.into(),
+            args: strings(args),
+        };
+        assert_eq!(ok("host"), host("list", &[]));
+        assert_eq!(ok("ho ls"), host("list", &[]));
+        assert_eq!(
+            ok("host add glass k1 glass.lan"),
+            host("add", &["glass", "k1", "glass.lan"])
+        );
+        assert_eq!(ok("host ad glass k1"), host("add", &["glass", "k1"]));
+        for rm in ["remove", "r", "rm", "rem"] {
+            assert_eq!(ok(&format!("host {rm} glass")), host("remove", &["glass"]));
+        }
+        assert_eq!(ok("host k"), host("key", &[]));
+        assert!(err("host glass k1").contains("not a host op"));
+    }
+
+    #[test]
+    fn every_host_op_and_alias_is_listed_under_host() {
+        let block: Vec<&str> = USAGE
+            .lines()
+            .skip_while(|l| l.split_whitespace().next() != Some("host"))
+            .skip(1)
+            .take(HOST_OPS.len())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for ((name, aliases), line) in HOST_OPS.iter().zip(&block) {
+            assert!(seen.insert(*name), "{name} twice");
+            for a in *aliases {
+                assert!(seen.insert(*a), "{a} twice");
+            }
+            assert_eq!(line.split_whitespace().next(), Some(*name), "{line:?}");
+            assert!(line.ends_with(&aliases.join(", ")), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_now_under_host_are_not_commands() {
+        for gone in ["peer", "peers", "unpeer", "key", "ping", "route", "tidy"] {
+            assert!(
+                !COMMANDS
+                    .iter()
+                    .any(|(n, a)| *n == gone || a.contains(&gone)),
+                "{gone}"
             );
         }
-        assert_eq!(
-            ok("key"),
-            Command::Manage {
-                command: "key".into(),
-                args: vec![]
-            }
-        );
     }
 
     fn escape_of(line: &str, env: Option<&str>) -> Result<Option<u8>, String> {

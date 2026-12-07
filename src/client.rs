@@ -125,14 +125,13 @@ pub fn run(command: Command) -> i32 {
             escape,
         ),
         Command::List { hosts, json } => list(&hosts, json),
-        Command::Close { names, detached_on } => done(Msg::Close { names, detached_on }),
+        Command::Close { names } => done(Msg::Close { names }),
+        Command::CloseEvery { hosts, detached } => done(Msg::CloseEvery { hosts, detached }),
         Command::Detach { names } => done(Msg::Detach { names }),
         Command::Route { host } => route(host),
         Command::Status => status(),
-        Command::Manage { command, args } if command == "ping" && args.len() == 1 => {
-            ping(args[0].clone())
-        }
-        Command::Version | Command::Help | Command::Manage { .. } => {
+        Command::Ping { host } => ping(host),
+        Command::Version | Command::Help | Command::Host { .. } => {
             eprintln!("{}", cli::USAGE);
             2
         }
@@ -1413,7 +1412,6 @@ impl Live {
                         self.menu_say(format!("closing {}…", it.name));
                         self.list(Some(Msg::Close {
                             names: vec![it.name],
-                            detached_on: None,
                         }));
                     }
                     None => {}

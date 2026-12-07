@@ -236,37 +236,37 @@ impl Server {
         })
     }
 
-    /// a host's name: as `peers` names it, this machine's own, or the start of its key
+    /// a host's name: as `hosts` names it, this machine's own, or the start of its key
     fn name_of(&self, key: &Key) -> String {
         if *key == self.me {
             return self.name.clone();
         }
-        if let Some(p) = keys::peers().into_iter().find(|p| p.key == *key) {
+        if let Some(p) = keys::hosts().into_iter().find(|p| p.key == *key) {
             return p.name;
         }
         keys::show(key).chars().take(10).collect()
     }
 
-    /// a host as a client names it: `.`, this machine's name, a peer's name, or a peer's key
+    /// a host as a client names it: `.`, this machine's name, a host's name, or a host's key
     fn host_key(&self, host: Option<&str>) -> Result<Key, String> {
         match host {
             None | Some(".") => Ok(self.me),
             Some(h) if h == self.name => Ok(self.me),
-            Some(h) => keys::peers()
+            Some(h) => keys::hosts()
                 .into_iter()
                 .find(|x| x.name == h)
                 .map(|x| x.key)
                 .or_else(|| keys::parse(h))
-                .ok_or_else(|| format!("no peer named {h} (delish peers lists them)")),
+                .ok_or_else(|| format!("no host named {h} (delish host lists them)")),
         }
     }
 
-    /// whether a request is from a client here or a peer: the gate lets only peers connect, and a peer taken out of
-    /// `peers` since is no peer of a connection still up
-    fn peer(&self, who: Who) -> bool {
+    /// whether a request is from a client here or a host: the gate lets only hosts connect, and a host taken out of
+    /// `hosts` since is no host of a connection still up
+    fn trusted(&self, who: Who) -> bool {
         match who {
             Who::Local => true,
-            Who::Remote(k) => keys::peers().iter().any(|p| p.key == k),
+            Who::Remote(k) => keys::hosts().iter().any(|p| p.key == k),
         }
     }
 
@@ -290,12 +290,16 @@ impl Server {
         };
         let refuse = |w: &mut W, why: String| msg::write(w, &Msg::Error(why));
         match first {
-            Msg::Open { .. } | Msg::Attach { .. } | Msg::Close { .. } | Msg::Detach { .. }
-                if !self.peer(who) =>
+            Msg::Open { .. }
+            | Msg::Attach { .. }
+            | Msg::Close { .. }
+            | Msg::Detach { .. }
+            | Msg::CloseEvery { .. }
+                if !self.trusted(who) =>
             {
                 refuse(
                     &mut w,
-                    format!("{} is not a peer of {}", self.by(who), self.name),
+                    format!("{} is not one of {}'s hosts", self.by(who), self.name),
                 )
             }
             Msg::Open {
@@ -452,15 +456,18 @@ impl Server {
                     },
                 )
             }
-            Msg::Close { names, detached_on } => {
-                let names = match (who, detached_on) {
-                    (Who::Local, Some(on)) => match self.detached_on(&on) {
-                        Ok(n) => n,
+            Msg::Close { names } => {
+                let done = self.each(who, &names, true);
+                msg::write(&mut w, &done)
+            }
+            Msg::CloseEvery { hosts, detached } => {
+                let done = match who {
+                    Who::Local => match self.close_every(&hosts, detached) {
+                        Ok(d) => d,
                         Err(e) => return refuse(&mut w, e),
                     },
-                    _ => names,
+                    Who::Remote(_) => self.close_every_here(who, detached),
                 };
-                let done = self.each(who, &names, true);
                 msg::write(&mut w, &done)
             }
             Msg::Detach { names } => {
@@ -743,7 +750,6 @@ impl Server {
                         if close {
                             Msg::Close {
                                 names: vec![name.clone()],
-                                detached_on: None,
                             }
                         } else {
                             Msg::Detach {
@@ -788,27 +794,79 @@ impl Server {
         go().map_err(|e| format!("{name}: {e}"))
     }
 
-    /// the names of the sessions with no client, on the hosts named (every host, when none)
-    fn detached_on(&self, hosts: &[String]) -> Result<Vec<String>, String> {
-        let keys: Vec<Key> = hosts
+    /// `close --detached` or `--all` on the hosts named, or on every host with a session when none: each host closes its own, by what it
+    /// holds now and not by the directory's last word of it, so a session attached a moment ago is kept
+    fn close_every(&self, hosts: &[String], detached: bool) -> Result<Msg, String> {
+        let mut keys: Vec<Key> = hosts
             .iter()
             .map(|h| self.host_key(Some(h)))
             .collect::<Result<_, _>>()?;
-        Ok(self
-            .dir
-            .lock()
-            .unwrap()
-            .entries()
-            .into_iter()
-            .filter(|e| e.clients == 0 && !e.pipes && (keys.is_empty() || keys.contains(&e.host)))
-            .map(|e| e.name)
-            .collect())
+        if keys.is_empty() {
+            keys.push(self.me);
+            for e in self.dir.lock().unwrap().entries() {
+                keys.push(e.host);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let mut lines = Vec::new();
+        let mut ok = true;
+        for k in keys {
+            let done = if k == self.me {
+                Ok(self.close_every_here(Who::Local, detached))
+            } else {
+                self.ask(
+                    &k,
+                    Msg::CloseEvery {
+                        hosts: vec![],
+                        detached,
+                    },
+                )
+            };
+            match done {
+                Ok(Msg::Done { lines: l, ok: o }) => {
+                    lines.extend(l);
+                    ok &= o;
+                }
+                Ok(Msg::Error(e)) | Err(e) => {
+                    ok = false;
+                    lines.push(e);
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(Msg::Done { lines, ok })
     }
 
-    /// the peers the graph has no route to
+    /// closes this host's sessions: with `detached`, those with no client and not on pipes, else every one
+    fn close_every_here(&self, who: Who, detached: bool) -> Msg {
+        let by = self.by(who);
+        let mut lines = Vec::new();
+        for e in self.hub.entries() {
+            if detached && (e.clients > 0 || e.pipes) {
+                continue;
+            }
+            let Some(s) = self.hub.by_sid(&e.sid) else {
+                continue;
+            };
+            let closed = if detached {
+                s.close_if_detached(&by)
+            } else {
+                s.close(&by);
+                true
+            };
+            if closed {
+                log(&format!("{} closed by {by}", e.name));
+                lines.push(format!("closed {} on {}", e.name, self.name));
+            }
+        }
+        Msg::Done { lines, ok: true }
+    }
+
+    /// the hosts the graph has no route to
     fn unreachable(&self) -> Vec<(String, String)> {
         let dir = self.dir.lock().unwrap();
-        keys::peers()
+        keys::hosts()
             .into_iter()
             .filter(|h| h.key != self.me && dir.route(&self.me, &h.key).is_none())
             .map(|h| (h.name, "no route".to_string()))
@@ -964,11 +1022,11 @@ impl Server {
         net.set_routes(next);
     }
 
-    /// this host's key and every peer's, read again at most every two seconds
+    /// this host's key and every host's, read again at most every two seconds
     fn known_keys(&self) -> HashSet<Key> {
         let mut known = self.known.lock().unwrap();
         if known.0.elapsed() > Duration::from_secs(2) {
-            known.1 = keys::peers().into_iter().map(|p| p.key).collect();
+            known.1 = keys::hosts().into_iter().map(|p| p.key).collect();
             known.1.insert(self.me);
             known.0 = Instant::now();
         }
@@ -987,7 +1045,7 @@ impl Policy for Server {
     }
 
     fn dial(&self) -> Vec<(Key, Vec<std::net::SocketAddr>)> {
-        keys::peers()
+        keys::hosts()
             .into_iter()
             .filter(|p| p.key != self.me)
             .map(|p| {
@@ -1100,7 +1158,7 @@ fn stop_on_signal(server: Arc<Server>) -> io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(300));
-        // peers hear the links close now, not after the idle timeout, and take the restarted delishd's new ones
+        // hosts hear the links close now, not after the idle timeout, and take the restarted delishd's new ones
         if let Some(net) = server.net.get() {
             net.stop();
         }

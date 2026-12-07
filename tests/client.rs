@@ -395,7 +395,6 @@ fn close_and_detach_print_the_servers_lines_and_exit_by_whether_all_were_found()
                     next(c),
                     Msg::Close {
                         names: vec!["ramen".into(), "x".into()],
-                        detached_on: None
                     }
                 );
                 let lines = vec!["closed ramen".to_string(), "no session x".to_string()];
@@ -487,11 +486,11 @@ fn route_and_ping_print_the_hops() {
         ],
     );
     assert_eq!(
-        text(&f.delish(&["route", "felt"], None).stdout),
+        text(&f.delish(&["host", "route", "felt"], None).stdout),
         "metal  3 ms\nfelt  12 ms\n"
     );
     assert_eq!(
-        text(&f.delish(&["ping", "felt"], None).stdout),
+        text(&f.delish(&["host", "ping", "felt"], None).stdout),
         "felt answered in 12 ms\n"
     );
     f.finish();

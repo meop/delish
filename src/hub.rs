@@ -485,10 +485,20 @@ impl Shared {
 
     /// every client is told, and the command gets the hangup of a closed terminal; the session is no longer listed
     pub fn close(&self, by: &str) {
+        self.close_when(by, false);
+    }
+
+    /// [`Shared::close`] if no client is attached and it is not on pipes, decided under the lock an attach takes, so
+    /// one that attaches as it is asked is never closed; whether it was closed
+    pub fn close_if_detached(&self, by: &str) -> bool {
+        self.close_when(by, true)
+    }
+
+    fn close_when(&self, by: &str, detached: bool) -> bool {
         {
             let mut s = self.state.lock().unwrap();
-            if s.closed {
-                return;
+            if s.closed || (detached && (s.live() > 0 || self.pipes)) {
+                return false;
             }
             s.closed = true;
             for c in s.clients.iter_mut().filter(|c| c.gone.is_none()) {
@@ -501,6 +511,7 @@ impl Shared {
         }
         self.leave();
         self.hub_changed();
+        true
     }
 
     /// every client is told; the command goes on
@@ -2404,6 +2415,21 @@ mod tests {
             .unwrap()
             .cwd;
         assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), home);
+    }
+
+    #[test]
+    fn close_if_detached_keeps_a_session_with_a_client_or_on_pipes_and_closes_the_rest() {
+        let h = hub();
+        let attached = h.open("attached".into(), pipes_or_sleep(false)).unwrap();
+        let _client = attach(&attached);
+        let alone = h.open("alone".into(), pipes_or_sleep(false)).unwrap();
+        let piped = h.open("piped".into(), pipes_or_sleep(true)).unwrap();
+        assert!(!attached.close_if_detached("t"));
+        assert!(!piped.close_if_detached("t"));
+        assert!(alone.close_if_detached("t"));
+        assert!(!alone.close_if_detached("t"), "closed already");
+        let names: Vec<String> = h.entries().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["attached", "piped"]);
     }
 
     #[test]

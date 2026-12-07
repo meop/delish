@@ -41,20 +41,25 @@ delish attach name[@host]                # join it, wherever it is: its screen r
 delish detach name...                    # detach every client from it; it keeps running
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
+delish close --all [@host...]            # end every session
 delish list [@host...] [--json]          # every session: name, host, command, cwd, age, clients
 delish <host> [command...]               # `open @host [command...]`, as ssh reads
 
 delish run [--] <cmd> [args...]          # this machine, argv as given
 delish shell [-c <command>]              # this machine's login shell
-delish route <host>                      # the path to a host, and each hop's round trip
 delish status | --version
-delish key | peer | unpeer | peers | ping <host>   # see Keys and peers
+delish host [list | add | remove | key]  # the hosts this one trusts: see Keys and hosts
+delish host ping <host>                  # connect, both keys proved, and say how fast it answers
+delish host route <host>                 # the path to a host, and each hop's round trip
 ```
 
 Commands have aliases, which `delish help` lists beside each, as wut's and gitbin's do. The session commands have a
 letter, two or three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`;
-`d`, `de`, `leave` for `detach`; `c`, `cl`, `kill` for `close`; `l`, `li`, `ls` for `list`); most others have a short
-one (`sh`, `st`, `ro`, `pi`). A host named like a command or an alias is reached as `open @host`.
+`d`, `de`, `leave` for `detach`; `c`, `kill` for `close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`, `sh`,
+`st`, `ho`). `host`'s ops have theirs: `l`, `li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for `remove`, `k`
+for `key`, `pi` for `ping`, `ro` for `route`. They are wut's and gitbin's where the op is theirs too (`list`, `add`,
+`remove`, `run`); wut's `in`/`install` and `un`/`uninstall` are left out, as trusting a machine installs nothing, and
+`cl` stays wut's `clean`. A host named like a command or an alias is reached as `open @host`.
 
 `open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
 of `.` is this machine.
@@ -71,7 +76,7 @@ of `.` is this machine.
   messages, not as a command line for anyone's shell, so nothing in it is quoted twice. `delish run` is the exception:
   its words are the command's argv as given, with no shell. `run` and `shell` open a session on this machine, with no
   escapes.
-- A host named like one of delish's commands (`run`, `key`, `ping`) is written after `--`.
+- A host named like one of delish's commands (`run`, `host`, `list`) is written after `--`.
 
 `delish shell [-c <command>]` runs your login shell, so your whole profile loads in the session: on Linux and macOS the
 account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, the shell OpenSSH is set to
@@ -85,8 +90,9 @@ command or without one.
 - **attach / detach**: one client's. Attaching joins a session; detaching leaves it running.
 
 `close` and `detach` print one line for each name (`closed ramen`, `detached every client from ramen`) and exit 1 when a
-name was not found. `close --detached` takes hosts written `@host`, and every host with none; it never closes a session
-on pipes.
+name was not found. `close --detached` closes the sessions nobody is attached to, and `close --all` every session,
+attached or not, the one it is typed in too; each takes hosts written `@host`, and every host with none. Each host
+closes its own, by who is attached to them right then, and `--detached` never closes a session on pipes.
 
 ### Escapes
 
@@ -141,7 +147,7 @@ terminal window closed) is detached, as zellij's is; a session on pipes waits fo
 
 ### List
 
-`list` reads the directory this `delishd` holds, with no round trip, and shows peers that the graph has no route to as
+`list` reads the directory this `delishd` holds, with no round trip, and shows hosts that the graph has no route to as
 one line each, with why. `--json` prints one array of objects (`name`, `host`, `command`, `cwd`, `age` in seconds,
 `clients`, `pipes`) and says the unreachable hosts on stderr. The cwd is where the program in front on the session's
 terminal is now, as tmux finds it, on linux and macos: as it is when asked for this host's sessions, and as of the last
@@ -160,7 +166,7 @@ acrylic  not reachable: no route
 ```
 
 A session on pipes is listed but belongs to the one client that ran it (see Pipes). A host is shown by its name in
-`peers`; one that is not there is shown as this machine.
+`hosts`; one that is not there is shown as this machine.
 
 ### Pipes
 
@@ -176,7 +182,7 @@ the command too, as with `ssh` without `-t`. A session with any stream not a ter
 - A client that detaches ends it, and one that goes without a word leaves it waiting 600 seconds for that client to come
   back (see Resume), then it is closed.
 
-## Keys and peers
+## Keys and hosts
 
 What a `delishd` proves and trusts is in `~/.delish` (`%USERPROFILE%\.delish` on Windows), in files of one entry a line,
 `#` starting a comment, the same on every OS:
@@ -184,29 +190,29 @@ What a `delishd` proves and trusts is in `~/.delish` (`%USERPROFILE%\.delish` on
 | file     | what it holds                                                                                                                             |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `key`    | this machine's private key, Ed25519, 64 hex characters, made the first time one is needed; only its user can read it, and it never leaves |
-| `peers`  | `<name> <key> [address[:port]]`: the other machines this one works with, the key each must prove and, for an anchor, where it is          |
+| `hosts`  | `<name> <key> [address[:port]]`: the other machines this one works with, the key each must prove and, for an anchor, where it is          |
 | `config` | `listen <address:port>`, `mdns off`, `name <name>`: one setting a line (below)                                                            |
 
 ```sh
-delish key                    # this machine's public key, to give the other machines
-delish peer <name> <key> [address[:port]]   # list that machine as a peer; again, with the same name or key, to change the line
-delish unpeer <name or key>
-delish peers                                # what `peers` holds, one a line
-delish ping <host>            # connect, both keys proved, and say how fast it answers
+delish host key                                 # this machine's public key, to give the other machines
+delish host add <name> <key> [address[:port]]   # trust that machine; again, with the same name or key, to change the line
+delish host remove <name or key>
+delish host list                                # what `hosts` holds, one a line; `host` alone too
+delish host ping <host>                         # connect, both keys proved, and say how fast it answers
 ```
 
-`ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write the
+`host ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write the
 files. Names are `a-z`, `0-9`, `-`, `_` and `.`, at most 32 characters, and do not start with `-` or `.`.
 
-`peers` is WireGuard's list of peers: one list, and a peer in it is trusted both ways. It may connect, gossip and run
+`hosts` is like WireGuard's list of peers: one list, and a host in it is trusted both ways. It may connect, gossip and run
 sessions here, and be routed for, and this machine dials it and reaches it. Two machines work together only when each
-lists the other. Nothing else is trusted: a connection from a key not in `peers` is closed as soon as its key is proved,
-so it cannot run a session or be routed through. A request from a key that was taken out of `peers` while its connection
-was up is refused with `<name> is not a peer of <host>`.
+lists the other. Nothing else is trusted: a connection from a key not in `hosts` is closed as soon as its key is proved,
+so it cannot run a session or be routed through. A request from a key that was taken out of `hosts` while its connection
+was up is refused with `<name> is not one of <host>'s hosts`.
 
-Machines are found two ways, for two kinds of node, and the two work together. mDNS finds the peers on the same network:
+Machines are found two ways, for two kinds of node, and the two work together. mDNS finds the hosts on the same network:
 the five machines at home list each other by name and key and need no address. A node that is not on that network cannot
-be found by mDNS, and cannot find the others by it: for that, one peer's line carries an address, and that peer is an
+be found by mDNS, and cannot find the others by it: for that, one host's line carries an address, and that host is an
 **anchor** for this node. A laptop in a café, on a WireGuard VPN back to the home LAN, lists stone with stone's address:
 
 ```
@@ -216,14 +222,14 @@ felt   <key>
 ```
 
 The laptop dials stone at that address and joins the graph there, and the graph's announcements and routes (see The
-graph) reach metal and felt through stone: the one address is all the laptop needs for every other peer. An anchor is
-for a peer this node reaches across networks, over a VPN or a routed network, where mDNS does not go; it is not a second
-way to find a peer mDNS already finds, and a node on the home network gives none. `address` is a name or an address with
+graph) reach metal and felt through stone: the one address is all the laptop needs for every other host. An anchor is
+for a host this node reaches across networks, over a VPN or a routed network, where mDNS does not go; it is not a second
+way to find a host mDNS already finds, and a node on the home network gives none. `address` is a name or an address with
 an optional port (`glass.lan`, `192.168.1.5:7397`, `[fe80::1]:7397`), resolved each time it is dialed.
 
-Public keys are not secrets: `peers` can be kept in one place and copied to every machine, as an `authorized_keys` is. A
+Public keys are not secrets: `hosts` can be kept in one place and copied to every machine, as an `authorized_keys` is. A
 private key never needs to be copied; a machine's key that is lost is made again, and its new public key given out
-again. `peers` is read as it is needed, so a change takes effect without a restart; `config` is read when `delishd`
+again. `hosts` is read as it is needed, so a change takes effect without a restart; `config` is read when `delishd`
 starts.
 
 `config`:
@@ -241,7 +247,7 @@ A `delishd` that cannot listen (the port taken, no key) still serves its own mac
 ### Connections
 
 The `delishd`s speak [iroh](https://crates.io/crates/iroh)'s QUIC, dialed by public key, on UDP 7397 unless `config`
-says otherwise. Between two, TLS 1.3 with raw public keys: each proves its key, and the other checks it against `peers`.
+says otherwise. Between two, TLS 1.3 with raw public keys: each proves its key, and the other checks it against `hosts`.
 There are no certificates and no CA, no relays and no discovery service of anyone else's: nothing outside your machines
 is involved.
 
@@ -250,27 +256,27 @@ for each request and each attached client, each with QUIC's own flow control.
 
 - A connection stays up while both ends run: QUIC's keepalive every 10 seconds, which also keeps a NAT's mapping open.
   One that hears nothing for 30 seconds is down.
-- A `delishd` dials every peer that it has no connection with, every 5 seconds, and so a host that comes up later, or a
+- A `delishd` dials every host that it has no connection with, every 5 seconds, and so a host that comes up later, or a
   network that comes back, is joined within seconds. The order machines start in does not matter.
 - A machine that sleeps wakes with connections that are gone. `delishd` sees the sleep as a jump in the boot-time clock
   that the monotonic clock did not (looked at every 2 seconds) and tells the network to look again, rather than waiting
   out the 30 seconds.
-- `delish ping <host>` and `delish route <host>` say how a host is reached and how fast.
+- `delish host ping <host>` and `delish host route <host>` say how a host is reached and how fast.
 
 ### Finding hosts
 
 Two things find hosts, for two kinds of node, and they work together:
 
-- mDNS finds the peers on this node's network: each `delishd` announces its key and addresses on UDP 5353 and listens
-  for the others', on every network interface it has, and dials the peers it finds. A host on two networks (metal, on
-  the LAN and its guests' network) finds the peers on both. It never reaches across a router or a NAT. The machines at
+- mDNS finds the hosts on this node's network: each `delishd` announces its key and addresses on UDP 5353 and listens
+  for the others', on every network interface it has, and dials the hosts it finds. A host on two networks (metal, on
+  the LAN and its guests' network) finds the hosts on both. It never reaches across a router or a NAT. The machines at
   home need nothing else.
-- An anchor's address, on a line in `peers`, lets a node that is off that network reach one peer that is on it: a laptop
+- An anchor's address, on a line in `hosts`, lets a node that is off that network reach one host that is on it: a laptop
   on a WireGuard VPN back to the home LAN, or a host on a routed network. The `delishd` dials the anchor at that
-  address, as it dials any peer.
+  address, as it dials any host.
 
-Once a node is connected to one peer, the graph does the rest: announcements tell it who every other peer is and who
-reaches whom, and routing (below) reaches the peers it has no address for through the ones between. A café laptop lists
+Once a node is connected to one host, the graph does the rest: announcements tell it who every other host is and who
+reaches whom, and routing (below) reaches the hosts it has no address for through the ones between. A café laptop lists
 stone with stone's address over its VPN, and reaches metal and felt through stone.
 
 ### Routing
@@ -281,8 +287,8 @@ connection, the same as a direct one, end to end.
 
 stone and metal are on the LAN; felt is a guest on metal's guest network. stone and metal find each other by mDNS and
 connect; metal and felt share the guest network, find each other by mDNS and connect. stone and felt are on networks
-mDNS does not join, and each lists the other in `peers`: felt's announcement reaches stone through metal, and stone
-reaches felt through metal. Nothing in `peers` says so. The laptop in the café, anchored on stone, reaches metal and
+mDNS does not join, and each lists the other in `hosts`: felt's announcement reaches stone through metal, and stone
+reaches felt through metal. Nothing in `hosts` says so. The laptop in the café, anchored on stone, reaches metal and
 felt the same way.
 
 - Each `delishd` announces its neighbors (the hosts it reaches directly, with each one's round trip) and its sessions,
@@ -299,19 +305,19 @@ felt the same way.
   pieces, which any later hop can cut smaller again; the far end puts them back together, and drops a packet whose
   pieces have not all come within two seconds.
 - The ends prove their keys to each other inside, with iroh's own TLS, and encrypt every byte between them: a hop sees
-  only ciphertext, and the far end's `peers` decides, as for a direct connection.
-- A host forwards only between two keys it knows itself, its own or a peer's: nobody outside your machines routes
+  only ciphertext, and the far end's `hosts` decides, as for a direct connection.
+- A host forwards only between two keys it knows itself, its own or a host's: nobody outside your machines routes
   through yours.
 - iroh keeps every path it has to a host and picks the best: a connection routed through metal moves to a direct path
   when one appears, and back when it goes, without the connection noticing. When a hop goes away, a connection through
   it takes another path, or waits for one, as after a network drop.
-- `delish route <host>` prints the hosts on the path from here, each with its round trip from the one before:
+- `delish host route <host>` prints the hosts on the path from here, each with its round trip from the one before:
 
 ```
-$ delish route felt
+$ delish host route felt
 metal  3 ms
 felt  12 ms
-$ delish route metal
+$ delish host route metal
 metal  3 ms  direct
 ```
 
@@ -440,7 +446,7 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   server started in the desktop session has the user's own, filtered token, so its commands are not. `delishd` refuses
   to start elevated, in session 0 (where a Windows ssh login is), or as root.
 - A request to another host waits at most 15 seconds for its answer, and a connection to it 10 seconds to be made.
-- A key is proved end to end, directly or through hops; `peers` decides who connects and runs sessions on a host.
+- A key is proved end to end, directly or through hops; `hosts` decides who connects and runs sessions on a host.
 
 ## Notes
 

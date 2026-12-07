@@ -16,9 +16,7 @@ fn main() {
             println!("{}", cli::USAGE);
             0
         }
-        Ok(Command::Manage { command, args }) if !(command == "ping" && args.len() == 1) => {
-            delish::manage::run(&command, &args)
-        }
+        Ok(Command::Host { op, args }) => delish::manage::run(&op, &args),
         Ok(command) => delish::client::run(command),
     };
     // the command's own code: unix keeps its low byte, windows all of it

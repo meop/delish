@@ -9,11 +9,11 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/8";
+pub const ALPN: &[u8] = b"delish/9";
 
 const MAX_MESSAGE: u32 = 16 << 20;
 
@@ -109,10 +109,15 @@ pub enum Msg {
     List,
     Close {
         names: Vec<String>,
-        detached_on: Option<Vec<String>>,
     },
     Detach {
         names: Vec<String>,
+    },
+    /// close the sessions with no client (`detached`), or every session: from a client, on these hosts (every host
+    /// with a session when empty); from another `delishd`, on this one, `hosts` empty
+    CloseEvery {
+        hosts: Vec<String>,
+        detached: bool,
     },
     Route {
         host: String,

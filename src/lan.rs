@@ -1,5 +1,5 @@
-//! Peers on the same network, found by mDNS: this host advertises its key and port, and hears the others', on every
-//! IPv4 interface it has, so a host on two networks (metal, on the LAN and its guests' network) finds the peers on both.
+//! Hosts on the same network, found by mDNS: this host advertises its key and port, and hears the others', on every
+//! IPv4 interface it has, so a host on two networks (metal, on the LAN and its guests' network) finds the hosts on both.
 //! The interfaces are looked at again every few seconds, and the advertising starts again when they change.
 
 use std::collections::BTreeSet;
@@ -16,10 +16,10 @@ use crate::msg::Key;
 const SERVICE: &str = "delish";
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
-/// what was heard: a peer's key and the addresses it advertised, or that it went away (no addresses)
+/// what was heard: a host's key and the addresses it advertised, or that it went away (no addresses)
 pub type Found = Arc<dyn Fn(Key, Vec<SocketAddr>) + Send + Sync>;
 
-/// advertises `me` on `port` and tells `found` of every peer heard, for as long as the runtime runs
+/// advertises `me` on `port` and tells `found` of every host heard, for as long as the runtime runs
 pub fn start(handle: &Handle, me: Key, port: u16, found: Found) {
     let h = handle.clone();
     handle.spawn(async move {

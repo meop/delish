@@ -39,12 +39,12 @@ const KEEPALIVE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
 const DIAL_EVERY: Duration = Duration::from_secs(5);
 
-/// what the rest of `delishd` decides for the network: who is trusted, which peers are anchors, and what to do with
+/// what the rest of `delishd` decides for the network: who is trusted, which hosts are anchors, and what to do with
 /// what arrives
 pub trait Policy: Send + Sync + 'static {
-    /// a key this host knows (its own or a peer's): only these connect, gossip, or are routed for
+    /// a key this host knows (its own or a host's): only these connect, gossip, or are routed for
     fn known(&self, key: &Key) -> bool;
-    /// the peers to keep a connection to, each with the addresses of its anchor line in `peers`, none for a peer mDNS
+    /// the hosts to keep a connection to, each with the addresses of its anchor line in `hosts`, none for a host mDNS
     /// finds or the graph routes to
     fn dial(&self) -> Vec<(Key, Vec<SocketAddr>)>;
     /// a request from `from`, on a stream of its own
@@ -65,7 +65,7 @@ pub struct Net {
     addresses: MemoryLookup,
     forwarded: std::sync::atomic::AtomicU64,
     reassembly: Mutex<crate::route::Reassembly>,
-    /// each anchor's addresses, from `peers`, and each peer's that mDNS heard: kept apart, given to iroh together
+    /// each anchor's addresses, from `hosts`, and each host's that mDNS heard: kept apart, given to iroh together
     anchors: Mutex<HashMap<Key, Vec<SocketAddr>>>,
     heard: Mutex<HashMap<Key, Vec<SocketAddr>>>,
     /// what every connection is served with, whoever made it
@@ -288,7 +288,7 @@ impl Net {
         self.me
     }
 
-    /// closes every connection and the endpoint, telling each peer; accepting and dialing end with it. A peer that
+    /// closes every connection and the endpoint, telling each host; accepting and dialing end with it. A host that
     /// does not answer holds it up a second at most
     pub fn stop(&self) {
         self.handle.block_on(async {
@@ -436,13 +436,13 @@ impl Net {
         });
     }
 
-    /// where an anchor is, from its line in `peers`
+    /// where an anchor is, from its line in `hosts`
     pub fn set_addresses(&self, host: &Key, addrs: &[SocketAddr]) {
         self.anchors.lock().unwrap().insert(*host, addrs.to_vec());
         self.publish(host);
     }
 
-    /// where mDNS heard a peer on this network (none: it went away)
+    /// where mDNS heard a host on this network (none: it went away)
     fn found(&self, host: &Key, addrs: Vec<SocketAddr>) {
         self.heard.lock().unwrap().insert(*host, addrs);
         self.publish(host);
