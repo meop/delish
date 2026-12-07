@@ -67,6 +67,77 @@ pub struct Screen {
     parser: Processor<StdSyncHandler>,
     events: Events,
     title: Option<String>,
+    told: Told,
+}
+
+/// The directory a shell says it is in, as it tells its terminal at each prompt: OSC 9;9 (`"path"`, from a pwsh
+/// prompt, as Windows Terminal asks), which ConPTY passes through. OSC 7 is not read: its host may be another machine,
+/// one ssh'd to, and ConPTY drops it. alacritty drops OSC 9;9, so the output is read for it before. A sequence split
+/// across reads is joined.
+#[derive(Default)]
+struct Told {
+    cwd: Option<String>,
+    state: Scan,
+    body: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Scan {
+    #[default]
+    Text,
+    Esc,
+    Osc,
+    OscEsc,
+}
+
+/// longer than any path a shell tells; an OSC past it is some other program's and is skipped
+const TOLD_MAX: usize = 4096;
+
+impl Told {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = match (self.state, b) {
+                (Scan::Text | Scan::Esc, 0x1b) => Scan::Esc,
+                (Scan::Esc, b']') => {
+                    self.body.clear();
+                    Scan::Osc
+                }
+                (Scan::Text | Scan::Esc, _) => Scan::Text,
+                (Scan::Osc, 0x07) | (Scan::OscEsc, b'\\') => {
+                    if let Some(cwd) = cwd_told(&self.body) {
+                        self.cwd = Some(cwd);
+                    }
+                    Scan::Text
+                }
+                (Scan::Osc, 0x1b) => Scan::OscEsc,
+                (Scan::OscEsc, b']') => {
+                    self.body.clear();
+                    Scan::Osc
+                }
+                (Scan::OscEsc, _) => Scan::Text,
+                (Scan::Osc, _) => {
+                    if self.body.len() < TOLD_MAX {
+                        self.body.push(b);
+                    }
+                    Scan::Osc
+                }
+            };
+        }
+    }
+}
+
+/// the directory in an OSC's body, when it is OSC 9;9; its quotes, when it has both, are not part of it
+fn cwd_told(body: &[u8]) -> Option<String> {
+    if body.len() >= TOLD_MAX {
+        return None;
+    }
+    let path = std::str::from_utf8(body).ok()?.strip_prefix("9;9;")?;
+    let path = match (path.strip_prefix('"'), path.ends_with('"')) {
+        (Some(inner), true) => inner.strip_suffix('"')?,
+        (None, false) => path,
+        _ => return None,
+    };
+    (!path.is_empty() && !path.chars().any(char::is_control)).then(|| path.to_string())
 }
 
 fn dims(rows: u16, cols: u16) -> TermSize {
@@ -95,6 +166,7 @@ impl Screen {
             parser: Processor::new(),
             events,
             title: None,
+            told: Told::default(),
         }
     }
 
@@ -118,6 +190,11 @@ impl Screen {
     /// the program's last title, which a client that attaches is told
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// the directory the shell last said it is in (OSC 9;9), if it says
+    pub fn told_cwd(&self) -> Option<&str> {
+        self.told.cwd.as_deref()
     }
 
     /// whether the program is on its alternate screen
@@ -155,6 +232,7 @@ impl Screen {
 
     /// the output of the program, applied
     pub fn feed(&mut self, bytes: &[u8]) -> Heard {
+        self.told.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
         self.heard()
     }
@@ -1263,6 +1341,36 @@ mod tests {
         // control characters stay out of what is forwarded
         let h = tell(&mut s, "\x1b]2;a\x01b\x07");
         assert_eq!(h.tell, b"\x1b]2;ab\x1b\\");
+    }
+
+    #[test]
+    fn the_cwd_a_shell_tells_in_osc_9_9_is_kept_and_the_last_one_wins() {
+        let mut s = Screen::new(5, 40);
+        assert_eq!(s.told_cwd(), None);
+        s.feed(b"\x1b]9;9;\"C:\\Users\\me\\code\"\x1b\\PS> ");
+        assert_eq!(s.told_cwd(), Some(r"C:\Users\me\code"));
+        s.feed(b"\x1b]9;9;C:\\bare\x07");
+        assert_eq!(s.told_cwd(), Some(r"C:\bare"));
+        // split across reads, and the title and other OSCs pass it by
+        s.feed(b"\x1b]2;title\x07\x1b]9;9;D:\\");
+        s.feed(b"work\x1b");
+        s.feed(b"\\");
+        assert_eq!(s.told_cwd(), Some(r"D:\work"));
+        assert_eq!(s.title(), Some("title"));
+        for other in [
+            &b"\x1b]9;4;1;50\x07"[..],
+            b"\x1b]7;file://stone/home/me\x07",
+            b"\x1b]9;9;\"C:\\half\x07",
+            b"\x1b]9;9;\x07",
+        ] {
+            s.feed(other);
+            assert_eq!(s.told_cwd(), Some(r"D:\work"), "{other:?}");
+        }
+        let mut long = b"\x1b]9;9;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', TOLD_MAX + 10));
+        long.push(7);
+        s.feed(&long);
+        assert_eq!(s.told_cwd(), Some(r"D:\work"));
     }
 
     #[test]

@@ -516,13 +516,18 @@ impl Shared {
     }
 
     fn entry(&self) -> Entry {
-        // asked of the system before the session's lock is taken, which its clients' input and output wait on
-        let cwd = self
-            .session
-            .get()
-            .and_then(Session::cwd)
-            .unwrap_or_else(|| self.cwd.clone());
+        // asked of the system before the session's lock is taken, which its clients' input and output wait on; on
+        // windows, which cannot tell, what the shell last told its terminal while it is still there. else where it
+        // started
+        let live = self.session.get().and_then(Session::cwd);
         let s = self.state.lock().unwrap();
+        #[cfg(windows)]
+        let live = live.or_else(|| {
+            let told = s.screen.as_ref().and_then(|screen| screen.told_cwd());
+            told.filter(|t| std::path::Path::new(t).is_dir())
+                .map(str::to_string)
+        });
+        let cwd = live.unwrap_or_else(|| self.cwd.clone());
         Entry {
             sid: self.sid,
             name: s.name.clone(),
@@ -2580,5 +2585,53 @@ mod tests {
         let n = count.load(Ordering::SeqCst);
         h.open("c".into(), spawn(&["true"], false)).unwrap();
         until("the end", || count.load(Ordering::SeqCst) >= n + 2);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// closes the session when the test ends, passed or failed
+    struct Closing(Arc<Shared>);
+
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            self.0.close("the test");
+        }
+    }
+
+    #[test]
+    fn a_sessions_cwd_on_windows_is_the_one_its_shell_last_told() {
+        let h = Hub::new([7; 32]);
+        let told =
+            r#"[Console]::Write([char]27 + ']9;9;"C:\Windows"' + [char]27 + '\'); Start-Sleep 30"#;
+        let s = h
+            .open(
+                "told".into(),
+                Spawn {
+                    size: Size { rows: 24, cols: 80 },
+                    login: false,
+                    stdin_tty: true,
+                    stdout_tty: true,
+                    stderr_tty: true,
+                    cwd: String::new(),
+                    argv: ["powershell.exe", "-NoProfile", "-Command", told]
+                        .map(String::from)
+                        .to_vec(),
+                    env: Vec::new(),
+                },
+            )
+            .unwrap();
+        let _closing = Closing(s);
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let cwd = h.entries()[0].cwd.clone();
+            if cwd == r"C:\Windows" {
+                break;
+            }
+            assert!(Instant::now() < end, "the cwd is still {cwd:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }

@@ -145,8 +145,10 @@ terminal window closed) is detached, as zellij's is; a session on pipes waits fo
 one line each, with why. `--json` prints one array of objects (`name`, `host`, `command`, `cwd`, `age` in seconds,
 `clients`, `pipes`) and says the unreachable hosts on stderr. The cwd is where the program in front on the session's
 terminal is now, as tmux finds it, on linux and macos: as it is when asked for this host's sessions, and as of the last
-announcement (30 seconds at most) for another's. On windows, and when that cannot be told, it is where the session
-started, which for a session opened from another host is the user's home.
+announcement (30 seconds at most) for another's. Windows cannot tell it, so there it is the directory the shell last
+told its terminal, as Windows Terminal reads it: OSC 9;9 (`ESC ] 9;9;"<path>" ESC \`, which a pwsh prompt can print).
+Without it, or once that directory is gone, it is where the session started, which for a session opened from another
+host is the user's home.
 
 ```
 NAME     HOST   COMMAND                CWD         AGE  CLIENTS
