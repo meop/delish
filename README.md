@@ -55,11 +55,11 @@ delish host route <host>                 # the path to a host, and each hop's ro
 
 Commands have aliases, which `delish help` lists beside each, as wut's and gitbin's do. The session commands have a
 letter, two or three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`;
-`d`, `de`, `leave` for `detach`; `c`, `kill` for `close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`, `sh`,
-`st`, `ho`). `host`'s ops have theirs: `l`, `li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for `remove`, `k`
-for `key`, `pi` for `ping`, `ro` for `route`. They are wut's and gitbin's where the op is theirs too (`list`, `add`,
-`remove`, `run`); wut's `in`/`install` and `un`/`uninstall` are left out, as trusting a machine installs nothing, and
-`cl` stays wut's `clean`. A host named like a command or an alias is reached as `open @host`.
+`d`, `de`, `leave` for `detach`; `c`, `kill` for `close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`,
+`sh`, `st`, `ho`). `host`'s ops have theirs: `l`, `li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for
+`remove`, `k` for `key`, `pi` for `ping`, `ro` for `route`. They are wut's and gitbin's where the op is theirs too
+(`list`, `add`, `remove`, `run`); wut's `in`/`install` and `un`/`uninstall` are left out, as trusting a machine installs
+nothing, and `cl` stays wut's `clean`. A host named like a command or an alias is reached as `open @host`.
 
 `open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
 of `.` is this machine.
@@ -204,14 +204,14 @@ delish host list                                # what `hosts` holds, one a line
 delish host ping <host>                         # connect, both keys proved, and say how fast it answers
 ```
 
-`host ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write the
-files. Names are `a-z`, `0-9`, `-`, `_` and `.`, at most 32 characters, and do not start with `-` or `.`.
+`host ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write
+the files. Names are `a-z`, `0-9`, `-`, `_` and `.`, at most 32 characters, and do not start with `-` or `.`.
 
-`hosts` is like WireGuard's list of peers: one list, and a host in it is trusted both ways. It may connect, gossip and run
-sessions here, and be routed for, and this machine dials it and reaches it. Two machines work together only when each
-lists the other. Nothing else is trusted: a connection from a key not in `hosts` is closed as soon as its key is proved,
-so it cannot run a session or be routed through. A request from a key that was taken out of `hosts` while its connection
-was up is refused with `<name> is not one of <host>'s hosts`.
+`hosts` is like WireGuard's list of peers: one list, and a host in it is trusted both ways. It may connect, gossip and
+run sessions here, and be routed for, and this machine dials it and reaches it. Two machines work together only when
+each lists the other. Nothing else is trusted: a connection from a key not in `hosts` is closed as soon as its key is
+proved, so it cannot run a session or be routed through. A request from a key that was taken out of `hosts` while its
+connection was up is refused with `<name> is not one of <host>'s hosts`.
 
 Machines are found two ways, for two kinds of node, and the two work together. mDNS finds the hosts on the same network:
 the five machines at home list each other by name and key and need no address. A node that is not on that network cannot
