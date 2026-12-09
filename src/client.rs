@@ -1464,15 +1464,13 @@ impl Live {
                         self.go(&request, format!("opening a session on {}…", it.host));
                     }
                 }
-                Choice::Rename(i, to) => {
-                    if let Some(it) = item(self, i) {
-                        self.menu_say(format!("renaming {} to {to}…", it.name));
-                        self.list(Some(Msg::Rename {
-                            name: it.name,
-                            host: Some(crate::keys::show(&it.key)),
-                            to,
-                        }));
-                    }
+                Choice::Rename { name, key, to } => {
+                    self.menu_say(format!("renaming {name} to {to}…"));
+                    self.list(Some(Msg::Rename {
+                        name,
+                        host: Some(crate::keys::show(&key)),
+                        to,
+                    }));
                 }
                 Choice::End(i) => match item(self, i) {
                     Some(it) if it.here => {

@@ -204,8 +204,8 @@ pub enum Choice {
     Switch(usize),
     /// a new login shell on the item's host, switched to
     New(usize),
-    /// the item's session given the name typed
-    Rename(usize, String),
+    /// the session named `name` on the host of `key` given the name typed
+    Rename { name: String, key: Key, to: String },
     /// the item's session ended for every client
     End(usize),
     /// every other client of this session detached
@@ -224,6 +224,45 @@ enum K {
     Char(u8),
 }
 
+/// a key the kitty keyboard reports, from the parameters of its `CSI ... u`: `code[:shifted[:base]]`, then
+/// `modifiers[:event]`, then the text. A key let go is none, and so is one with a modifier but shift, but Ctrl-C
+fn kitty(params: &str) -> Option<K> {
+    let mut fields = params.split(';');
+    let mut codes = fields.next()?.split(':');
+    let code: u32 = codes.next()?.parse().ok()?;
+    let shifted: Option<u32> = codes.next().and_then(|c| c.parse().ok());
+    let mut m = fields.next().unwrap_or("1").split(':');
+    let mods = m
+        .next()
+        .filter(|s| !s.is_empty())
+        .map_or(Some(1), |s| s.parse::<u32>().ok())?;
+    if m.next() == Some("3") {
+        return None;
+    }
+    // caps lock and num lock are not modifiers here
+    let held = mods.saturating_sub(1) & !(64 | 128);
+    let shift = held & 1 != 0;
+    match (code, held & !1) {
+        (99, 4) => return Some(K::Esc),
+        (_, 0) => {}
+        _ => return None,
+    }
+    Some(match code {
+        27 => K::Esc,
+        13 => K::Enter,
+        127 | 8 => K::Back,
+        _ => {
+            let c = match shifted {
+                Some(s) if shift => s,
+                _ if shift => u8::try_from(code).ok()?.to_ascii_uppercase() as u32,
+                _ => code,
+            };
+            let c = u8::try_from(c).ok().filter(u8::is_ascii_graphic)?;
+            K::Char(c)
+        }
+    })
+}
+
 /// the keys in a terminal's bytes that the box reads; any other sequence is passed over
 fn keys(bytes: &[u8]) -> Vec<K> {
     let mut out = Vec::new();
@@ -239,21 +278,10 @@ fn keys(bytes: &[u8]) -> Vec<K> {
                     .iter()
                     .position(|b| (0x40..=0x7e).contains(b))
                     .map_or(rest.len(), |p| p + 3);
-                let k = match &rest[2..end] {
-                    b"27u" => Some(K::Esc),
-                    b"13u" => Some(K::Enter),
-                    b"127u" => Some(K::Back),
-                    b"99;5u" => Some(K::Esc),
-                    // any other key the kitty keyboard reports with no modifier but shift: its character
-                    p => std::str::from_utf8(p)
-                        .ok()
-                        .and_then(|p| p.strip_suffix('u'))
-                        .map(|p| p.split_once(';').map_or((p, "1"), |(c, m)| (c, m)))
-                        .filter(|(_, m)| matches!(*m, "1" | "2"))
-                        .and_then(|(c, _)| c.split(':').next_back()?.parse::<u8>().ok())
-                        .filter(u8::is_ascii_graphic)
-                        .map(K::Char),
-                };
+                let k = std::str::from_utf8(&rest[2..end])
+                    .ok()
+                    .and_then(|p| p.strip_suffix('u'))
+                    .and_then(kitty);
                 (k, end)
             }
             [0x1b, b'O', _, ..] => (None, 3),
@@ -282,8 +310,10 @@ pub struct Menu {
     line: String,
     /// the item `x` was pressed on, to be pressed again to close it
     ending: Option<usize>,
-    /// the new name typed so far for the chosen item, after `r`
-    typing: Option<String>,
+    /// after `r`: the session being renamed, and the name typed so far, kept until Enter or Esc whatever the list
+    typing: Option<(String, Key, String)>,
+    /// the session renamed last, under its new name, to be chosen again when the list has it
+    follow: Option<(String, Key)>,
 }
 
 impl Menu {
@@ -297,23 +327,21 @@ impl Menu {
 
     /// the sessions come: the one this client is on is chosen, or the one chosen before when it is still there
     pub fn fill(&mut self, items: Vec<Item>) {
+        let find = |(n, k): &(String, Key)| items.iter().position(|i| &i.name == n && &i.key == k);
+        let followed = self.follow.as_ref().and_then(find);
+        if followed.is_some() {
+            self.follow = None;
+        }
         let was = self.items.get(self.at).map(|i| (i.name.clone(), i.key));
-        self.at = was
-            .as_ref()
-            .and_then(|(n, k)| items.iter().position(|i| &i.name == n && &i.key == k))
+        let kept = was.as_ref().and_then(find);
+        self.at = followed
+            .or(kept)
             .or_else(|| items.iter().position(|i| i.here))
             .unwrap_or(0);
-        let kept = was.is_some_and(|(n, k)| {
-            items
-                .get(self.at)
-                .is_some_and(|i| i.name == n && i.key == k)
-        });
-        if kept {
-            self.ending = self.ending.map(|_| self.at);
-        } else {
-            self.ending = None;
-            self.typing = None;
-        }
+        self.ending = match kept {
+            Some(at) if followed.is_none() => self.ending.map(|_| at),
+            _ => None,
+        };
         self.items = items;
         self.loading = false;
     }
@@ -340,10 +368,15 @@ impl Menu {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Choice> {
         let mut out = Vec::new();
         for k in keys(bytes) {
-            if let Some(name) = &mut self.typing {
+            if let Some((of, key, name)) = &mut self.typing {
                 match k {
                     K::Enter if !name.is_empty() => {
-                        out.push(Choice::Rename(self.at, std::mem::take(name)));
+                        self.follow = Some((name.clone(), *key));
+                        out.push(Choice::Rename {
+                            name: std::mem::take(of),
+                            key: *key,
+                            to: std::mem::take(name),
+                        });
                         self.typing = None;
                     }
                     K::Enter | K::Esc => self.typing = None,
@@ -368,7 +401,8 @@ impl Menu {
                 K::Char(b'n') if has => out.push(Choice::New(self.at)),
                 K::Char(b'r') if has => {
                     self.line.clear();
-                    self.typing = Some(String::new());
+                    let i = &self.items[self.at];
+                    self.typing = Some((i.name.clone(), i.key, String::new()));
                 }
                 K::Char(b'x') if has && ending == Some(self.at) => {
                     self.line.clear();
@@ -409,9 +443,9 @@ impl Menu {
             ]
         };
         let foot = wrapped(pairs, width);
-        let line = match (&self.typing, self.items.get(self.at)) {
-            (Some(name), Some(i)) => Some(format!("rename {} to: {name}_", i.name)),
-            _ => (!self.line.is_empty()).then(|| self.line.clone()),
+        let line = match &self.typing {
+            Some((of, _, name)) => Some(format!("rename {of} to: {name}_")),
+            None => (!self.line.is_empty()).then(|| self.line.clone()),
         };
         let fixed = 1 + 1 + usize::from(line.is_some()) + foot.len();
         let room = height.saturating_sub(fixed).max(1);
@@ -588,6 +622,14 @@ mod tests {
         );
     }
 
+    fn renamed(name: &str, to: &str) -> Choice {
+        Choice::Rename {
+            name: name.into(),
+            key: [1; 32],
+            to: to.into(),
+        }
+    }
+
     #[test]
     fn r_takes_a_new_name_until_enter_and_esc_lets_it_go() {
         let mut m = menu(&["kugel", "ramen"], 0);
@@ -602,7 +644,7 @@ mod tests {
             rows.iter()
                 .any(|r| r.contains("<enter> rename │ <esc> cancel"))
         );
-        assert_eq!(m.feed(b"\r"), [Choice::Rename(1, "okaq".into())]);
+        assert_eq!(m.feed(b"\r"), [renamed("ramen", "okaq")]);
         assert!(!m.typing());
         assert_eq!(m.feed(b"r"), []);
         assert_eq!(m.feed(b"\x1b"), []);
@@ -612,24 +654,58 @@ mod tests {
             "esc leaves the name, not the box"
         );
         assert_eq!(m.feed(b"r\r"), [], "enter on no name is nothing");
+    }
+
+    #[test]
+    fn the_kitty_keyboards_keys_are_typed_as_their_characters_shift_included() {
+        let mut m = menu(&["kugel"], 0);
+        m.feed(b"r");
+        // o; shift-k with and without its shifted key; a press and a repeat; a release; ctrl-a; backspace
+        m.feed(
+            b"\x1b[111u\x1b[107:75:107;2u\x1b[114;2u\x1b[97;1:1u\x1b[98;1:2u\x1b[99;1:3u\x1b[97;5u",
+        );
+        m.feed(b"\x1b[120u\x1b[127u");
+        assert_eq!(m.feed(b"\x1b[13u"), [renamed("kugel", "oKRab")]);
+        m.feed(b"r");
+        assert_eq!(m.feed(b"\x1b[27;1:1u"), [], "escape lets the name go");
+        assert!(!m.typing());
         assert_eq!(
-            m.feed(b"r\x1b[111u\x1b[75;2u\x1b[127u\x1b[107u\r"),
-            [Choice::Rename(1, "ok".into())]
+            m.feed(b"\x1b[99;5u"),
+            [Choice::Close],
+            "ctrl-c closes the box"
         );
     }
 
     #[test]
-    fn a_refill_keeps_a_name_being_typed_and_a_pending_x_on_the_same_session() {
+    fn a_name_being_typed_outlives_a_list_without_its_session() {
         let mut m = menu(&["kugel", "ramen"], 0);
-        m.feed(b"rok");
+        m.feed(b"jrok");
+        m.fill(vec![item("kugel", true)]);
+        assert!(m.typing(), "ramen's host missed a listing");
+        let rows = shown(24, 80, &m.paint(24, 80));
+        assert!(rows.iter().any(|r| r.contains("rename ramen to: ok_")));
+        assert_eq!(m.feed(b"dx\r"), [renamed("ramen", "okdx")]);
+    }
+
+    #[test]
+    fn a_renamed_session_stays_chosen_under_its_new_name() {
+        let mut m = menu(&["kugel", "ramen"], 0);
+        m.feed(b"jrbisque\r");
         m.fill(vec![item("kugel", true), item("ramen", false)]);
-        assert_eq!(m.feed(b"\r"), [Choice::Rename(0, "ok".into())]);
+        m.fill(vec![item("bisque", false), item("kugel", true)]);
+        assert_eq!(m.chosen(), 0);
+        assert_eq!(m.item(0).unwrap().name, "bisque");
+    }
+
+    #[test]
+    fn a_refill_keeps_a_pending_x_on_the_same_session_and_drops_it_when_gone() {
+        let mut m = menu(&["kugel", "ramen"], 0);
         m.feed(b"x");
         m.fill(vec![item("taco", false), item("kugel", true)]);
         assert_eq!(m.feed(b"x"), [Choice::End(1)]);
-        m.feed(b"r");
+        m.feed(b"x");
         m.fill(vec![item("taco", false)]);
-        assert!(!m.typing(), "its session is gone");
+        assert_eq!(m.feed(b"x"), [], "a first x again, on taco");
     }
 
     #[test]
