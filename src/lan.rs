@@ -15,6 +15,11 @@ use crate::msg::Key;
 /// the mDNS service name: `_delish._udp.local`
 const SERVICE: &str = "delish";
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// how often the hosts on a network, between them, ask who is there: no more talkative than other cluster tools' own
+/// heartbeats. swarm-discovery's `new_interactive` asks every 0.7 seconds
+const CADENCE: Duration = Duration::from_secs(5);
+/// the answers a second the hosts on a network aim for, between them
+const RESPONSE_RATE: f32 = 1.0;
 
 /// what was heard: a host's key and the addresses it advertised, or that it went away (no addresses)
 pub type Found = Arc<dyn Fn(Key, Vec<SocketAddr>) + Send + Sync>;
@@ -52,7 +57,9 @@ fn spawn(
     let mine = iroh::PublicKey::from_bytes(me)
         .map_err(|e| e.to_string())?
         .to_z32();
-    Discoverer::new_interactive(SERVICE.into(), mine.clone())
+    Discoverer::new(SERVICE.into(), mine.clone())
+        .with_cadence(CADENCE)
+        .with_response_rate(RESPONSE_RATE)
         .with_addrs(port, on.iter().map(|a| IpAddr::V4(*a)))
         .with_multicast_interfaces_v4(on.iter().copied().collect())
         .with_ip_class(IpClass::V4Only)
@@ -86,4 +93,15 @@ fn interfaces() -> BTreeSet<Ipv4Addr> {
         .flat_map(|i| i.ipv4.into_iter().map(|n| n.addr()))
         .filter(|a| !a.is_loopback() && !a.is_link_local())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // swarm-discovery's rate limiting works only when the cadence in seconds times the response rate is over 1
+    #[test]
+    fn cadence_and_response_rate_suit_the_rate_limiting() {
+        assert!(CADENCE.as_secs_f32() * RESPONSE_RATE > 1.0);
+    }
 }

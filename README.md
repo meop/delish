@@ -273,7 +273,8 @@ Two things find hosts, for two kinds of node, and they work together:
 - mDNS finds the hosts on this node's network: each `delishd` announces its key and addresses on UDP 5353 and listens
   for the others', on every network interface it has, and dials the hosts it finds. A host on two networks (metal, on
   the LAN and its guests' network) finds the hosts on both. It never reaches across a router or a NAT. The machines at
-  home need nothing else.
+  home need nothing else. The hosts on a network, between them, ask who is there about every 5 seconds: one that starts
+  is found within about 6, and one that goes quiet is forgotten after about 15, which ends no connection already up.
 - An anchor's address, on a line in `hosts`, lets a node that is off that network reach one host that is on it: a laptop
   on a WireGuard VPN back to the home LAN, or a host on a routed network. The `delishd` dials the anchor at that
   address, as it dials any host.
