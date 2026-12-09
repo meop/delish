@@ -526,7 +526,8 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     let g = Graph::new("nesting", &["a", "b"]);
     g.trust_both("a", "b");
     // the outer session runs on b, its command the delish client of b's own delishd opening the inner session on a
-    let inner = "stty -echo; seq 1 60; echo INNER-END; read x";
+    // the Enter before the escape reaches the inner program too: one it ends would race the close
+    let inner = "stty -echo; seq 1 60; echo INNER-END; cat > /dev/null";
     let home = g.home("b");
     let command = format!(
         "env HOME={} DELISH_SOCKET={} {} open inner@a '{inner}'",
