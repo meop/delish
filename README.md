@@ -121,12 +121,13 @@ angle brackets, bold in amber, with `│` between one and the next, as zellij dr
 bold. The pane is drawn with ratatui, over the session's own frame.
 
 Ctrl+``needs a terminal with the kitty keyboard protocol, which tells it apart from Ctrl+Space: ghostty, Windows
-Terminal, Konsole, Kwi, kitty, foot, WezTerm. delish keeps the terminal in the protocol's first mode while a session is
-drawn, and turns the keys back into what a terminal without it sends for each program that did not ask for it. On a
-terminal without it (Ptyxis, GNOME Console and gnome-terminal, which are VTE's), a client says so once, on the bottom
-rows until a key is typed, and the session works but for the pane:``delish detach <name>`, from another shell, or
-closing the terminal leaves it running. A client whose standard input is not a terminal, or whose session is not drawn,
-has no pane. The end of a terminal's input detaches.
+Terminal, Konsole, Kwi, kitty, foot, WezTerm. delish keeps the terminal in the protocol's first mode, with alternate
+keys, while a session is drawn, and makes each program's keys fit what it asked: what a terminal without the protocol
+sends for one that did not ask for it, and no alternate keys for one that did not ask for them. On a terminal without it
+(Ptyxis, GNOME Console and gnome-terminal, which are VTE's), a client says so once, on the bottom rows until a key is
+typed, and the session works but for the pane:``delish detach <name>`, from another shell, or closing the terminal
+leaves it running. A client whose standard input is not a terminal, or whose session is not drawn, has no pane. The end
+of a terminal's input detaches.
 
 ### How a client ends
 

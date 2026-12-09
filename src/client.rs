@@ -35,8 +35,6 @@ const PENDING: usize = 1 << 20;
 /// the longest a request waits for a server's hello: one that is there says it at once
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 
-const CTRL_C: u8 = 3;
-
 /// the code of a client whose session was closed
 const CLOSED: i32 = 129;
 
@@ -590,6 +588,9 @@ pub enum Step {
     Stderr(Vec<u8>),
     /// a line for the user, on stderr
     Say(String),
+    /// a line for the user as the session goes on: over a drawn session, so as not to write into its screen, else on
+    /// stderr
+    Tell(String),
     /// the session has this much of the input
     Acked(u64),
     /// the stream is lost: resume
@@ -662,7 +663,7 @@ impl Incoming {
             Msg::Renamed { name } => {
                 let say = format!("this session is now {name}");
                 self.name = name;
-                vec![Step::Say(say)]
+                vec![Step::Tell(say)]
             }
             Msg::Lost { .. } => vec![Step::Lost],
             Msg::Error(why) => vec![Step::Say(format!("delish: {why}")), Step::Done(255)],
@@ -1208,6 +1209,17 @@ impl Live {
                     self.say(&s);
                     Ok(())
                 }
+                Step::Tell(s) => {
+                    if !self.drawn() {
+                        self.say(&s);
+                    } else if let Overlay::Menu(m) = &mut self.overlay {
+                        m.say(s);
+                        self.paint();
+                    } else {
+                        self.show(Overlay::Note(vec![vec![Piece::Text(s)]]));
+                    }
+                    Ok(())
+                }
                 Step::Acked(n) => {
                     self.out.acked(n);
                     Ok(())
@@ -1235,7 +1247,7 @@ impl Live {
             }
             return self.menu_keys(&typed);
         }
-        if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
+        if self.raw.is_some() && self.down.is_some() && keyboard::ctrl_c(bytes) {
             return Some(self.detach());
         }
         if !self.drawn() {
@@ -1888,7 +1900,7 @@ mod tests {
         };
         assert_eq!(
             i.handle(renamed, now),
-            vec![Step::Say("this session is now gumbo-2".into())]
+            vec![Step::Tell("this session is now gumbo-2".into())]
         );
         assert_eq!(i.name(), "gumbo-2");
         let closed = Msg::Closed { by: "metal".into() };

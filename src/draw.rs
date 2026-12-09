@@ -202,6 +202,19 @@ impl Screen {
         self.term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES)
     }
 
+    /// what the program asked of the kitty keyboard, which its keys are made to fit
+    pub fn asked(&self) -> crate::keyboard::Asked {
+        use crate::keyboard::Asked;
+        let mode = self.term.mode();
+        if !mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+            Asked::Nothing
+        } else if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+            Asked::Alternates
+        } else {
+            Asked::Kitty
+        }
+    }
+
     /// whether the program is on its alternate screen
     pub fn alternate(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -441,7 +454,7 @@ pub fn frame(screen: &mut Screen, back: usize, selection: Option<&Selection>) ->
     ]
     .iter()
     .filter(|(m, _)| mode.contains(*m))
-    .fold(1, |a, (_, bit)| a | bit);
+    .fold(1 | 4, |a, (_, bit)| a | bit);
     let shape = match (style.shape, style.blinking) {
         (CursorShape::Hidden, _) => 0,
         (CursorShape::Block | CursorShape::HollowBlock, true) => 1,
@@ -1052,18 +1065,25 @@ mod tests {
     }
 
     #[test]
-    fn the_kitty_keyboard_flags_the_program_enabled_come_out_as_modes_always_disambiguating() {
+    fn the_kitty_keyboard_flags_the_program_enabled_come_out_as_modes_always_disambiguating_with_alternates()
+     {
+        use crate::keyboard::Asked;
         let mut s = Screen::new(3, 20);
-        assert!(drawn(&mut s).contains("\x1b[=1;1u"), "for the pane's key");
-        assert!(!s.kitty_keys());
+        assert!(
+            drawn(&mut s).contains("\x1b[=5;1u"),
+            "for the pane's key and shifted keys"
+        );
+        assert_eq!(s.asked(), Asked::Nothing);
         s.feed(b"\x1b[>1u");
-        assert!(drawn(&mut s).contains("\x1b[=1;1u"));
-        assert!(s.kitty_keys());
+        assert!(drawn(&mut s).contains("\x1b[=5;1u"));
+        assert_eq!(s.asked(), Asked::Kitty);
         s.feed(b"\x1b[>8u");
-        assert!(drawn(&mut s).contains("\x1b[=9;1u"));
-        s.feed(b"\x1b[<2u");
-        assert!(drawn(&mut s).contains("\x1b[=1;1u"));
-        assert!(!s.kitty_keys());
+        assert!(drawn(&mut s).contains("\x1b[=13;1u"));
+        s.feed(b"\x1b[>5u");
+        assert_eq!(s.asked(), Asked::Alternates);
+        s.feed(b"\x1b[<3u");
+        assert!(drawn(&mut s).contains("\x1b[=5;1u"));
+        assert_eq!(s.asked(), Asked::Nothing);
     }
 
     #[test]

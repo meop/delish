@@ -62,9 +62,25 @@ fn csi_len(bytes: &[u8]) -> Option<usize> {
         .map(|p| p + 3)
 }
 
-/// whether `bytes` is a CSI cut short: `ESC [` and parameters, its final byte still to come
+/// whether `bytes` is a kitty key or a terminal's answer cut short: `ESC [`, a digit or `?`, then digits, `;` and `:`,
+/// its final byte still to come. Anything shorter, such as a typed `ESC [` (Alt+[), is not held for the next key
 fn csi_cut(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x1b[") && bytes[2..].iter().all(|b| (0x20..=0x3f).contains(b))
+    bytes.len() > 2
+        && bytes.starts_with(b"\x1b[")
+        && (bytes[2].is_ascii_digit() || bytes[2] == b'?')
+        && bytes[3..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b';' || *b == b':')
+}
+
+/// whether Ctrl-C was typed, as a terminal without the kitty keyboard sends it or as one with it does
+pub fn ctrl_c(bytes: &[u8]) -> bool {
+    bytes.contains(&3)
+        || (0..bytes.len()).any(|i| {
+            csi_len(&bytes[i..])
+                .and_then(|n| kitty_csi(&bytes[i..i + n]))
+                .is_some_and(|k| k.code == 99 && k.mods == CTRL && !k.released())
+        })
 }
 
 /// the kitty key a whole CSI is, if it is one
@@ -130,7 +146,7 @@ pub fn pane_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Got> {
             i += n;
             continue;
         }
-        if rest.len() >= 2 && csi_cut(rest) {
+        if csi_cut(rest) {
             *held = rest.to_vec();
             break;
         }
@@ -141,8 +157,21 @@ pub fn pane_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Got> {
     out
 }
 
-/// what a program that did not ask for the kitty keyboard gets for its keys: each kitty key as the bytes a terminal
-/// sends without it, a key let go as nothing, and the rest as it is. A paste is passed as it is
+/// what a program asked of the kitty keyboard, which its keys are made to fit: the terminal is kept in its first mode
+/// with alternate keys (flags 1 and 4), whatever the program asked
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// nothing: its keys are a terminal's own
+    Nothing,
+    /// the kitty keyboard without alternate keys: a key's shifted and base keys are taken out
+    Kitty,
+    /// alternate keys too, or a session with no screen: its keys go as they come
+    Alternates,
+}
+
+/// a program's keys made to fit what it asked (`Asked`): each kitty key as the bytes a terminal sends without the
+/// protocol, a key let go as nothing, or the key without its alternates, and the rest as it is. A paste is passed as it
+/// is
 #[derive(Debug, Default)]
 pub struct Legacy {
     held: Vec<u8>,
@@ -153,7 +182,7 @@ const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 impl Legacy {
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    pub fn feed(&mut self, bytes: &[u8], asked: Asked) -> Vec<u8> {
         let mut all = std::mem::take(&mut self.held);
         all.extend_from_slice(bytes);
         let mut out = Vec::with_capacity(all.len());
@@ -167,14 +196,17 @@ impl Legacy {
                 } else if csi == PASTE_END {
                     self.pasting = false;
                 }
-                match kitty_csi(csi).filter(|_| !self.pasting) {
-                    Some(k) => out.extend(legacy(&k).unwrap_or_else(|| csi.to_vec())),
-                    None => out.extend_from_slice(csi),
+                match (kitty_csi(csi).filter(|_| !self.pasting), asked) {
+                    (Some(k), Asked::Nothing) => {
+                        out.extend(legacy(&k).unwrap_or_else(|| csi.to_vec()))
+                    }
+                    (Some(_), Asked::Kitty) => out.extend(without_alternates(csi)),
+                    _ => out.extend_from_slice(csi),
                 }
                 i += n;
                 continue;
             }
-            if rest.len() >= 2 && csi_cut(rest) {
+            if csi_cut(rest) {
                 self.held = rest.to_vec();
                 break;
             }
@@ -183,6 +215,20 @@ impl Legacy {
         }
         out
     }
+}
+
+/// a kitty key's CSI without the shifted and base keys after its code
+fn without_alternates(csi: &[u8]) -> Vec<u8> {
+    let params = &csi[2..csi.len() - 1];
+    let first = params
+        .iter()
+        .position(|&b| b == b';')
+        .unwrap_or(params.len());
+    let code = params[..first]
+        .split(|&b| b == b':')
+        .next()
+        .unwrap_or_default();
+    [b"\x1b[", code, &params[first..], b"u"].concat()
 }
 
 /// the bytes a terminal without the kitty keyboard sends for a key; none for one let go or one it has no bytes for
@@ -208,6 +254,17 @@ fn legacy(k: &Kitty) -> Option<Vec<u8>> {
         }
         // keys a legacy terminal has no bytes for (the keypad's own, media keys, modifiers alone)
         57344.. => return Some(Vec::new()),
+        // a character past ASCII, as its UTF-8; with Ctrl held there are no bytes for it
+        c @ 128.. => {
+            let c = match k.shifted {
+                Some(s) if shift => s,
+                _ => c,
+            };
+            if ctrl {
+                return Some(Vec::new());
+            }
+            char::from_u32(c)?.to_string().into_bytes()
+        }
         _ => return None,
     };
     Some(if alt {
@@ -238,7 +295,7 @@ mod tests {
     use super::*;
 
     fn legacy_of(bytes: &[u8]) -> Vec<u8> {
-        Legacy::default().feed(bytes)
+        Legacy::default().feed(bytes, Asked::Nothing)
     }
 
     #[test]
@@ -308,8 +365,8 @@ mod tests {
         assert_eq!(pane_keys(&mut held, b"5u"), [Got::Pane]);
         assert_eq!(pane_keys(&mut held, b"\x1b"), [Got::Keys(b"\x1b".to_vec())]);
         let mut l = Legacy::default();
-        assert_eq!(l.feed(b"\x1b[97;"), b"");
-        assert_eq!(l.feed(b"5u"), [1]);
+        assert_eq!(l.feed(b"\x1b[97;", Asked::Nothing), b"");
+        assert_eq!(l.feed(b"5u", Asked::Nothing), [1]);
     }
 
     #[test]
@@ -332,6 +389,10 @@ mod tests {
             (b"\x1b[97;1:3u", b""),
             (b"\x1b[97;9u", b""),
             (b"\x1b[57399u", b""),
+            (b"\x1b[46:62;4u", b"\x1b>"),
+            (b"\x1b[233;3u", "\x1bé".as_bytes()),
+            (b"\x1b[233:201;4u", "\x1bÉ".as_bytes()),
+            (b"\x1b[233;5u", b""),
         ] {
             assert_eq!(legacy_of(kitty), bytes, "{kitty:?}");
         }
@@ -345,5 +406,44 @@ mod tests {
         );
         let paste = b"\x1b[200~\x1b[97;5u\x1b[201~\x1b[97;5u";
         assert_eq!(legacy_of(paste), b"\x1b[200~\x1b[97;5u\x1b[201~\x01");
+    }
+
+    #[test]
+    fn a_program_that_asked_for_kitty_keys_without_alternates_gets_none_and_one_that_asked_gets_them()
+     {
+        let keys = b"\x1b[46:62;4u\x1b[97:65:97;2:1u\x1b[97u\x1b[A";
+        assert_eq!(
+            Legacy::default().feed(keys, Asked::Kitty),
+            b"\x1b[46;4u\x1b[97;2:1u\x1b[97u\x1b[A"
+        );
+        assert_eq!(Legacy::default().feed(keys, Asked::Alternates), keys);
+    }
+
+    #[test]
+    fn a_typed_escape_bracket_is_not_held_for_the_next_key() {
+        let mut held = Vec::new();
+        assert_eq!(
+            pane_keys(&mut held, b"\x1b["),
+            [Got::Keys(b"\x1b[".to_vec())]
+        );
+        assert_eq!(pane_keys(&mut held, b"A"), [Got::Keys(b"A".to_vec())]);
+        let mut l = Legacy::default();
+        assert_eq!(l.feed(b"\x1b[", Asked::Nothing), b"\x1b[");
+        assert_eq!(l.feed(b"A", Asked::Nothing), b"A");
+    }
+
+    #[test]
+    fn ctrl_c_is_found_whichever_way_the_terminal_sends_it() {
+        for typed in [
+            &b"\x03"[..],
+            b"a\x1b[99;5u",
+            b"\x1b[99;5:1u",
+            b"\x1b[99;133u",
+        ] {
+            assert!(ctrl_c(typed), "{typed:?}");
+        }
+        for typed in [&b"c"[..], b"\x1b[99;5:3u", b"\x1b[99;3u", b"\x1b[99u"] {
+            assert!(!ctrl_c(typed), "{typed:?}");
+        }
     }
 }

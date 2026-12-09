@@ -574,12 +574,11 @@ impl Shared {
             typed.at += fresh.len() as u64;
             let (bytes, pages) = {
                 let s = self.state.lock().unwrap();
-                let legacy = s.screen.as_ref().is_some_and(|screen| !screen.kitty_keys());
-                let fresh = if legacy {
-                    typed.legacy.feed(fresh)
-                } else {
-                    fresh.to_vec()
-                };
+                let asked = s
+                    .screen
+                    .as_ref()
+                    .map_or(crate::keyboard::Asked::Alternates, |screen| screen.asked());
+                let fresh = typed.legacy.feed(fresh, asked);
                 keys(&mut typed.held, &fresh, self.pages_are_ours(&s))
             };
             if typing(&bytes) {
