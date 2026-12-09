@@ -213,29 +213,30 @@ fn unexpected(m: &Msg) -> i32 {
 
 /// a session's terminal taken for it; `pane`, whether Ctrl+` opens delish's pane over it
 fn open(request: Msg, pane: bool) -> i32 {
-    let (tx, rx) = mpsc::channel();
-    let pending = Arc::new(AtomicUsize::new(0));
-    spawn_keys(tx.clone(), pending.clone());
-    let mut typed = Vec::new();
-    // raw for the answers alone, so that what the request prints, an error say, is printed as a line
+    let mut keyboard = Keyboard {
+        pane,
+        keys: None,
+        typed: Vec::new(),
+    };
+    // raw for the answers alone, so that what the request prints, an error say, is printed as a line. The keys are read
+    // from here on: raw first, as a console read already waiting keeps the mode it began in
     if pane
         && term::stdout_is_tty()
         && let Some(raw) = term::Raw::enter()
     {
-        let kitty = kitty_keyboard(&rx, &pending);
+        let (tx, rx) = mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        spawn_keys(tx.clone(), pending.clone());
+        let answer = kitty_keyboard(&rx, &pending);
         drop(raw);
-        match kitty {
-            Some(keys) => typed = keys,
-            None => return fail(NEEDS_KITTY),
+        match answer {
+            Answer::Kitty(typed) => keyboard.typed = typed,
+            Answer::Lacks => return fail(NEEDS_KITTY),
+            Answer::Silent => return fail(SILENT),
+            Answer::Gone => return fail("the terminal's input ended"),
         }
+        keyboard.keys = Some((tx, rx, pending));
     }
-    let keyboard = Keyboard {
-        pane,
-        tx,
-        rx,
-        pending,
-        typed,
-    };
     let (stream, first) = match ask(&request) {
         Ok(a) => a,
         Err(code) => return code,
@@ -259,44 +260,66 @@ fn open(request: Msg, pane: bool) -> i32 {
 pub const NEEDS_KITTY: &str =
     "a session on a terminal needs the kitty keyboard protocol, which this terminal lacks";
 
-/// how long a terminal has to answer whether it has the kitty keyboard
-const KITTY_WAIT: Duration = Duration::from_secs(2);
+/// what is said when the terminal does not answer whether it has the kitty keyboard in time
+const SILENT: &str = "the terminal did not say whether it has the kitty keyboard protocol, which a session on it needs";
 
-/// what a session's client has of its keyboard before the session: the keys, read on their own thread since before
-/// the terminal was asked about the kitty keyboard, with those typed while it answered
+/// how long a terminal has to answer whether it has the kitty keyboard, a slow link's included
+const KITTY_WAIT: Duration = Duration::from_secs(5);
+
+/// what a terminal answered about the kitty keyboard
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    /// it has it; the keys typed while it answered
+    Kitty(Vec<u8>),
+    Lacks,
+    /// no answer in time
+    Silent,
+    /// the keys ended before it
+    Gone,
+}
+
+/// what a session's client has of its keyboard before the session: when the terminal was asked about the kitty
+/// keyboard, the keys, read on their own thread since, with those typed while it answered
 struct Keyboard {
     /// whether Ctrl+` opens the pane
     pane: bool,
-    tx: Sender<Event>,
-    rx: Receiver<Event>,
-    pending: Arc<AtomicUsize>,
+    keys: Option<(Sender<Event>, Receiver<Event>, Arc<AtomicUsize>)>,
     typed: Vec<u8>,
 }
 
 /// whether the terminal has the kitty keyboard: it is asked, and its answer read from the keys, ended by the device
-/// attributes every terminal gives. The keys typed meanwhile, when it has it; none when it has not or does not answer
-fn kitty_keyboard(rx: &Receiver<Event>, pending: &AtomicUsize) -> Option<Vec<u8>> {
-    write_all(&mut io::stdout().lock(), keyboard::ASK).ok()?;
-    let until = Instant::now() + KITTY_WAIT;
-    let (mut held, mut typed, mut kitty) = (Vec::new(), Vec::new(), false);
-    loop {
-        let Ok(Event::Keys(bytes)) =
-            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
-        else {
-            return None;
+/// attributes every terminal gives. The keys typed meanwhile, before the answer or after it, go to the session
+fn kitty_keyboard(rx: &Receiver<Event>, pending: &AtomicUsize) -> Answer {
+    if write_all(&mut io::stdout().lock(), keyboard::ASK).is_err() {
+        return Answer::Gone;
+    }
+    kitty_answer(rx, pending, Instant::now() + KITTY_WAIT)
+}
+
+/// the terminal's answer about the kitty keyboard, read from the keys until `until`
+fn kitty_answer(rx: &Receiver<Event>, pending: &AtomicUsize, until: Instant) -> Answer {
+    let (mut held, mut typed, mut kitty, mut answered) = (Vec::new(), Vec::new(), false, false);
+    while !answered {
+        let bytes = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Event::Keys(bytes)) => bytes,
+            Ok(_) => return Answer::Gone,
+            Err(_) => return Answer::Silent,
         };
         pending.fetch_sub(bytes.len(), Ordering::Relaxed);
         for got in keyboard::pane_keys(&mut held, &bytes) {
             match got {
-                Got::Kitty(_) => kitty = true,
-                Got::Device(_) => {
-                    typed.extend(held);
-                    return kitty.then_some(typed);
-                }
-                Got::Keys(k) => typed.extend(k),
+                Got::Kitty(_) if !answered => kitty = true,
+                Got::Device(_) if !answered => answered = true,
                 Got::Pane => typed.extend_from_slice(keyboard::PANE),
+                Got::Keys(k) | Got::Kitty(k) | Got::Device(k) => typed.extend(k),
             }
         }
+    }
+    typed.extend(held);
+    if kitty {
+        Answer::Kitty(typed)
+    } else {
+        Answer::Lacks
     }
 }
 
@@ -1023,18 +1046,19 @@ fn session(
     keyboard: Keyboard,
 ) -> i32 {
     let tty = term::is_tty();
-    let Keyboard {
-        pane,
-        tx,
-        rx,
-        pending,
-        typed,
-    } = keyboard;
+    let Keyboard { pane, keys, typed } = keyboard;
     let raw = if tty {
         term::Raw::enter().map(|r| Taken::new(r, !pipes && term::stdout_is_tty()))
     } else {
         None
     };
+    // the keys are read once raw, unless they have been since the terminal was asked
+    let (tx, rx, pending) = keys.unwrap_or_else(|| {
+        let (tx, rx) = mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        spawn_keys(tx.clone(), pending.clone());
+        (tx, rx, pending)
+    });
     let size = term::size().unwrap_or(FALLBACK);
     let mut live = Live {
         sid,
@@ -2197,6 +2221,35 @@ acrylic  not reachable: no route
         assert_eq!(format_route("felt", &hops), "metal  3 ms\nfelt  12 ms\n");
         assert_eq!(format_route("metal", &hops[..1]), "metal  3 ms  direct\n");
         assert_eq!(format_route("x", &[]), "x is this machine\n");
+    }
+
+    #[test]
+    fn the_kitty_answer_keeps_the_keys_typed_around_it_and_says_why_it_failed() {
+        let ask = |reads: &[&[u8]], end: bool| {
+            let (tx, rx) = mpsc::channel();
+            let pending = AtomicUsize::new(reads.iter().map(|r| r.len()).sum());
+            for r in reads {
+                tx.send(Event::Keys(r.to_vec())).unwrap();
+            }
+            if end {
+                tx.send(Event::KeysEnd).unwrap();
+            }
+            let got = kitty_answer(&rx, &pending, Instant::now() + Duration::from_millis(50));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            got
+        };
+        assert_eq!(
+            ask(&[b"a\x1b[?0u\x1b[?62;22cls\r"], false),
+            Answer::Kitty(b"als\r".to_vec())
+        );
+        assert_eq!(
+            ask(&[b"\x1b[?1u", b"\x1b[?62", b"c\x1b[96;5u\x1b[1"], false),
+            Answer::Kitty(b"\x1b[96;5u\x1b[1".to_vec()),
+            "split anywhere, Ctrl+` and a key cut short kept"
+        );
+        assert_eq!(ask(&[b"x\x1b[?62;22c"], false), Answer::Lacks);
+        assert_eq!(ask(&[b"\x1b[?0u"], false), Answer::Silent);
+        assert_eq!(ask(&[b"x"], true), Answer::Gone);
     }
 
     #[test]

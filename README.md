@@ -121,11 +121,12 @@ angle brackets, bold in amber, with `│` between one and the next, as zellij dr
 bold. The pane is drawn with ratatui, over the session's own frame.
 
 A session drawn on a terminal needs the kitty keyboard protocol, which tells `` Ctrl+` `` apart from Ctrl+Space: a
-client asks the terminal before it opens or attaches, and refuses when it does not have it. `delish run`, `shell`, and a
-client whose standard input or output is not a terminal need nothing of it. delish keeps the terminal in the protocol's
-first mode, with alternate keys, while a session is drawn, and makes each program's keys fit what it asked: what a
-terminal without the protocol sends for one that did not ask for it, and no alternate keys for one that did not ask for
-them. The end of a terminal's input detaches.
+client on a terminal asks it before it opens or attaches, and refuses when it does not have it or does not say within 5
+s. That is before the client knows the session, so attaching from a terminal to a session on pipes needs it too. `delish
+run`, `shell`, and a client whose standard input or output is not a terminal need nothing of it. delish keeps the
+terminal in the protocol's first mode, with alternate keys, while a session is drawn, and makes each program's keys fit
+what it asked: what a terminal without the protocol sends for one that did not ask for it, and no alternate keys for one
+that did not ask for them. The end of a terminal's input detaches.
 
 ### How a client ends
 
