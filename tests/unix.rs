@@ -434,6 +434,59 @@ fn a_name_already_taken_fails_with_255_and_says_where() {
 }
 
 #[test]
+fn rename_refuses_a_name_in_use_and_renames_to_a_free_one() {
+    let s = server("rename");
+    let mut opened: Vec<_> = ["gumbo", "okra"]
+        .iter()
+        .map(|n| {
+            delish(&s)
+                .args(["open", n, "sleep 300"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    until("both listed", 10, || {
+        let l = list(&s);
+        l.contains("gumbo") && l.contains("okra")
+    });
+    let rename = |args: &[&str]| {
+        delish(&s)
+            .arg("rename")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let taken = rename(&["gumbo", "okra"]);
+    assert_eq!(taken.status.code(), Some(1), "{}", text(&taken));
+    assert!(
+        text(&taken).contains("okra is open on rename"),
+        "{}",
+        text(&taken)
+    );
+    let missing = rename(&["bisque", "chowder"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", text(&missing));
+    let renamed = rename(&["gumbo@.", "bisque"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    assert!(
+        text(&renamed).contains("renamed gumbo to bisque"),
+        "{}",
+        text(&renamed)
+    );
+    until("bisque listed in gumbo's place", 10, || {
+        let l = list(&s);
+        l.contains("bisque") && !l.contains("gumbo")
+    });
+    for c in &mut opened {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[test]
 fn the_login_shell_runs_a_command_with_its_exact_output_and_exit_code() {
     let s = server("shell");
     let out = delish(&s)
@@ -580,5 +633,44 @@ fn the_escapes_help_stays_up_under_a_program_that_asks_for_the_mouse_and_focus_u
         !shows("typed right after Enter")
     });
     let _ = delish(&s).args(["close", "under-mouse"]).output();
+    finish(&mut client, "the client ends with its session");
+}
+
+#[test]
+fn the_sessions_box_renames_the_session_this_client_is_on() {
+    let s = server("box-rename");
+    let (mut master, slave) = terminal();
+    let screen = screen_of(&master, 30, 120);
+    let mut client = delish(&s)
+        .args(["open", "gumbo", "sleep 60"])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let shows = |what: &str| screen.lock().unwrap().screen().contents().contains(what);
+    until("the session listed", 10, || list(&s).contains("gumbo"));
+    std::thread::sleep(Duration::from_millis(500));
+    master.write_all(b"\r~").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    master.write_all(b"m").unwrap();
+    until("the box", 5, || shows("<r> rename"));
+    master.write_all(b"r").unwrap();
+    until("the name asked for", 5, || shows("rename gumbo to: _"));
+    master.write_all(b"bisque\r").unwrap();
+    until("renamed", 10, || {
+        let l = list(&s);
+        l.contains("bisque") && !l.contains("gumbo")
+    });
+    until("the box says so", 5, || shows("renamed gumbo to bisque"));
+    master.write_all(b"\x1b").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    master.write_all(b"\r~").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    master.write_all(b"s").unwrap();
+    until("the client goes on under the new name", 5, || {
+        shows("bisque on box-rename")
+    });
+    let _ = delish(&s).args(["close", "bisque"]).output();
     finish(&mut client, "the client ends with its session");
 }

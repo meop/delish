@@ -12,8 +12,8 @@ fn main() {
             println!("delish {}", delish::msg::VERSION);
             0
         }
-        Ok(Command::Help) => {
-            println!("{}", cli::USAGE);
+        Ok(Command::Help(text)) => {
+            println!("{text}");
             0
         }
         Ok(Command::Host { op, args }) => delish::manage::run(&op, &args),

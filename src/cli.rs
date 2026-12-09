@@ -1,68 +1,301 @@
-//! What `delish`'s arguments ask for.
+//! What `delish`'s arguments ask for, and its help.
 
-pub const USAGE: &str = "usage: delish <command> [arguments]
-       delish [-e <char>] <host> [command...]       open @host [command...], as ssh reads
+/// a command or a `host` op, as its help shows it
+pub struct Cmd {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    /// one line, for the list of commands and the top of its own help
+    pub short: &'static str,
+    /// each way to call it, after `delish `
+    pub usage: &'static [&'static str],
+    /// what more there is to say, under the line above its usage
+    pub long: &'static str,
+    pub flags: &'static [(&'static str, &'static str)],
+}
 
-sessions                                                         aliases
-  open    [-e <char>] [name][@host] [command...]                 o, op, new
-  attach  [-e <char>] [-d] name[@host]                           a, at, join
-          [-e <char>] [-d] name[@host] -c [@host] [command...]
-  detach  name...                                                d, de, leave
-  close   name...                                                c, kill
-          --detached [@host...]           every session with no client
-          --all [@host...]                every session
-  list    [@host...] [--json]                                    l, li, ls
+const ESCAPE_FLAG: (&str, &str) = (
+    "-e <char>",
+    "The escape character (or DELISH_ESCAPE): one ASCII character, or none",
+);
 
-this machine
-  run     [--] <command> [args...]                               ru
-  shell   [-c <command>]                                         sh
-  status                                                         st, stat
-
-hosts
-  host    <op>, list when none                                   ho
-    list                                  the hosts trusted      l, li, ls
-    add     <name> <key> [address[:port]] or changes its line    a, ad
-    remove  <name or key>                                        r, rm, rem
-    key                                   this machine's key     k
-    ping    <host>                                               pi
-    route   <host>                                               ro
-
-  -h, --help, help    this help
-  -V, --version       the version
-
--e <char> (or DELISH_ESCAPE) is the escape character, -e none for none. a host of . is this
-machine, and a host named like a command is reached as open @host";
-
-/// every command word and its aliases, as the usage lists them
-pub const COMMANDS: &[(&str, &[&str])] = &[
-    ("open", &["o", "op", "new"]),
-    ("attach", &["a", "at", "join"]),
-    ("detach", &["d", "de", "leave"]),
-    ("close", &["c", "kill"]),
-    ("list", &["l", "li", "ls"]),
-    ("run", &["ru"]),
-    ("shell", &["sh"]),
-    ("status", &["st", "stat"]),
-    ("host", &["ho"]),
-    ("help", &[]),
+/// every command, in the groups the help lists them in
+pub const GROUPS: &[(&str, &[Cmd])] = &[
+    (
+        "Sessions",
+        &[
+            Cmd {
+                name: "open",
+                aliases: &["o", "op", "new"],
+                short: "Open a session and attach to it",
+                usage: &["open [-e <char>] [name][@host] [command...]"],
+                long: "With no name it gets a dish's, with no host it is on this machine (a host of . is this
+machine too), and with no command it runs the login shell.",
+                flags: &[ESCAPE_FLAG],
+            },
+            Cmd {
+                name: "attach",
+                aliases: &["a", "at", "join"],
+                short: "Attach to a session, wherever it is",
+                usage: &[
+                    "attach [-e <char>] [-d] name[@host]",
+                    "attach [-e <char>] [-d] name[@host] -c [@host] [command...]",
+                ],
+                long: "",
+                flags: &[
+                    ("-c [@host]", "Open it there if no session has that name"),
+                    (
+                        "-d",
+                        "Detach every other client first, so the size is this one's",
+                    ),
+                    ESCAPE_FLAG,
+                ],
+            },
+            Cmd {
+                name: "detach",
+                aliases: &["d", "de", "leave"],
+                short: "Detach every client from sessions; they keep running",
+                usage: &["detach name..."],
+                long: "",
+                flags: &[],
+            },
+            Cmd {
+                name: "rename",
+                aliases: &["rn", "ren", "mv"],
+                short: "Rename a session",
+                usage: &["rename name[@host] new-name"],
+                long: "A name a session on any host has already is refused.",
+                flags: &[],
+            },
+            Cmd {
+                name: "close",
+                aliases: &["c", "kill"],
+                short: "Close sessions for every client",
+                usage: &[
+                    "close name...",
+                    "close --detached [@host...]",
+                    "close --all [@host...]",
+                ],
+                long: "",
+                flags: &[
+                    (
+                        "--detached",
+                        "Every session with no client, on every host or those given",
+                    ),
+                    ("--all", "Every session, on every host or those given"),
+                ],
+            },
+            Cmd {
+                name: "list",
+                aliases: &["l", "li", "ls"],
+                short: "List the sessions on every host",
+                usage: &["list [@host...] [--json]"],
+                long: "",
+                flags: &[("--json", "One JSON object per session")],
+            },
+        ],
+    ),
+    (
+        "This machine",
+        &[
+            Cmd {
+                name: "run",
+                aliases: &["ru"],
+                short: "Run a command on this machine, its argv as given",
+                usage: &["run [--] <command> [args...]"],
+                long: "",
+                flags: &[],
+            },
+            Cmd {
+                name: "shell",
+                aliases: &["sh"],
+                short: "Run this machine's login shell",
+                usage: &["shell [-c <command>]"],
+                long: "",
+                flags: &[("-c <command>", "Run the command in the login shell")],
+            },
+            Cmd {
+                name: "status",
+                aliases: &["st", "stat"],
+                short: "Say whether delishd is listening, and its version",
+                usage: &["status"],
+                long: "Exits 0 when delishd is this delish's version, 1 with none and 3 with another.",
+                flags: &[],
+            },
+        ],
+    ),
+    (
+        "Hosts",
+        &[Cmd {
+            name: "host",
+            aliases: &["ho"],
+            short: "List and change the hosts this one trusts",
+            usage: &["host [op]"],
+            long: "With no op it lists them.",
+            flags: &[],
+        }],
+    ),
 ];
 
-/// `host`'s ops and their aliases, as the usage lists them
-pub const HOST_OPS: &[(&str, &[&str])] = &[
-    ("list", &["l", "li", "ls"]),
-    ("add", &["a", "ad"]),
-    ("remove", &["r", "rm", "rem"]),
-    ("key", &["k"]),
-    ("ping", &["pi"]),
-    ("route", &["ro"]),
+/// `host`'s ops
+pub const HOST_OPS: &[Cmd] = &[
+    Cmd {
+        name: "list",
+        aliases: &["l", "li", "ls"],
+        short: "List the hosts this one trusts",
+        usage: &["host list"],
+        long: "",
+        flags: &[],
+    },
+    Cmd {
+        name: "add",
+        aliases: &["a", "ad"],
+        short: "Trust a host, or change its line",
+        usage: &["host add <name> <key> [address[:port]]"],
+        long: "",
+        flags: &[],
+    },
+    Cmd {
+        name: "remove",
+        aliases: &["r", "rm", "rem"],
+        short: "Stop trusting a host",
+        usage: &["host remove <name or key>"],
+        long: "",
+        flags: &[],
+    },
+    Cmd {
+        name: "key",
+        aliases: &["k"],
+        short: "Print this machine's key",
+        usage: &["host key"],
+        long: "",
+        flags: &[],
+    },
+    Cmd {
+        name: "ping",
+        aliases: &["pi"],
+        short: "Connect to a host, both keys proved, and say how fast it answers",
+        usage: &["host ping <host>"],
+        long: "",
+        flags: &[],
+    },
+    Cmd {
+        name: "route",
+        aliases: &["ro"],
+        short: "Show the path to a host, and each hop's round trip",
+        usage: &["host route <host>"],
+        long: "",
+        flags: &[],
+    },
 ];
+
+/// every command
+pub fn commands() -> impl Iterator<Item = &'static Cmd> {
+    GROUPS.iter().flat_map(|(_, cmds)| cmds.iter())
+}
+
+fn find<'a>(cmds: impl IntoIterator<Item = &'a Cmd>, word: &str) -> Option<&'a Cmd> {
+    cmds.into_iter()
+        .find(|c| c.name == word || c.aliases.contains(&word))
+}
 
 /// the command a word names, through its aliases; any other word as it is
 fn command_word(word: &str) -> &str {
-    COMMANDS
-        .iter()
-        .find(|(name, aliases)| *name == word || aliases.contains(&word))
-        .map_or(word, |(name, _)| name)
+    find(commands(), word).map_or(word, |c| c.name)
+}
+
+fn is_help_flag(word: &str) -> bool {
+    matches!(word, "-h" | "--help")
+}
+
+/// a block of two columns, the first padded to the longest
+fn table(out: &mut String, rows: &[(&str, &str)]) {
+    let w = rows.iter().map(|(a, _)| a.len()).max().unwrap_or(0);
+    table_at(out, rows, w);
+}
+
+/// a block of two columns, the first padded to `w`
+fn table_at(out: &mut String, rows: &[(&str, &str)], w: usize) {
+    for (a, b) in rows {
+        out.push_str(format!("  {a:<w$}  {b}").trim_end());
+        out.push('\n');
+    }
+}
+
+/// `delish`'s help: every command, grouped
+pub fn help() -> String {
+    let mut out = String::from(
+        "Sessions on this machine and the hosts it trusts, kept by delishd
+
+Usage:
+  delish <command> [arguments]
+  delish [-e <char>] <host> [command...]    open @host [command...], as ssh reads
+",
+    );
+    let w = commands().map(|c| c.name.len()).max().unwrap_or(0);
+    for (group, cmds) in GROUPS {
+        out.push_str(&format!("\n{group}:\n"));
+        let rows: Vec<_> = cmds.iter().map(|c| (c.name, c.short)).collect();
+        table_at(&mut out, &rows, w);
+    }
+    out.push_str("\nFlags:\n");
+    table(
+        &mut out,
+        &[
+            ESCAPE_FLAG,
+            ("-h, --help", "Help for delish"),
+            ("-V, --version", "Print delish's version"),
+        ],
+    );
+    out.push_str("\nUse \"delish <command> --help\" for more about a command.");
+    out
+}
+
+/// a command's help, or a `host` op's under `host`
+pub fn help_for(cmd: &Cmd, under_host: bool) -> String {
+    let mut out = format!("{}\n", cmd.short);
+    if !cmd.long.is_empty() {
+        out.push_str(&format!("\n{}\n", cmd.long));
+    }
+    out.push_str("\nUsage:\n");
+    for u in cmd.usage {
+        out.push_str(&format!("  delish {u}\n"));
+    }
+    out.push_str("\nAliases:\n");
+    let names: Vec<&str> = std::iter::once(cmd.name)
+        .chain(cmd.aliases.iter().copied())
+        .collect();
+    out.push_str(&format!("  {}\n", names.join(", ")));
+    if cmd.name == "host" && !under_host {
+        out.push_str("\nOps:\n");
+        table(
+            &mut out,
+            &HOST_OPS
+                .iter()
+                .map(|c| (c.name, c.short))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut flags = cmd.flags.to_vec();
+    flags.push(("-h, --help", "Help for this command"));
+    out.push_str("\nFlags:\n");
+    table(&mut out, &flags);
+    if cmd.name == "host" && !under_host {
+        out.push_str("\nUse \"delish host <op> --help\" for more about an op.");
+    }
+    out.trim_end().to_string()
+}
+
+/// the help that a line of arguments is about: a command's, a host op's, or delish's
+fn help_about(args: &[String]) -> String {
+    let Some(cmd) = args.first().and_then(|w| find(commands(), w)) else {
+        return help();
+    };
+    if cmd.name == "host"
+        && let Some(op) = args.get(1).and_then(|w| find(HOST_OPS, w))
+    {
+        return help_for(op, true);
+    }
+    help_for(cmd, false)
 }
 
 /// A host of this name is this machine.
@@ -94,6 +327,11 @@ pub enum Command {
     Detach {
         names: Vec<String>,
     },
+    Rename {
+        name: String,
+        host: Option<String>,
+        to: String,
+    },
     Close {
         names: Vec<String>,
     },
@@ -117,7 +355,8 @@ pub enum Command {
     },
     Status,
     Version,
-    Help,
+    /// the help asked for, as it prints
+    Help(String),
     Ping {
         host: String,
     },
@@ -132,19 +371,28 @@ const DEFAULT_ESCAPE: u8 = b'~';
 
 /// `args` are the arguments without the program's; `escape_env` is `DELISH_ESCAPE`.
 pub fn parse(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
-    parse_words(args, escape_env).map_err(|e| format!("delish: {e}\n{USAGE}"))
+    parse_words(args, escape_env).map_err(|e| format!("delish: {e}\n\n{}", help_about(args)))
 }
 
 fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
     let Some((first, rest)) = args.split_first() else {
-        return Ok(Command::Help);
+        return Ok(Command::Help(help()));
     };
+    if let Some(cmd) = find(commands(), first) {
+        let op_help = cmd.name == "host"
+            && rest.first().is_some_and(|op| find(HOST_OPS, op).is_some())
+            && rest.get(1).is_some_and(|w| is_help_flag(w));
+        if rest.first().is_some_and(|w| is_help_flag(w)) || op_help {
+            return Ok(Command::Help(help_about(args)));
+        }
+    }
     match command_word(first) {
         "open" => open(rest, escape_env),
         "attach" => attach(rest, escape_env),
         "detach" => Ok(Command::Detach {
             names: names("detach", rest)?,
         }),
+        "rename" => rename(rest),
         "close" => close(rest),
         "list" => list(rest),
         "run" => {
@@ -166,7 +414,19 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         },
         "status" => no_arguments("status", rest, Command::Status),
         "-V" | "--version" => no_arguments("--version", rest, Command::Version),
-        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-h" | "--help" => no_arguments(first, rest, Command::Help(help())),
+        "help" => match rest {
+            [] => Ok(Command::Help(help())),
+            [h] if is_help_flag(h) => Ok(Command::Help(help())),
+            [cmd, ..] if find(commands(), cmd).is_none() => {
+                Err(format!("no command is named {cmd}"))
+            }
+            [_, op, ..] if command_word(&rest[0]) == "host" && find(HOST_OPS, op).is_none() => {
+                Err(format!("{op:?} is not a host op"))
+            }
+            [_] | [_, _] => Ok(Command::Help(help_about(rest))),
+            _ => Err("help takes a command, and an op for host".into()),
+        },
         "host" => host(rest),
         _ => shorthand(args, escape_env),
     }
@@ -269,6 +529,24 @@ fn attach(args: &[String], escape_env: Option<&str>) -> Result<Command, String> 
     })
 }
 
+fn rename(args: &[String]) -> Result<Command, String> {
+    let [from, to] = args else {
+        return Err("rename takes a session and its new name".into());
+    };
+    let Target {
+        name: Some(name),
+        host,
+    } = target(from)?
+    else {
+        return Err("rename needs the session's name".into());
+    };
+    Ok(Command::Rename {
+        name,
+        host,
+        to: name_word(to)?,
+    })
+}
+
 fn close(args: &[String]) -> Result<Command, String> {
     let (flags, rest): (Vec<&String>, Vec<&String>) = args
         .iter()
@@ -299,10 +577,7 @@ fn host(args: &[String]) -> Result<Command, String> {
             args: vec![],
         });
     };
-    let Some((op, _)) = HOST_OPS
-        .iter()
-        .find(|(name, aliases)| name == op || aliases.contains(&op.as_str()))
-    else {
+    let Some(Cmd { name: op, .. }) = find(HOST_OPS, op) else {
         return Err(format!(
             "{op:?} is not a host op: list, add, remove, key, ping or route"
         ));
@@ -464,9 +739,107 @@ mod tests {
 
     #[test]
     fn no_arguments_and_help_flags_are_help() {
-        for line in ["", "-h", "--help", "help"] {
-            assert_eq!(ok(line), Command::Help, "{line:?}");
+        for line in ["", "-h", "--help", "help", "help -h"] {
+            assert_eq!(ok(line), Command::Help(help()), "{line:?}");
         }
+    }
+
+    fn help_of(line: &str) -> String {
+        match ok(line) {
+            Command::Help(h) => h,
+            other => panic!("{line:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_commands_help_is_asked_after_it_or_of_help_and_names_its_aliases() {
+        let h = help_of("open --help");
+        assert!(h.starts_with("Open a session and attach to it\n"), "{h}");
+        assert!(h.contains("\nAliases:\n  open, o, op, new\n"), "{h}");
+        assert!(h.contains("\nUsage:\n  delish open [-e <char>]"), "{h}");
+        for line in ["o -h", "help open", "help new"] {
+            assert_eq!(help_of(line), h, "{line:?}");
+        }
+        let op = help_of("host rm --help");
+        assert!(op.contains("\nAliases:\n  remove, r, rm, rem\n"), "{op}");
+        assert_eq!(help_of("help host remove"), op);
+        assert!(help_of("host -h").contains("\nOps:\n  list "));
+        assert!(err("help nope").contains("no command is named nope"));
+        assert!(err("help host nope").contains("not a host op"));
+    }
+
+    #[test]
+    fn delishs_help_lists_each_command_once_without_its_aliases() {
+        let h = help();
+        for c in commands() {
+            let lines: Vec<&str> = h
+                .lines()
+                .filter(|l| l.split_whitespace().next() == Some(c.name))
+                .collect();
+            assert_eq!(lines.len(), 1, "{}: {lines:?}", c.name);
+            assert!(lines[0].ends_with(c.short), "{lines:?}");
+        }
+        assert!(!h.contains("Aliases"));
+    }
+
+    #[test]
+    fn every_alias_is_its_command_and_no_word_is_two_commands() {
+        for cmds in [commands().collect::<Vec<_>>(), HOST_OPS.iter().collect()] {
+            let mut seen = std::collections::HashSet::new();
+            for c in cmds {
+                assert!(seen.insert(c.name), "{} twice", c.name);
+                for a in c.aliases {
+                    assert!(seen.insert(*a), "{a} twice");
+                }
+            }
+        }
+        for c in commands() {
+            for a in c.aliases {
+                assert_eq!(command_word(a), c.name);
+            }
+        }
+        assert_eq!(ok("o gumbo@stone"), ok("open gumbo@stone"));
+        assert_eq!(ok("join gumbo"), ok("attach gumbo"));
+        assert_eq!(ok("kill gumbo"), ok("close gumbo"));
+        assert_eq!(ok("c --all"), ok("close --all"));
+        assert_eq!(ok("leave gumbo"), ok("detach gumbo"));
+        assert_eq!(ok("mv gumbo okra"), ok("rename gumbo okra"));
+        assert_eq!(ok("ho rem stone"), ok("host remove stone"));
+        assert_eq!(ok("ho pi stone"), ok("host ping stone"));
+    }
+
+    #[test]
+    fn every_help_fits_a_terminal_100_columns_wide() {
+        let mut all = vec![help()];
+        all.extend(commands().map(|c| help_for(c, false)));
+        all.extend(HOST_OPS.iter().map(|c| help_for(c, true)));
+        for h in all {
+            for l in h.lines() {
+                assert!(l.chars().count() <= 100, "{l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_is_followed_by_its_commands_help() {
+        assert!(err("attach").ends_with(&help_for(find(commands(), "attach").unwrap(), false)));
+        assert!(err("host ping").ends_with(&help_for(&HOST_OPS[4], true)));
+        assert!(err("-x").ends_with(&help()));
+    }
+
+    #[test]
+    fn rename_takes_a_session_and_a_new_name() {
+        assert_eq!(
+            ok("rename gumbo@stone okra"),
+            Command::Rename {
+                name: "gumbo".into(),
+                host: Some("stone".into()),
+                to: "okra".into()
+            }
+        );
+        assert!(err("rename gumbo").contains("rename takes"));
+        assert!(err("rename @stone okra").contains("needs the session's name"));
+        assert!(err("rename gumbo ok@ra").contains("not a session name"));
     }
 
     #[test]
@@ -480,47 +853,6 @@ mod tests {
     fn status_takes_no_arguments() {
         assert_eq!(ok("status"), Command::Status);
         assert!(err("status x").contains("takes no arguments"));
-    }
-
-    #[test]
-    fn every_alias_is_its_command_and_the_usage_lists_it_on_the_commands_line() {
-        let mut seen = std::collections::HashSet::new();
-        for (name, aliases) in COMMANDS {
-            assert!(seen.insert(*name), "{name} twice");
-            for a in *aliases {
-                assert!(seen.insert(*a), "{a} twice");
-                assert_eq!(command_word(a), *name);
-            }
-            if *name == "help" {
-                continue;
-            }
-            let line = USAGE
-                .lines()
-                .find(|l| l.split_whitespace().next() == Some(name))
-                .unwrap_or_else(|| panic!("{name} is not in the usage"));
-            if !aliases.is_empty() {
-                assert!(line.ends_with(&aliases.join(", ")), "{line:?}");
-            }
-        }
-        assert_eq!(ok("o gumbo@stone"), ok("open gumbo@stone"));
-        assert_eq!(ok("join gumbo"), ok("attach gumbo"));
-        assert_eq!(ok("kill gumbo"), ok("close gumbo"));
-        assert_eq!(ok("c --all"), ok("close --all"));
-        assert_eq!(ok("leave gumbo"), ok("detach gumbo"));
-        assert_eq!(ok("ho rem stone"), ok("host remove stone"));
-        assert_eq!(ok("ho pi stone"), ok("host ping stone"));
-    }
-
-    #[test]
-    fn the_usage_fits_a_terminal_100_columns_wide() {
-        for l in USAGE.lines() {
-            assert!(l.chars().count() <= 100, "{l:?}");
-        }
-    }
-
-    #[test]
-    fn an_error_ends_with_the_usage() {
-        assert!(err("attach").ends_with(USAGE));
     }
 
     #[test]
@@ -823,33 +1155,9 @@ mod tests {
     }
 
     #[test]
-    fn every_host_op_and_alias_is_listed_under_host() {
-        let block: Vec<&str> = USAGE
-            .lines()
-            .skip_while(|l| l.split_whitespace().next() != Some("host"))
-            .skip(1)
-            .take(HOST_OPS.len())
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        for ((name, aliases), line) in HOST_OPS.iter().zip(&block) {
-            assert!(seen.insert(*name), "{name} twice");
-            for a in *aliases {
-                assert!(seen.insert(*a), "{a} twice");
-            }
-            assert_eq!(line.split_whitespace().next(), Some(*name), "{line:?}");
-            assert!(line.ends_with(&aliases.join(", ")), "{line:?}");
-        }
-    }
-
-    #[test]
     fn the_words_now_under_host_are_not_commands() {
         for gone in ["peer", "peers", "unpeer", "key", "ping", "route", "tidy"] {
-            assert!(
-                !COMMANDS
-                    .iter()
-                    .any(|(n, a)| *n == gone || a.contains(&gone)),
-                "{gone}"
-            );
+            assert!(find(commands(), gone).is_none(), "{gone}");
         }
     }
 

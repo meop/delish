@@ -1,7 +1,7 @@
 //! What delish draws over a session on a terminal, from the client: the strip of escapes on the bottom row while the
 //! escape character waits for its key, a few lines (`~s`, `~?`) until the next key, and the sessions box (`~m`) to
-//! switch to another session, start one, close one, or keep this client alone on its session. Each is painted over
-//! the session's frame and painted again after every frame; taking it away is a whole frame drawn again.
+//! switch to another session, start, rename or close one, or keep this client alone on its session. Each is painted
+//! over the session's frame and painted again after every frame; taking it away is a whole frame drawn again.
 
 use std::time::Duration;
 
@@ -9,6 +9,25 @@ use crate::msg::Key;
 
 /// how long the escape character waits before the strip shows, so that keys typed quickly never see it
 pub const HINT_AFTER: Duration = Duration::from_millis(300);
+
+/// how often the sessions box asks for the sessions again while it is open
+pub const RELIST_EVERY: Duration = Duration::from_secs(2);
+
+/// the escapes after the escape character, in the order the strip and `~?` show them
+pub const ESCAPES: &[(char, &str, &str)] = &[
+    (
+        'd',
+        "detach",
+        "the session keeps running, this client exits",
+    ),
+    (
+        'm',
+        "sessions",
+        "a box to switch, start, rename or close them; a list on a session not drawn",
+    ),
+    ('s', "status", "this session's name, host and size"),
+    ('.', "close", "the session ends for every client"),
+];
 
 /// a piece of a line delish draws over a session: a key, drawn as one in angle brackets, as zellij draws its keys;
 /// text; or the bar between one key and what it does and the next
@@ -45,17 +64,31 @@ pub fn plain(line: &[Piece]) -> String {
 /// the escapes as the strip names them, after the escape character
 pub fn strip_line(esc: u8) -> Vec<Piece> {
     let e = (esc as char).to_string();
-    let literal = format!("a literal {e}");
-    let mut line = vec![Piece::Key(e.clone()), Piece::Text(" then  ".into())];
-    line.extend(keyed(&[
-        ("d", "detach"),
-        (".", "close"),
-        ("s", "status"),
-        ("m", "sessions"),
-        ("?", "help"),
-        (&e, &literal),
-    ]));
+    let mut line = vec![Piece::Key(e), Piece::Text(" then  ".into())];
+    let keys: Vec<(String, &str)> = ESCAPES
+        .iter()
+        .map(|(k, name, _)| (k.to_string(), *name))
+        .collect();
+    let pairs: Vec<(&str, &str)> = keys.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    line.extend(keyed(&pairs));
     line
+}
+
+/// each key and what it does, as many pairs to a line as fit in `width` with the space before them
+fn wrapped(pairs: &[(&str, &str)], width: usize) -> Vec<Vec<Piece>> {
+    let mut lines: Vec<Vec<Piece>> = Vec::new();
+    let mut from = 0;
+    for to in 1..=pairs.len() {
+        let fits = plain(&keyed(&pairs[from..to])).chars().count() < width;
+        if !fits && to - 1 > from {
+            lines.push(keyed(&pairs[from..to - 1]));
+            from = to - 1;
+        }
+    }
+    if from < pairs.len() {
+        lines.push(keyed(&pairs[from..]));
+    }
+    lines
 }
 
 /// the strip on the bottom row, the cursor and its attributes kept
@@ -171,14 +204,14 @@ pub enum Choice {
     Switch(usize),
     /// a new login shell on the item's host, switched to
     New(usize),
+    /// the item's session given the name typed
+    Rename(usize, String),
     /// the item's session ended for every client
     End(usize),
     /// every other client of this session detached
     Alone,
     /// this client detached
     Detach,
-    /// the sessions asked for again
-    Refresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +220,7 @@ enum K {
     Down,
     Enter,
     Esc,
+    Back,
     Char(u8),
 }
 
@@ -208,8 +242,17 @@ fn keys(bytes: &[u8]) -> Vec<K> {
                 let k = match &rest[2..end] {
                     b"27u" => Some(K::Esc),
                     b"13u" => Some(K::Enter),
+                    b"127u" => Some(K::Back),
                     b"99;5u" => Some(K::Esc),
-                    _ => None,
+                    // any other key the kitty keyboard reports with no modifier but shift: its character
+                    p => std::str::from_utf8(p)
+                        .ok()
+                        .and_then(|p| p.strip_suffix('u'))
+                        .map(|p| p.split_once(';').map_or((p, "1"), |(c, m)| (c, m)))
+                        .filter(|(_, m)| matches!(*m, "1" | "2"))
+                        .and_then(|(c, _)| c.split(':').next_back()?.parse::<u8>().ok())
+                        .filter(u8::is_ascii_graphic)
+                        .map(K::Char),
                 };
                 (k, end)
             }
@@ -217,6 +260,7 @@ fn keys(bytes: &[u8]) -> Vec<K> {
             [0x1b] => (Some(K::Esc), 1),
             [0x1b, ..] => (None, 2),
             [b'\r' | b'\n', ..] => (Some(K::Enter), 1),
+            [0x7f | 0x08, ..] => (Some(K::Back), 1),
             [3, ..] => (Some(K::Esc), 1),
             [0x10, ..] => (Some(K::Up), 1),
             [0x0e, ..] => (Some(K::Down), 1),
@@ -238,6 +282,8 @@ pub struct Menu {
     line: String,
     /// the item `x` was pressed on, to be pressed again to close it
     ending: Option<usize>,
+    /// the new name typed so far for the chosen item, after `r`
+    typing: Option<String>,
 }
 
 impl Menu {
@@ -253,12 +299,23 @@ impl Menu {
     pub fn fill(&mut self, items: Vec<Item>) {
         let was = self.items.get(self.at).map(|i| (i.name.clone(), i.key));
         self.at = was
-            .and_then(|(n, k)| items.iter().position(|i| i.name == n && i.key == k))
+            .as_ref()
+            .and_then(|(n, k)| items.iter().position(|i| &i.name == n && &i.key == k))
             .or_else(|| items.iter().position(|i| i.here))
             .unwrap_or(0);
+        let kept = was.is_some_and(|(n, k)| {
+            items
+                .get(self.at)
+                .is_some_and(|i| i.name == n && i.key == k)
+        });
+        if kept {
+            self.ending = self.ending.map(|_| self.at);
+        } else {
+            self.ending = None;
+            self.typing = None;
+        }
         self.items = items;
         self.loading = false;
-        self.ending = None;
     }
 
     /// a line under the sessions: what went wrong, or what is happening
@@ -275,9 +332,29 @@ impl Menu {
         self.at
     }
 
+    /// whether a new name is being typed, which takes every key
+    pub fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Choice> {
         let mut out = Vec::new();
         for k in keys(bytes) {
+            if let Some(name) = &mut self.typing {
+                match k {
+                    K::Enter if !name.is_empty() => {
+                        out.push(Choice::Rename(self.at, std::mem::take(name)));
+                        self.typing = None;
+                    }
+                    K::Enter | K::Esc => self.typing = None,
+                    K::Back => {
+                        name.pop();
+                    }
+                    K::Char(c) if c.is_ascii_graphic() && c != b'@' => name.push(c as char),
+                    _ => {}
+                }
+                continue;
+            }
             let ending = self.ending.take();
             let has = !self.items.is_empty();
             match k {
@@ -289,6 +366,10 @@ impl Menu {
                     Choice::Switch(self.at)
                 }),
                 K::Char(b'n') if has => out.push(Choice::New(self.at)),
+                K::Char(b'r') if has => {
+                    self.line.clear();
+                    self.typing = Some(String::new());
+                }
                 K::Char(b'x') if has && ending == Some(self.at) => {
                     self.line.clear();
                     out.push(Choice::End(self.at));
@@ -302,7 +383,6 @@ impl Menu {
                 }
                 K::Char(b'o') => out.push(Choice::Alone),
                 K::Char(b'd') => out.push(Choice::Detach),
-                K::Char(b'r') => out.push(Choice::Refresh),
                 K::Esc | K::Char(b'q' | b'm') => out.push(Choice::Close),
                 _ => {}
             }
@@ -315,20 +395,27 @@ impl Menu {
 
     /// the box's rows, each the text between its borders, the chosen one marked; `height` rows at most
     fn rows(&self, width: usize, height: usize) -> (Vec<String>, Option<usize>) {
-        let mut rows = Vec::new();
-        let foot = keyed(&[
-            ("enter", "switch"),
-            ("n", "new on its host"),
-            ("x", "close"),
-            ("o", "only me"),
-            ("d", "detach"),
-            ("r", "refresh"),
-            ("esc", "back"),
-        ]);
-        let foot_text = plain(&foot);
-        let line = (!self.line.is_empty()).then(|| self.line.clone());
-        let fixed = 1 + 1 + usize::from(line.is_some()) + 1;
+        let pairs: &[(&str, &str)] = if self.typing.is_some() {
+            &[("enter", "rename"), ("esc", "cancel")]
+        } else {
+            &[
+                ("d", "detach"),
+                ("o", "detach others"),
+                ("enter", "switch"),
+                ("n", "new"),
+                ("r", "rename"),
+                ("x", "close"),
+                ("esc", "back"),
+            ]
+        };
+        let foot = wrapped(pairs, width);
+        let line = match (&self.typing, self.items.get(self.at)) {
+            (Some(name), Some(i)) => Some(format!("rename {} to: {name}_", i.name)),
+            _ => (!self.line.is_empty()).then(|| self.line.clone()),
+        };
+        let fixed = 1 + 1 + usize::from(line.is_some()) + foot.len();
         let room = height.saturating_sub(fixed).max(1);
+        let mut rows = vec![String::new()];
         let mut chosen = None;
         if self.loading {
             rows.push("asking every host…".to_string());
@@ -356,30 +443,16 @@ impl Menu {
                 ));
             }
         }
-        rows.insert(0, String::new());
-        if let Some(c) = chosen.as_mut() {
-            *c += 1;
-        }
         rows.push(String::new());
-        if let Some(l) = line {
-            rows.push(l);
-        }
-        rows.push(foot_text.clone());
+        rows.extend(line);
+        let mut rows: Vec<String> = rows.iter().map(|r| fit(&format!(" {r}"), width)).collect();
+        rows.extend(foot.into_iter().map(|f| {
+            let mut line = vec![Piece::Text(" ".into())];
+            line.extend(f);
+            styled(&line, width, "\x1b[0m")
+        }));
         rows.truncate(height);
-        (
-            rows.into_iter()
-                .map(|r| {
-                    if r == foot_text {
-                        let mut line = vec![Piece::Text(" ".into())];
-                        line.extend(foot.iter().cloned());
-                        styled(&line, width, "\x1b[0m")
-                    } else {
-                        fit(&format!(" {r}"), width)
-                    }
-                })
-                .collect(),
-            chosen,
-        )
+        (rows, chosen.filter(|&c| c < height))
     }
 
     /// the box in the middle of a terminal of `rows` by `cols`, the cursor kept and hidden
@@ -510,14 +583,53 @@ mod tests {
     fn the_other_keys_are_their_choices() {
         let mut m = menu(&["kugel", "ramen"], 0);
         assert_eq!(
-            m.feed(b"jnodr"),
-            [
-                Choice::New(1),
-                Choice::Alone,
-                Choice::Detach,
-                Choice::Refresh
-            ]
+            m.feed(b"jnod"),
+            [Choice::New(1), Choice::Alone, Choice::Detach]
         );
+    }
+
+    #[test]
+    fn r_takes_a_new_name_until_enter_and_esc_lets_it_go() {
+        let mut m = menu(&["kugel", "ramen"], 0);
+        assert_eq!(m.feed(b"jrokrz\x7f\x08a@ q"), [], "every key is the name's");
+        assert!(m.typing());
+        let rows = shown(24, 80, &m.paint(24, 80));
+        assert!(
+            rows.iter().any(|r| r.contains("rename ramen to: okaq_")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("<enter> rename │ <esc> cancel"))
+        );
+        assert_eq!(m.feed(b"\r"), [Choice::Rename(1, "okaq".into())]);
+        assert!(!m.typing());
+        assert_eq!(m.feed(b"r"), []);
+        assert_eq!(m.feed(b"\x1b"), []);
+        assert_eq!(
+            m.feed(b"q"),
+            [Choice::Close],
+            "esc leaves the name, not the box"
+        );
+        assert_eq!(m.feed(b"r\r"), [], "enter on no name is nothing");
+        assert_eq!(
+            m.feed(b"r\x1b[111u\x1b[75;2u\x1b[127u\x1b[107u\r"),
+            [Choice::Rename(1, "ok".into())]
+        );
+    }
+
+    #[test]
+    fn a_refill_keeps_a_name_being_typed_and_a_pending_x_on_the_same_session() {
+        let mut m = menu(&["kugel", "ramen"], 0);
+        m.feed(b"rok");
+        m.fill(vec![item("kugel", true), item("ramen", false)]);
+        assert_eq!(m.feed(b"\r"), [Choice::Rename(0, "ok".into())]);
+        m.feed(b"x");
+        m.fill(vec![item("taco", false), item("kugel", true)]);
+        assert_eq!(m.feed(b"x"), [Choice::End(1)]);
+        m.feed(b"r");
+        m.fill(vec![item("taco", false)]);
+        assert!(!m.typing(), "its session is gone");
     }
 
     #[test]
@@ -535,9 +647,26 @@ mod tests {
         assert_eq!(rows[0], "session text", "outside the box the session shows");
         let top = rows.iter().position(|r| r.contains("┌ sessions ")).unwrap();
         assert!(rows[top + 2].contains("kugel") && rows[top + 3].contains("* ramen"));
+        let foot: String = rows
+            .iter()
+            .map(|r| r.trim_matches(|c| c == '│' || c == ' '))
+            .collect::<Vec<_>>()
+            .join(" │ ");
+        for pair in [
+            "<d> detach",
+            "<o> detach others",
+            "<enter> switch",
+            "<n> new",
+            "<r> rename",
+            "<x> close",
+            "<esc> back",
+        ] {
+            assert!(foot.contains(pair), "{pair}: {rows:#?}");
+        }
+        let narrow = shown(24, 40, &m.paint(24, 40));
         assert!(
-            rows.iter()
-                .any(|r| r.contains("<enter> switch │ <n> new on its host"))
+            narrow.iter().any(|r| r.contains("<esc> back")),
+            "the keys wrap: {narrow:#?}"
         );
         for (r, c) in [(5, 10), (3, 20), (1, 1), (50, 300)] {
             for row in shown(r, c, &m.paint(r, c)) {
@@ -558,7 +687,10 @@ mod tests {
     #[test]
     fn the_strip_and_notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
         let rows = shown(10, 100, &strip(b'~', 10, 100));
-        assert!(rows[9].contains("<~> then  <d> detach │") && rows[9].contains("<m> sessions"));
+        assert_eq!(
+            rows[9].trim_end(),
+            " <~> then  <d> detach │ <m> sessions │ <s> status │ <.> close"
+        );
         let text = |t: &str| vec![Piece::Text(t.into())];
         let rows = shown(10, 40, &note(&[text("one"), text("two")], 10, 40));
         // a key is a key whatever its character, and text is text whatever it holds

@@ -259,6 +259,52 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
 }
 
 #[test]
+fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
+    let g = Graph::new("rename", &["a", "b", "c"]);
+    for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
+        g.trust_both(x, y);
+    }
+    let home = g.home("a");
+    let mut opened: Vec<_> = ["gumbo@b", "okra@c"]
+        .iter()
+        .map(|t| {
+            Command::new(bin("delish"))
+                .args(["open", t, "sleep 30"])
+                .env("HOME", &home)
+                .env("DELISH_SOCKET", home.join("s.sock"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    until("both listed on b", 15, || {
+        let l = g.list("b");
+        l.contains("gumbo") && l.contains("okra")
+    });
+    let taken = g.delish("a", &["rename", "gumbo", "okra"]);
+    assert_eq!(taken.status.code(), Some(1), "{}", text(&taken));
+    assert!(
+        text(&taken).contains("okra is open on c"),
+        "{}",
+        text(&taken)
+    );
+    let renamed = g.delish("a", &["rename", "gumbo@b", "bisque"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    until("bisque listed on c in gumbo's place", 15, || {
+        let l = g.list("c");
+        l.lines()
+            .any(|l| l.starts_with("bisque") && l.contains(" b "))
+            && !l.contains("gumbo")
+    });
+    for c in &mut opened {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[test]
 fn a_host_is_reached_through_the_one_between_when_it_has_no_address() {
     let g = Graph::new("route", &["a", "b", "c"]);
     // a and c are away from home, each anchored on b; b needs no address for either

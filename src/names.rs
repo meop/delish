@@ -264,8 +264,8 @@ mod tests {
     #[test]
     fn no_dish_is_a_command_word() {
         for d in DISHES {
-            let word = |(name, aliases): &(&str, &[&str])| name == d || aliases.contains(d);
-            assert!(!crate::cli::COMMANDS.iter().any(word), "{d}");
+            let word = |c: &crate::cli::Cmd| c.name == *d || c.aliases.contains(d);
+            assert!(!crate::cli::commands().any(word), "{d}");
         }
     }
 

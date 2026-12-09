@@ -29,7 +29,7 @@ version, 1 with no server, and 3 with another, the case after an upgrade until t
 --version` prints the client's.
 
 A client and its server speak a numbered protocol, and the server says its own and its version first: a pair that do not
-match stops at once and says which side to update, rather than misreading each other. This version is protocol 7.
+match stops at once and says which side to update, rather than misreading each other. This version is protocol 10.
 
 ## Commands
 
@@ -39,6 +39,7 @@ delish attach name[@host]                # join it, wherever it is: its screen r
        -c [@host] [command...]           #   open it there if no session has that name
        -d                                #   detach every other client first, so the size is this one's
 delish detach name...                    # detach every client from it; it keeps running
+delish rename name[@host] new-name       # a new name, refused when a session on any host has it
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
@@ -53,13 +54,15 @@ delish host ping <host>                  # connect, both keys proved, and say ho
 delish host route <host>                 # the path to a host, and each hop's round trip
 ```
 
-Commands have aliases, which `delish help` lists beside each, as wut's and gitbin's do. The session commands have a
-letter, two or three, and a word that says it another way (`o`, `op`, `new` for `open`; `a`, `at`, `join` for `attach`;
-`d`, `de`, `leave` for `detach`; `c`, `kill` for `close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`,
-`sh`, `st`, `ho`). `host`'s ops have theirs: `l`, `li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for
-`remove`, `k` for `key`, `pi` for `ping`, `ro` for `route`. They are wut's and gitbin's where the op is theirs too
-(`list`, `add`, `remove`, `run`); wut's `in`/`install` and `un`/`uninstall` are left out, as trusting a machine installs
-nothing, and `cl` stays wut's `clean`. A host named like a command or an alias is reached as `open @host`.
+`delish --help` lists the commands; `delish <command> --help` (or `delish help <command>`, and `delish host <op>
+--help`) shows one in full: its usage, its aliases and its flags, as gitbin's do. An error is followed by its command's
+help. The session commands have a letter, two or three, and a word that says it another way (`o`, `op`, `new` for
+`open`; `a`, `at`, `join` for `attach`; `d`, `de`, `leave` for `detach`; `rn`, `ren`, `mv` for `rename`; `c`, `kill` for
+`close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`, `sh`, `st`, `ho`). `host`'s ops have theirs: `l`,
+`li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for `remove`, `k` for `key`, `pi` for `ping`, `ro` for
+`route`. They are wut's and gitbin's where the op is theirs too (`list`, `add`, `remove`, `run`); wut's `in`/`install`
+and `un`/`uninstall` are left out, as trusting a machine installs nothing, and `cl` stays wut's `clean`. A host named
+like a command or an alias is reached as `open @host`.
 
 `open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
 of `.` is this machine.
@@ -101,11 +104,12 @@ On a terminal, right after Enter, as ssh's are:
 | keys | what it does                                         |
 | ---- | ---------------------------------------------------- |
 | `~d` | detach: the session keeps running, this client exits |
-| `~.` | close: the session ends for every client             |
-| `~s` | this session's name, host and size                   |
 | `~m` | the sessions box, below                              |
-| `~?` | the escapes                                          |
-| `~~` | a literal `~`                                        |
+| `~s` | this session's name, host and size                   |
+| `~.` | close: the session ends for every client             |
+
+`~?` prints these as lines, as ssh's does, for a session that is not drawn, where there is no strip to show them; `~~`
+types one `~`.
 
 A client whose standard input is not a terminal has no escapes. The end of a terminal's input detaches.
 
@@ -123,13 +127,16 @@ with this client's marked `*`.
 | key                | what it does                                                           |
 | ------------------ | ---------------------------------------------------------------------- |
 | up, down, `k`, `j` | choose a session                                                       |
+| `d`                | detach                                                                 |
+| `o`                | detach every other client from this session, so the size is this one's |
 | Enter              | switch to it: this client attaches there, the one it was on runs on    |
 | `n`                | a new login shell on the chosen session's host, switched to            |
+| `r`                | rename the chosen session: type the name, Enter; Esc lets it go        |
 | `x` `x`            | close the chosen session for every client                              |
-| `o`                | detach every other client from this session, so the size is this one's |
-| `d`                | detach                                                                 |
-| `r`                | ask for the sessions again                                             |
 | Esc, `q`, `m`      | close the box                                                          |
+
+The box asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
+on one. A new name is refused when a session on any host has it already, as a new session's name is.
 
 ### How a client ends
 
@@ -485,7 +492,7 @@ and a client then hears that the server closed the connection before answering. 
 A restart ends every session the server runs, the one it was typed in too, so have the service manager do it
 (`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart
 even when the session that asked for it ends. A client and a server on different protocols stop at once and say which to
-update; two `delishd`s on different protocols do not connect at all (the QUIC protocol name is `delish/9`), and show as
+update; two `delishd`s on different protocols do not connect at all (the QUIC protocol name is `delish/10`), and show as
 not reachable in `list`.
 
 ## Rolling out 0.9

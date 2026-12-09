@@ -294,6 +294,7 @@ impl Server {
             | Msg::Attach { .. }
             | Msg::Close { .. }
             | Msg::Detach { .. }
+            | Msg::Rename { .. }
             | Msg::CloseEvery { .. }
                 if !self.trusted(who) =>
             {
@@ -472,6 +473,10 @@ impl Server {
             }
             Msg::Detach { names } => {
                 let done = self.each(who, &names, false);
+                msg::write(&mut w, &done)
+            }
+            Msg::Rename { name, host, to } => {
+                let done = self.rename(who, &name, host.as_deref(), to);
                 msg::write(&mut w, &done)
             }
             Msg::Route { host } => {
@@ -779,6 +784,88 @@ impl Server {
             }
         }
         Msg::Done { lines, ok }
+    }
+
+    /// rename a session, here or on its host
+    fn rename(&self, who: Who, name: &str, host: Option<&str>, to: String) -> Msg {
+        let fail = |line: String| Msg::Done {
+            lines: vec![line],
+            ok: false,
+        };
+        let mine = match host {
+            None => true,
+            Some(h) => self.host_key(Some(h)).is_ok_and(|k| k == self.me),
+        };
+        if let Some(s) = self.hub.by_name(name).filter(|_| mine) {
+            return self.rename_here(&s, to, &self.by(who));
+        }
+        if let Who::Remote(_) = who {
+            return fail(format!("no session is named {name} on {}", self.name));
+        }
+        let e = match self.find(name, host, None) {
+            Ok(Some(e)) => e,
+            Ok(None) => return fail(format!("no session is named {name}")),
+            Err(e) => return fail(e),
+        };
+        if e.host == self.me {
+            return fail(format!("no session is named {name} on {}", self.name));
+        }
+        let ask = Msg::Rename {
+            name: name.to_string(),
+            host: None,
+            to,
+        };
+        match self.ask(&e.host, ask) {
+            Ok(done @ Msg::Done { .. }) => done,
+            Ok(Msg::Error(e)) | Err(e) => fail(e),
+            Ok(m) => fail(format!("{} answered with {m:?}", self.name_of(&e.host))),
+        }
+    }
+
+    /// a session here renamed, the new name claimed across the graph first, as a new session's is
+    fn rename_here(&self, s: &Arc<Shared>, to: String, by: &str) -> Msg {
+        let fail = |line: String| Msg::Done {
+            lines: vec![line],
+            ok: false,
+        };
+        let from = s.name();
+        if let Err(e) = crate::names::valid(&to) {
+            return fail(e);
+        }
+        if from == to {
+            return Msg::Done {
+                lines: vec![format!("{to} is already called {to}")],
+                ok: true,
+            };
+        }
+        let claim: msg::Sid = rand_sid();
+        if let Err(host) = self
+            .dir
+            .lock()
+            .unwrap()
+            .claim(&to, claim, unix_secs(), Instant::now())
+        {
+            return fail(format!("{to} is open on {}", self.name_of(&host)));
+        }
+        self.announce_now();
+        thread::sleep(CLAIM_WAIT);
+        if self.lost.lock().unwrap().remove(&claim) {
+            self.dir.lock().unwrap().settle(&claim);
+            return fail(format!("{to} was taken on another host at the same moment"));
+        }
+        let renamed = self.hub.rename(&s.sid(), to.clone());
+        self.dir.lock().unwrap().settle(&claim);
+        if !renamed {
+            return fail(format!(
+                "{from} could not be renamed: it ended, or {to} is open here"
+            ));
+        }
+        log(&format!("{from} renamed {to} by {by}"));
+        self.announce_now();
+        Msg::Done {
+            lines: vec![format!("renamed {from} to {to}")],
+            ok: true,
+        }
     }
 
     /// one request to another host's `delishd`, and its answer

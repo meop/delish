@@ -131,8 +131,9 @@ pub fn run(command: Command) -> i32 {
         Command::Route { host } => route(host),
         Command::Status => status(),
         Command::Ping { host } => ping(host),
-        Command::Version | Command::Help | Command::Host { .. } => {
-            eprintln!("{}", cli::USAGE);
+        Command::Rename { name, host, to } => done(Msg::Rename { name, host, to }),
+        Command::Version | Command::Help(_) | Command::Host { .. } => {
+            eprintln!("{}", cli::help());
             2
         }
     }
@@ -706,31 +707,16 @@ pub fn detached_from(name: &str) -> String {
 /// the escapes, one line each
 pub fn help(esc: u8) -> Vec<Vec<Piece>> {
     let e = esc as char;
-    let row = |key: char, name: &str, does: &str| {
+    let mut lines = vec![vec![Piece::Text("escapes, typed right after Enter".into())]];
+    lines.extend(menu::ESCAPES.iter().map(|(key, name, does)| {
         vec![
             Piece::Key(format!("{e}{key}")),
             Piece::Text(format!("  {name:<9} ")),
             Piece::Bar,
             Piece::Text(format!(" {does}")),
         ]
-    };
-    vec![
-        vec![Piece::Text("escapes, typed right after Enter".into())],
-        row(
-            'd',
-            "detach",
-            "the session keeps running, this client exits",
-        ),
-        row('.', "close", "the session ends for every client"),
-        row('s', "status", "this session's name, host and size"),
-        row(
-            'm',
-            "sessions",
-            "a box to switch, start or close them; a list on a session not drawn",
-        ),
-        row('?', "help", "these escapes"),
-        row(e, "literal", &format!("a {e} typed through")),
-    ]
+    }));
+    lines
 }
 
 /// the sessions a list answered, as the sessions box shows them: those on pipes left out, as a terminal cannot be
@@ -972,6 +958,8 @@ struct Live {
     overlay: Overlay,
     /// when the strip shows, while the escape character waits
     hint_at: Option<Instant>,
+    /// when the sessions box asks for the sessions again
+    relist_at: Option<Instant>,
 }
 
 fn session(
@@ -1012,6 +1000,7 @@ fn session(
         tx: tx.clone(),
         overlay: Overlay::None,
         hint_at: None,
+        relist_at: None,
     };
     live.connected(stream);
     spawn_keys(tx.clone(), pending);
@@ -1024,6 +1013,7 @@ fn session(
             live.inc.ack_by(),
             live.down.as_ref().map(|r| r.at),
             live.hint_at,
+            live.relist_at,
         ]
         .into_iter()
         .flatten()
@@ -1045,6 +1035,7 @@ fn session(
             live.send(&ack);
         }
         live.hint_due();
+        live.relist_due();
     }
 }
 
@@ -1168,6 +1159,7 @@ impl Live {
             }
             Event::Listed(got, said) => {
                 if let Overlay::Menu(m) = &mut self.overlay {
+                    self.relist_at = Some(Instant::now() + menu::RELIST_EVERY);
                     match got {
                         Ok(l) => {
                             let home = sock::home().to_string_lossy().into_owned();
@@ -1319,6 +1311,16 @@ impl Live {
         }
     }
 
+    /// the sessions asked for again, while the box is open, so it shows them as they are
+    fn relist_due(&mut self) {
+        if self.relist_at.is_some_and(|t| Instant::now() >= t) {
+            self.relist_at = None;
+            if matches!(self.overlay, Overlay::Menu(_)) {
+                self.list(None);
+            }
+        }
+    }
+
     /// the strip, once the escape character has waited long enough for its key
     fn hint_due(&mut self) {
         if self.hint_at.is_some_and(|t| Instant::now() >= t) {
@@ -1425,10 +1427,6 @@ impl Live {
                     return None;
                 }
                 Choice::Detach => return Some(self.detach()),
-                Choice::Refresh => {
-                    self.menu_say("asking every host…");
-                    self.list(None);
-                }
                 Choice::Alone => {
                     let request = Msg::Attach {
                         name: self.inc.name().to_string(),
@@ -1464,6 +1462,16 @@ impl Live {
                             client: cid(),
                         };
                         self.go(&request, format!("opening a session on {}…", it.host));
+                    }
+                }
+                Choice::Rename(i, to) => {
+                    if let Some(it) = item(self, i) {
+                        self.menu_say(format!("renaming {} to {to}…", it.name));
+                        self.list(Some(Msg::Rename {
+                            name: it.name,
+                            host: Some(crate::keys::show(&it.key)),
+                            to,
+                        }));
                     }
                 }
                 Choice::End(i) => match item(self, i) {
@@ -2161,11 +2169,8 @@ acrylic  not reachable: no route
     fn the_escapes_table_names_the_escape_character_in_use() {
         let h: Vec<String> = help(b'^').iter().map(|l| menu::plain(l)).collect();
         assert!(h[1].starts_with("<^d>  detach"), "{h:?}");
-        assert!(
-            h.iter()
-                .any(|l| l.starts_with("<^^>") && l.ends_with("a ^ typed through"))
-        );
-        assert_eq!(help(b'~').len(), 7);
+        let keys: Vec<&str> = h[1..].iter().map(|l| &l[..5]).collect();
+        assert_eq!(keys, ["<^d> ", "<^m> ", "<^s> ", "<^.> "]);
     }
 
     #[test]

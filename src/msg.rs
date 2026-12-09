@@ -9,11 +9,11 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/9";
+pub const ALPN: &[u8] = b"delish/10";
 
 const MAX_MESSAGE: u32 = 16 << 20;
 
@@ -112,6 +112,12 @@ pub enum Msg {
     },
     Detach {
         names: Vec<String>,
+    },
+    /// the session `name` (on `host` when given) called `to`, once no session on any host has that name
+    Rename {
+        name: String,
+        host: Option<String>,
+        to: String,
     },
     /// close the sessions with no client (`detached`), or every session: from a client, on these hosts (every host
     /// with a session when empty); from another `delishd`, on this one, `hosts` empty
