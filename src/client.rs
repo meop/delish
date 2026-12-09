@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -213,6 +213,29 @@ fn unexpected(m: &Msg) -> i32 {
 
 /// a session's terminal taken for it; `pane`, whether Ctrl+` opens delish's pane over it
 fn open(request: Msg, pane: bool) -> i32 {
+    let (tx, rx) = mpsc::channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    spawn_keys(tx.clone(), pending.clone());
+    let mut typed = Vec::new();
+    // raw for the answers alone, so that what the request prints, an error say, is printed as a line
+    if pane
+        && term::stdout_is_tty()
+        && let Some(raw) = term::Raw::enter()
+    {
+        let kitty = kitty_keyboard(&rx, &pending);
+        drop(raw);
+        match kitty {
+            Some(keys) => typed = keys,
+            None => return fail(NEEDS_KITTY),
+        }
+    }
+    let keyboard = Keyboard {
+        pane,
+        tx,
+        rx,
+        pending,
+        typed,
+    };
     let (stream, first) = match ask(&request) {
         Ok(a) => a,
         Err(code) => return code,
@@ -228,7 +251,53 @@ fn open(request: Msg, pane: bool) -> i32 {
     else {
         return unexpected(&first);
     };
-    session(stream, sid, name, host, key, pipes, pane)
+    session(stream, sid, name, host, key, pipes, keyboard)
+}
+
+/// what a session's terminal needs for delish to draw on it: Ctrl+` is told from Ctrl+Space only with the kitty
+/// keyboard
+pub const NEEDS_KITTY: &str =
+    "a session on a terminal needs the kitty keyboard protocol, which this terminal lacks";
+
+/// how long a terminal has to answer whether it has the kitty keyboard
+const KITTY_WAIT: Duration = Duration::from_secs(2);
+
+/// what a session's client has of its keyboard before the session: the keys, read on their own thread since before
+/// the terminal was asked about the kitty keyboard, with those typed while it answered
+struct Keyboard {
+    /// whether Ctrl+` opens the pane
+    pane: bool,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    pending: Arc<AtomicUsize>,
+    typed: Vec<u8>,
+}
+
+/// whether the terminal has the kitty keyboard: it is asked, and its answer read from the keys, ended by the device
+/// attributes every terminal gives. The keys typed meanwhile, when it has it; none when it has not or does not answer
+fn kitty_keyboard(rx: &Receiver<Event>, pending: &AtomicUsize) -> Option<Vec<u8>> {
+    write_all(&mut io::stdout().lock(), keyboard::ASK).ok()?;
+    let until = Instant::now() + KITTY_WAIT;
+    let (mut held, mut typed, mut kitty) = (Vec::new(), Vec::new(), false);
+    loop {
+        let Ok(Event::Keys(bytes)) =
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        else {
+            return None;
+        };
+        pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+        for got in keyboard::pane_keys(&mut held, &bytes) {
+            match got {
+                Got::Kitty(_) => kitty = true,
+                Got::Device(_) => {
+                    typed.extend(held);
+                    return kitty.then_some(typed);
+                }
+                Got::Keys(k) => typed.extend(k),
+                Got::Pane => typed.extend_from_slice(keyboard::PANE),
+            }
+        }
+    }
 }
 
 fn done(request: Msg) -> i32 {
@@ -697,23 +766,6 @@ impl Incoming {
     }
 }
 
-/// what a drawn session's terminal says once, when it has no kitty keyboard: Ctrl+` cannot be told from Ctrl+Space
-/// there, so it opens no pane
-pub fn no_pane(name: &str) -> Vec<Vec<Piece>> {
-    vec![
-        vec![Piece::Text(
-            "this terminal has no kitty keyboard, so Ctrl+` opens no delish pane here".into(),
-        )],
-        vec![
-            Piece::Text("to leave ".into()),
-            Piece::Text(name.into()),
-            Piece::Text(" running, close the terminal, or run ".into()),
-            Piece::Key(format!("delish detach {name}")),
-            Piece::Text(" elsewhere".into()),
-        ],
-    ]
-}
-
 pub fn detached_from(name: &str) -> String {
     format!("detached from {name}; delish attach {name} to return")
 }
@@ -944,11 +996,8 @@ struct Live {
     /// whether the keys come from a terminal, and whether Ctrl+` opens the pane on it
     tty: bool,
     pane: bool,
-    /// what came of the keyboard that was not yet a whole key or answer, once the mouse is taken out
+    /// what came of the keyboard that was not yet a whole key, once the mouse is taken out
     pane_held: Vec<u8>,
-    /// while the terminal is asked whether it has the kitty keyboard, and whether it said so
-    asking: bool,
-    kitty: bool,
     /// what came of the keyboard that was not yet a whole mouse report or key
     held: Vec<u8>,
     /// the server's stream: none while the client waits to resume
@@ -971,17 +1020,22 @@ fn session(
     host: String,
     key: Key,
     pipes: bool,
-    pane: bool,
+    keyboard: Keyboard,
 ) -> i32 {
     let tty = term::is_tty();
+    let Keyboard {
+        pane,
+        tx,
+        rx,
+        pending,
+        typed,
+    } = keyboard;
     let raw = if tty {
         term::Raw::enter().map(|r| Taken::new(r, !pipes && term::stdout_is_tty()))
     } else {
         None
     };
     let size = term::size().unwrap_or(FALLBACK);
-    let (tx, rx) = mpsc::channel();
-    let pending = Arc::new(AtomicUsize::new(0));
     let mut live = Live {
         sid,
         host,
@@ -993,8 +1047,6 @@ fn session(
         tty,
         pane,
         pane_held: Vec::new(),
-        asking: false,
-        kitty: false,
         held: Vec::new(),
         conn: None,
         generation: 0,
@@ -1006,11 +1058,12 @@ fn session(
         overlay: Overlay::None,
         relist_at: None,
     };
-    if live.drawn() && pane {
-        live.asking = write_all(&mut io::stdout().lock(), keyboard::ASK).is_ok();
-    }
     live.connected(stream);
-    spawn_keys(tx.clone(), pending);
+    if !typed.is_empty()
+        && let Some(code) = live.keys(&typed)
+    {
+        return code;
+    }
     if tty {
         spawn_resizes(tx, size);
     }
@@ -1285,14 +1338,6 @@ impl Live {
                 Got::Pane => {
                     self.show(Overlay::Menu(Box::new(Menu::loading())));
                     self.list(None);
-                }
-                Got::Kitty(_) if self.asking => self.kitty = true,
-                Got::Device(_) if self.asking => {
-                    self.asking = false;
-                    if !self.kitty {
-                        let name = self.inc.name().to_string();
-                        self.show(Overlay::Note(no_pane(&name)));
-                    }
                 }
                 Got::Keys(b) | Got::Kitty(b) | Got::Device(b) => {
                     let m = self.out.input(&b);
@@ -2152,13 +2197,6 @@ acrylic  not reachable: no route
         assert_eq!(format_route("felt", &hops), "metal  3 ms\nfelt  12 ms\n");
         assert_eq!(format_route("metal", &hops[..1]), "metal  3 ms  direct\n");
         assert_eq!(format_route("x", &[]), "x is this machine\n");
-    }
-
-    #[test]
-    fn a_terminal_without_the_kitty_keyboard_is_told_how_to_leave() {
-        let n: Vec<String> = no_pane("gumbo").iter().map(|l| menu::plain(l)).collect();
-        assert!(n[0].contains("no kitty keyboard"), "{n:?}");
-        assert!(n[1].contains("<delish detach gumbo>"), "{n:?}");
     }
 
     #[test]

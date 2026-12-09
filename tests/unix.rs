@@ -562,6 +562,20 @@ fn screen_of(
     rows: u16,
     cols: u16,
 ) -> std::sync::Arc<std::sync::Mutex<vt100::Parser>> {
+    screen_answering(master, rows, cols, true)
+}
+
+/// what a client asks its terminal before a session
+const KITTY_ASK: &[u8] = b"\x1b[?u\x1b[c";
+
+/// a terminal of `rows` by `cols` on `master`, which answers the device attributes a client asks for, with the kitty
+/// keyboard's flags before them when it has `kitty`
+fn screen_answering(
+    master: &File,
+    rows: u16,
+    cols: u16,
+    kitty: bool,
+) -> std::sync::Arc<std::sync::Mutex<vt100::Parser>> {
     let size = libc::winsize {
         ws_row: rows,
         ws_col: cols,
@@ -581,11 +595,20 @@ fn screen_of(
         0,
     )));
     let (mut reader, shared) = (master.try_clone().unwrap(), parser.clone());
+    let mut writer = master.try_clone().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
             if n == 0 {
                 break;
+            }
+            if buf[..n].windows(KITTY_ASK.len()).any(|w| w == KITTY_ASK) {
+                let answer: &[u8] = if kitty {
+                    b"\x1b[?0u\x1b[?62;22c"
+                } else {
+                    b"\x1b[?62;22c"
+                };
+                let _ = writer.write_all(answer);
             }
             shared.lock().unwrap().process(&buf[..n]);
         }
@@ -594,43 +617,36 @@ fn screen_of(
 }
 
 #[test]
-fn a_terminal_without_the_kitty_keyboard_is_told_so_until_a_key_whatever_the_mouse_and_focus() {
+fn a_session_on_a_terminal_without_the_kitty_keyboard_is_refused_before_it_is_opened() {
     let s = server("no-kitty");
-    let (mut master, slave) = terminal();
-    let screen = screen_of(&master, 30, 120);
-    // as zellij does: every mouse motion and the terminal's focus reported to the program
-    let asks = "printf '\\033[?1003h\\033[?1006h\\033[?1004h'; exec sleep 60";
+    let (master, slave) = terminal();
+    let screen = screen_answering(&master, 30, 120, false);
     let mut client = delish(&s)
-        .args(["open", "under-mouse", "sh", "-c", asks])
+        .args(["open", "nokitty", "sleep 60"])
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
         .spawn()
         .unwrap();
-    let shows = |what: &str| screen.lock().unwrap().screen().contents().contains(what);
-    until("the session listed", 10, || {
-        list(&s).contains("under-mouse")
+    let mut status = None;
+    until("the client to end", 10, || {
+        status = client.try_wait().unwrap();
+        status.is_some()
     });
-    std::thread::sleep(Duration::from_millis(500));
-    // the answer to the device attributes delish asks for, with none to its kitty keyboard query before it
-    master.write_all(b"\x1b[?62;22c").unwrap();
-    until("the note", 5, || shows("no kitty keyboard"));
-    for col in 10..30 {
-        master
-            .write_all(format!("\x1b[<35;{col};10M").as_bytes())
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    master.write_all(b"\x1b[O\x1b[I").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(status.unwrap().code(), Some(255));
+    let shown = screen.lock().unwrap().screen().contents();
     assert!(
-        shows("no kitty keyboard"),
-        "the mouse or focus took the note away"
+        shown.contains("needs the kitty keyboard protocol"),
+        "{shown}"
     );
-    master.write_all(b"x").unwrap();
-    until("the note gone on a key", 5, || !shows("no kitty keyboard"));
-    let _ = delish(&s).args(["close", "under-mouse"]).output();
-    finish(&mut client, "the client ends with its session");
+    assert!(!list(&s).contains("nokitty"), "no session was opened");
+    // delish shell has no pane, so it needs no kitty keyboard
+    let out = delish(&s)
+        .args(["shell", "-c", "echo shell-ran"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(text(&out).contains("shell-ran"), "{}", text(&out));
 }
 
 #[test]
@@ -648,12 +664,9 @@ fn the_pane_renames_the_session_this_client_is_on_and_names_it_in_its_title() {
     let shows = |what: &str| screen.lock().unwrap().screen().contents().contains(what);
     until("the session listed", 10, || list(&s).contains("gumbo"));
     std::thread::sleep(Duration::from_millis(500));
-    // a terminal with the kitty keyboard says so, and no note comes
-    master.write_all(b"\x1b[?1u\x1b[?62c").unwrap();
     master.write_all(b"\x1b[96;5u").unwrap();
     until("the pane", 5, || shows("<r> rename"));
     assert!(shows("gumbo on box-rename"), "the title names the session");
-    assert!(!shows("no kitty keyboard"));
     master.write_all(b"r").unwrap();
     until("the name asked for", 5, || shows("rename gumbo to: _"));
     master.write_all(b"bisque\r").unwrap();

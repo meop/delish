@@ -395,12 +395,18 @@ impl Graph {
         let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             use std::io::Read;
+            use std::io::Write;
             let (mut r, shown) = (master.try_clone().unwrap(), shown.clone());
+            let mut w = master.try_clone().unwrap();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = r.read(&mut buf) {
                     if n == 0 {
                         break;
+                    }
+                    // a terminal with the kitty keyboard, as a client asks before its session
+                    if buf[..n].windows(KITTY_ASK.len()).any(|w| w == KITTY_ASK) {
+                        let _ = w.write_all(KITTY_ANSWER);
                     }
                     shown.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
@@ -474,6 +480,10 @@ impl Terminal {
         status.unwrap().code()
     }
 }
+
+/// what a client asks its terminal before a session, and what a terminal with the kitty keyboard answers
+const KITTY_ASK: &[u8] = b"\x1b[?u\x1b[c";
+const KITTY_ANSWER: &[u8] = b"\x1b[?0u\x1b[?62;22c";
 
 /// a session that answers each line it is given, on a terminal
 const ECHOER: &str = "stty -echo; echo ready; while read l; do echo \"got:$l\"; done";

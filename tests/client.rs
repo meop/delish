@@ -564,7 +564,14 @@ impl OnTerminal {
         while !text(&seen).contains(until) {
             match self.master.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => seen.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    // a terminal with the kitty keyboard, as a client asks before its session
+                    if buf[..n].windows(7).any(|w| w == b"\x1b[?u\x1b[c") {
+                        use std::io::Write;
+                        self.master.write_all(b"\x1b[?0u\x1b[?62;22c").unwrap();
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
             }
         }
         text(&seen)

@@ -98,36 +98,34 @@ closes its own, by who is attached to them right then, and `--detached` never cl
 
 ### The pane
 
-Ctrl+` opens delish's pane over a session drawn on a terminal, and Ctrl+` again closes it. Its title is the session's
-name, host and size (`ramen on stone · 120x40`), and it lists every session in the graph but those on pipes, with this
-client's marked `*`.
+`` Ctrl+` `` opens delish's pane over a session drawn on a terminal, and `` Ctrl+` `` again closes it. Its title is the
+session's name, host and size (`ramen on stone · 120x40`), and it lists every session in the graph but those on pipes,
+with this client's marked `*`.
 
-| key                | what it does                                                           |
-| ------------------ | ---------------------------------------------------------------------- |
-| up, down, `k`, `j` | choose a session                                                       |
-| `d`                | detach: the session keeps running, this client exits                   |
-| `o`                | detach every other client from this session, so the size is this one's |
-| Enter              | switch to it: this client attaches there, the one it was on runs on    |
-| `/`                | filter the sessions by name or host: type, Enter keeps it, Esc clears  |
-| `n`                | a new login shell on the chosen session's host, switched to            |
-| `r`                | rename the chosen session: type the name, Enter; Esc lets it go        |
-| `x` `x`            | close the chosen session for every client                              |
-| `` ` ``            | send Ctrl+` on to the session, for a delish inside it                  |
-| Esc, ``q``, Ctrl+` | close the pane (Esc clears a filter first)                             |
+| key                    | what it does                                                           |
+| ---------------------- | ---------------------------------------------------------------------- |
+| up, down, `k`, `j`     | choose a session                                                       |
+| `d`                    | detach: the session keeps running, this client exits                   |
+| `o`                    | detach every other client from this session, so the size is this one's |
+| Enter                  | switch to it: this client attaches there, the one it was on runs on    |
+| `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears  |
+| `n`                    | a new login shell on the chosen session's host, switched to            |
+| `r`                    | rename the chosen session: type the name, Enter; Esc lets it go        |
+| `x` `x`                | close the chosen session for every client                              |
+| `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it            |
+| Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                             |
 
 The pane asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
 on one. A new name is refused when a session on any host has it already, as a new session's name is. Keys are drawn in
 angle brackets, bold in amber, with `│` between one and the next, as zellij draws its own; with `NO_COLOR` set they are
 bold. The pane is drawn with ratatui, over the session's own frame.
 
-Ctrl+``needs a terminal with the kitty keyboard protocol, which tells it apart from Ctrl+Space: ghostty, Windows
-Terminal, Konsole, Kwi, kitty, foot, WezTerm. delish keeps the terminal in the protocol's first mode, with alternate
-keys, while a session is drawn, and makes each program's keys fit what it asked: what a terminal without the protocol
-sends for one that did not ask for it, and no alternate keys for one that did not ask for them. On a terminal without it
-(Ptyxis, GNOME Console and gnome-terminal, which are VTE's), a client says so once, on the bottom rows until a key is
-typed, and the session works but for the pane:``delish detach <name>`, from another shell, or closing the terminal
-leaves it running. A client whose standard input is not a terminal, or whose session is not drawn, has no pane. The end
-of a terminal's input detaches.
+A session drawn on a terminal needs the kitty keyboard protocol, which tells `` Ctrl+` `` apart from Ctrl+Space: a
+client asks the terminal before it opens or attaches, and refuses when it does not have it. `delish run`, `shell`, and a
+client whose standard input or output is not a terminal need nothing of it. delish keeps the terminal in the protocol's
+first mode, with alternate keys, while a session is drawn, and makes each program's keys fit what it asked: what a
+terminal without the protocol sends for one that did not ask for it, and no alternate keys for one that did not ask for
+them. The end of a terminal's input detaches.
 
 ### How a client ends
 
