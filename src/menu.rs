@@ -61,17 +61,14 @@ pub fn plain(line: &[Piece]) -> String {
         .collect()
 }
 
-/// the escapes as the strip names them, after the escape character
-pub fn strip_line(esc: u8) -> Vec<Piece> {
-    let e = (esc as char).to_string();
-    let mut line = vec![Piece::Key(e), Piece::Text(" then  ".into())];
+/// the escapes as the strip names them, once the escape character is typed: the keys alone, as it is typed already
+pub fn strip_line() -> Vec<Piece> {
     let keys: Vec<(String, &str)> = ESCAPES
         .iter()
         .map(|(k, name, _)| (k.to_string(), *name))
         .collect();
     let pairs: Vec<(&str, &str)> = keys.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-    line.extend(keyed(&pairs));
-    line
+    keyed(&pairs)
 }
 
 /// each key and what it does, as many pairs to a line as fit in `width` with the space before them
@@ -92,9 +89,9 @@ fn wrapped(pairs: &[(&str, &str)], width: usize) -> Vec<Vec<Piece>> {
 }
 
 /// the strip on the bottom row, the cursor and its attributes kept
-pub fn strip(esc: u8, rows: u16, cols: u16) -> String {
+pub fn strip(rows: u16, cols: u16) -> String {
     let mut line = vec![Piece::Text(" ".into())];
-    line.extend(strip_line(esc));
+    line.extend(strip_line());
     let bar = Style::now().bar;
     format!(
         "\x1b7\x1b[{rows};1H{}\x1b[m\x1b8",
@@ -762,10 +759,10 @@ mod tests {
 
     #[test]
     fn the_strip_and_notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
-        let rows = shown(10, 100, &strip(b'~', 10, 100));
+        let rows = shown(10, 100, &strip(10, 100));
         assert_eq!(
             rows[9].trim_end(),
-            " <~> then  <d> detach │ <m> sessions │ <s> status │ <.> close"
+            " <d> detach │ <m> sessions │ <s> status │ <.> close"
         );
         let text = |t: &str| vec![Piece::Text(t.into())];
         let rows = shown(10, 40, &note(&[text("one"), text("two")], 10, 40));
@@ -792,15 +789,15 @@ mod tests {
         let key =
             |s: &vt100::Screen, col| s.cell(9, col).map(|c| (c.contents().to_string(), c.bold()));
         let mut t = vt100::Parser::new(nz(10), nz(100), 0);
-        t.process(strip(b'~', 10, 100).as_bytes());
-        assert_eq!(key(t.screen(), 2), Some(("~".into(), true)));
-        assert_eq!(key(t.screen(), 5), Some(("t".into(), false)));
+        t.process(strip(10, 100).as_bytes());
+        assert_eq!(key(t.screen(), 2), Some(("d".into(), true)));
+        assert_eq!(key(t.screen(), 5), Some(("d".into(), false)));
         for c in [1, 7, 12, 30] {
-            assert!(shown(10, c, &strip(b'~', 10, c))[9].chars().count() <= c as usize);
+            assert!(shown(10, c, &strip(10, c))[9].chars().count() <= c as usize);
         }
         let mut t = vt100::Parser::new(nz(10), nz(40), 0);
         t.process(b"\x1b[3;5H");
-        t.process(strip(b'~', 10, 40).as_bytes());
+        t.process(strip(10, 40).as_bytes());
         assert_eq!(t.screen().cursor_position(), (2, 4));
     }
 }

@@ -1337,7 +1337,7 @@ impl Live {
         let (rows, cols) = (self.size.rows, self.size.cols);
         match &self.overlay {
             Overlay::None => String::new(),
-            Overlay::Strip => menu::strip(self.escape.unwrap_or(b'~'), rows, cols),
+            Overlay::Strip => menu::strip(rows, cols),
             Overlay::Note(lines) => menu::note(lines, rows, cols),
             Overlay::Menu(m) => m.paint(rows, cols),
         }
