@@ -2,8 +2,7 @@ use delish::cli::{self, Command};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let escape = std::env::var("DELISH_ESCAPE").ok();
-    let code = match cli::parse(&args, escape.as_deref()) {
+    let code = match cli::parse(&args) {
         Err(e) => {
             eprintln!("{e}");
             2

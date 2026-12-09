@@ -281,6 +281,7 @@ impl State {
 struct Typed {
     at: u64,
     held: Vec<u8>,
+    legacy: crate::keyboard::Legacy,
 }
 
 /// Shift+PageUp and Shift+PageDown, as a terminal sends them
@@ -573,7 +574,13 @@ impl Shared {
             typed.at += fresh.len() as u64;
             let (bytes, pages) = {
                 let s = self.state.lock().unwrap();
-                keys(&mut typed.held, fresh, self.pages_are_ours(&s))
+                let legacy = s.screen.as_ref().is_some_and(|screen| !screen.kitty_keys());
+                let fresh = if legacy {
+                    typed.legacy.feed(fresh)
+                } else {
+                    fresh.to_vec()
+                };
+                keys(&mut typed.held, &fresh, self.pages_are_ours(&s))
             };
             if typing(&bytes) {
                 self.unscroll_cid(cid);

@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{self, Command};
-use crate::escape::{Action, Escaper};
+use crate::keyboard::{self, Got};
 use crate::menu::{self, Choice, Item, Menu, Piece};
 use crate::msg::{self, Cid, Entry, Key, Msg, Resume, Sid, Size, Spawn};
 use crate::sock::{self, Stream};
@@ -76,7 +76,7 @@ pub fn run(command: Command) -> i32 {
                 spawn: spawn(false, argv, true),
                 client: cid(),
             },
-            None,
+            false,
         ),
         Command::Shell { command } => open(
             Msg::Open {
@@ -85,13 +85,9 @@ pub fn run(command: Command) -> i32 {
                 spawn: spawn(true, command.into_iter().collect(), true),
                 client: cid(),
             },
-            None,
+            false,
         ),
-        Command::Open {
-            target,
-            command,
-            escape,
-        } => {
+        Command::Open { target, command } => {
             let local = is_local(target.host.as_deref());
             open(
                 Msg::Open {
@@ -100,7 +96,7 @@ pub fn run(command: Command) -> i32 {
                     spawn: spawn(true, command.into_iter().collect(), local),
                     client: cid(),
                 },
-                escape,
+                true,
             )
         }
         Command::Attach {
@@ -108,7 +104,6 @@ pub fn run(command: Command) -> i32 {
             host,
             create,
             exclusive,
-            escape,
         } => open(
             Msg::Attach {
                 name,
@@ -122,7 +117,7 @@ pub fn run(command: Command) -> i32 {
                 resume: None,
                 client: cid(),
             },
-            escape,
+            true,
         ),
         Command::List { hosts, json } => list(&hosts, json),
         Command::Close { names } => done(Msg::Close { names }),
@@ -218,7 +213,8 @@ fn unexpected(m: &Msg) -> i32 {
     ))
 }
 
-fn open(request: Msg, escape: Option<u8>) -> i32 {
+/// a session's terminal taken for it; `pane`, whether Ctrl+` opens delish's pane over it
+fn open(request: Msg, pane: bool) -> i32 {
     let (stream, first) = match ask(&request) {
         Ok(a) => a,
         Err(code) => return code,
@@ -234,7 +230,7 @@ fn open(request: Msg, escape: Option<u8>) -> i32 {
     else {
         return unexpected(&first);
     };
-    session(stream, sid, name, host, key, escape, pipes)
+    session(stream, sid, name, host, key, pipes, pane)
 }
 
 fn done(request: Msg) -> i32 {
@@ -700,23 +696,25 @@ impl Incoming {
     }
 }
 
-pub fn detached_from(name: &str) -> String {
-    format!("detached from {name}; delish attach {name} to return")
+/// what a drawn session's terminal says once, when it has no kitty keyboard: Ctrl+` cannot be told from Ctrl+Space
+/// there, so it opens no pane
+pub fn no_pane(name: &str) -> Vec<Vec<Piece>> {
+    vec![
+        vec![Piece::Text(
+            "this terminal has no kitty keyboard, so Ctrl+` opens no delish pane here".into(),
+        )],
+        vec![
+            Piece::Text("to leave ".into()),
+            Piece::Text(name.into()),
+            Piece::Text(" running, close the terminal, or run ".into()),
+            Piece::Key(format!("delish detach {name}")),
+            Piece::Text(" elsewhere".into()),
+        ],
+    ]
 }
 
-/// the escapes, one line each
-pub fn help(esc: u8) -> Vec<Vec<Piece>> {
-    let e = esc as char;
-    let mut lines = vec![vec![Piece::Text("escapes, typed right after Enter".into())]];
-    lines.extend(menu::ESCAPES.iter().map(|(key, name, does)| {
-        vec![
-            Piece::Key(format!("{e}{key}")),
-            Piece::Text(format!("  {name:<9} ")),
-            Piece::Bar,
-            Piece::Text(format!(" {does}")),
-        ]
-    }));
-    lines
+pub fn detached_from(name: &str) -> String {
+    format!("detached from {name}; delish attach {name} to return")
 }
 
 /// the sessions a list answered, as the sessions box shows them: those on pipes left out, as a terminal cannot be
@@ -908,9 +906,8 @@ enum Event {
 /// what is drawn over the session
 enum Overlay {
     None,
-    Strip,
     Note(Vec<Vec<Piece>>),
-    Menu(Menu),
+    Menu(Box<Menu>),
 }
 
 fn read_loop(generation: u64, mut stream: Stream, tx: Sender<Event>) {
@@ -942,9 +939,15 @@ struct Live {
     size: Size,
     out: Outgoing,
     inc: Incoming,
-    keys: Option<Escaper>,
-    escape: Option<u8>,
     raw: Option<Taken>,
+    /// whether the keys come from a terminal, and whether Ctrl+` opens the pane on it
+    tty: bool,
+    pane: bool,
+    /// what came of the keyboard that was not yet a whole key or answer, once the mouse is taken out
+    pane_held: Vec<u8>,
+    /// while the terminal is asked whether it has the kitty keyboard, and whether it said so
+    asking: bool,
+    kitty: bool,
     /// what came of the keyboard that was not yet a whole mouse report or key
     held: Vec<u8>,
     /// the server's stream: none while the client waits to resume
@@ -956,8 +959,6 @@ struct Live {
     pending: Arc<AtomicUsize>,
     tx: Sender<Event>,
     overlay: Overlay,
-    /// when the strip shows, while the escape character waits
-    hint_at: Option<Instant>,
     /// when the sessions box asks for the sessions again
     relist_at: Option<Instant>,
 }
@@ -968,8 +969,8 @@ fn session(
     name: String,
     host: String,
     key: Key,
-    escape: Option<u8>,
     pipes: bool,
+    pane: bool,
 ) -> i32 {
     let tty = term::is_tty();
     let raw = if tty {
@@ -987,9 +988,12 @@ fn session(
         size,
         out: Outgoing::new(),
         inc: Incoming::new(name),
-        keys: tty.then(|| Escaper::new(escape)),
-        escape,
         raw,
+        tty,
+        pane,
+        pane_held: Vec::new(),
+        asking: false,
+        kitty: false,
         held: Vec::new(),
         conn: None,
         generation: 0,
@@ -999,9 +1003,11 @@ fn session(
         pending: pending.clone(),
         tx: tx.clone(),
         overlay: Overlay::None,
-        hint_at: None,
         relist_at: None,
     };
+    if live.drawn() && pane {
+        live.asking = write_all(&mut io::stdout().lock(), keyboard::ASK).is_ok();
+    }
     live.connected(stream);
     spawn_keys(tx.clone(), pending);
     if tty {
@@ -1012,7 +1018,6 @@ fn session(
         let by = [
             live.inc.ack_by(),
             live.down.as_ref().map(|r| r.at),
-            live.hint_at,
             live.relist_at,
         ]
         .into_iter()
@@ -1034,7 +1039,6 @@ fn session(
         if let Some(ack) = live.inc.ack_due(Instant::now()) {
             live.send(&ack);
         }
-        live.hint_due();
         live.relist_due();
     }
 }
@@ -1178,7 +1182,7 @@ impl Live {
                 None
             }
             Event::KeysEnd => {
-                if self.keys.is_some() {
+                if self.tty {
                     return Some(self.detach());
                 }
                 self.eof = true;
@@ -1234,63 +1238,54 @@ impl Live {
         if self.raw.is_some() && self.down.is_some() && bytes.contains(&CTRL_C) {
             return Some(self.detach());
         }
-        if self.keys.is_none() {
+        if !self.drawn() {
             let m = self.out.input(bytes);
             self.send(&m);
             return None;
         }
-        let mut typed = Vec::new();
-        if self.raw.as_ref().is_some_and(|r| r.drawn) {
-            let pieces = split_keys(&mut self.held, bytes);
-            // a note stays until a key is typed: the mouse a program like zellij asks for, the terminal saying it was
-            // focused, and a key let go (kitty's keyboard) are no key
-            let pressed = |p: &Pressed| matches!(p, Pressed::Typed(b) if key_typed(b));
-            if matches!(self.overlay, Overlay::Note(_)) && pieces.iter().any(pressed) {
-                self.unshow();
-            }
-            for piece in pieces {
-                match piece {
-                    Pressed::Typed(b) => typed.extend(b),
-                    Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
-                }
-            }
-        } else {
-            typed.extend_from_slice(bytes);
+        let pieces = split_keys(&mut self.held, bytes);
+        // a note stays until a key is typed: the mouse a program like zellij asks for, the terminal saying it was
+        // focused, and a key let go (kitty's keyboard) are no key
+        let pressed = |p: &Pressed| matches!(p, Pressed::Typed(b) if key_typed(b));
+        if matches!(self.overlay, Overlay::Note(_)) && pieces.iter().any(pressed) {
+            self.unshow();
         }
-        let escaper = self.keys.as_mut()?;
-        for action in escaper.feed(&typed) {
-            match action {
-                Action::Send(b) => {
+        let mut typed = Vec::new();
+        for piece in pieces {
+            match piece {
+                Pressed::Typed(b) => typed.extend(b),
+                Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
+            }
+        }
+        if !self.pane {
+            let m = self.out.input(&typed);
+            self.send(&m);
+            return None;
+        }
+        for got in keyboard::pane_keys(&mut self.pane_held, &typed) {
+            match got {
+                // the keys after Ctrl+`, read together with it, are the pane's
+                Got::Keys(b) if matches!(self.overlay, Overlay::Menu(_)) => {
+                    if let Some(code) = self.menu_keys(&b) {
+                        return Some(code);
+                    }
+                }
+                Got::Pane => {
+                    self.show(Overlay::Menu(Box::new(Menu::loading())));
+                    self.list(None);
+                }
+                Got::Kitty(_) if self.asking => self.kitty = true,
+                Got::Device(_) if self.asking => {
+                    self.asking = false;
+                    if !self.kitty {
+                        let name = self.inc.name().to_string();
+                        self.show(Overlay::Note(no_pane(&name)));
+                    }
+                }
+                Got::Keys(b) | Got::Kitty(b) | Got::Device(b) => {
                     let m = self.out.input(&b);
                     self.send(&m);
                 }
-                Action::Detach => return Some(self.detach()),
-                Action::Close => {
-                    self.closing = true;
-                    self.send(&Msg::CloseIt);
-                }
-                Action::Status => {
-                    let (n, h, s) = (self.inc.name(), &self.host, self.size);
-                    let line = format!("{n} on {h}, {}x{}", s.rows, s.cols);
-                    self.tell(vec![vec![Piece::Text(line)]]);
-                }
-                Action::Help => self.tell(help(self.escape.unwrap_or(b'~'))),
-                Action::Menu if self.drawn() => {
-                    self.show(Overlay::Menu(Menu::loading()));
-                    self.list(None);
-                }
-                // as ssh's escapes are, on a session not drawn: the list as lines, as `delish list` prints it
-                Action::Menu => self.list(None),
-            }
-        }
-        if self.keys.as_ref().is_some_and(Escaper::held) {
-            if self.drawn() && self.hint_at.is_none() && matches!(self.overlay, Overlay::None) {
-                self.hint_at = Some(Instant::now() + menu::HINT_AFTER);
-            }
-        } else {
-            self.hint_at = None;
-            if matches!(self.overlay, Overlay::Strip) {
-                self.unshow();
             }
         }
         None
@@ -1298,17 +1293,6 @@ impl Live {
 
     fn drawn(&self) -> bool {
         self.raw.as_ref().is_some_and(|r| r.drawn)
-    }
-
-    /// lines for the user: over a drawn session until the next key, else on stderr
-    fn tell(&mut self, lines: Vec<Vec<Piece>>) {
-        if self.drawn() {
-            self.show(Overlay::Note(lines));
-        } else {
-            for l in lines {
-                self.say(&menu::plain(&l));
-            }
-        }
     }
 
     /// the sessions asked for again, while the box is open, so it shows them as they are
@@ -1321,25 +1305,15 @@ impl Live {
         }
     }
 
-    /// the strip, once the escape character has waited long enough for its key
-    fn hint_due(&mut self) {
-        if self.hint_at.is_some_and(|t| Instant::now() >= t) {
-            self.hint_at = None;
-            if self.keys.as_ref().is_some_and(Escaper::held)
-                && matches!(self.overlay, Overlay::None)
-            {
-                self.show(Overlay::Strip);
-            }
-        }
-    }
-
     fn overlay_paint(&self) -> String {
         let (rows, cols) = (self.size.rows, self.size.cols);
         match &self.overlay {
             Overlay::None => String::new(),
-            Overlay::Strip => menu::strip(rows, cols),
             Overlay::Note(lines) => menu::note(lines, rows, cols),
-            Overlay::Menu(m) => m.paint(rows, cols),
+            Overlay::Menu(m) => {
+                let title = format!("{} on {} · {cols}x{rows}", self.inc.name(), self.host);
+                m.paint(&title, rows, cols)
+            }
         }
     }
 
@@ -1424,6 +1398,12 @@ impl Live {
             match c {
                 Choice::Close => {
                     self.unshow();
+                    return None;
+                }
+                Choice::Pass => {
+                    self.unshow();
+                    let m = self.out.input(keyboard::PANE);
+                    self.send(&m);
                     return None;
                 }
                 Choice::Detach => return Some(self.detach()),
@@ -1531,9 +1511,8 @@ impl Live {
         self.eof = false;
         self.closing = false;
         self.held.clear();
-        self.keys = self.keys.as_ref().map(|_| Escaper::new(self.escape));
+        self.pane_held.clear();
         self.overlay = Overlay::None;
-        self.hint_at = None;
         self.connected(stream);
     }
 
@@ -2164,11 +2143,10 @@ acrylic  not reachable: no route
     }
 
     #[test]
-    fn the_escapes_table_names_the_escape_character_in_use() {
-        let h: Vec<String> = help(b'^').iter().map(|l| menu::plain(l)).collect();
-        assert!(h[1].starts_with("<^d>  detach"), "{h:?}");
-        let keys: Vec<&str> = h[1..].iter().map(|l| &l[..5]).collect();
-        assert_eq!(keys, ["<^d> ", "<^m> ", "<^s> ", "<^.> "]);
+    fn a_terminal_without_the_kitty_keyboard_is_told_how_to_leave() {
+        let n: Vec<String> = no_pane("gumbo").iter().map(|l| menu::plain(l)).collect();
+        assert!(n[0].contains("no kitty keyboard"), "{n:?}");
+        assert!(n[1].contains("<delish detach gumbo>"), "{n:?}");
     }
 
     #[test]

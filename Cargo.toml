@@ -36,6 +36,11 @@ n0-future = "0.3"
 swarm-discovery = "=0.6.6"
 # the interfaces to advertise on, already iroh's
 netdev = "0.48"
+# the pane delish draws over a session: its box, list, filter and keys laid out into a buffer, which menu.rs writes
+# over the session's frame itself, as the terminal is the session's and not ratatui's; no backend
+ratatui-core = { version = "0.1", features = ["std"] }
+ratatui-widgets = { version = "0.3", default-features = false, features = ["std"] }
+unicode-width = "0.2"
 
 [dev-dependencies]
 # what a terminal would show, to check the frames against

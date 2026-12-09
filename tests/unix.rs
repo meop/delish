@@ -594,8 +594,8 @@ fn screen_of(
 }
 
 #[test]
-fn the_escapes_help_stays_up_under_a_program_that_asks_for_the_mouse_and_focus_until_a_key() {
-    let s = server("help-under-mouse");
+fn a_terminal_without_the_kitty_keyboard_is_told_so_until_a_key_whatever_the_mouse_and_focus() {
+    let s = server("no-kitty");
     let (mut master, slave) = terminal();
     let screen = screen_of(&master, 30, 120);
     // as zellij does: every mouse motion and the terminal's focus reported to the program
@@ -612,10 +612,9 @@ fn the_escapes_help_stays_up_under_a_program_that_asks_for_the_mouse_and_focus_u
         list(&s).contains("under-mouse")
     });
     std::thread::sleep(Duration::from_millis(500));
-    master.write_all(b"\r~").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    master.write_all(b"?").unwrap();
-    until("the escapes' help", 5, || shows("typed right after Enter"));
+    // the answer to the device attributes delish asks for, with none to its kitty keyboard query before it
+    master.write_all(b"\x1b[?62;22c").unwrap();
+    until("the note", 5, || shows("no kitty keyboard"));
     for col in 10..30 {
         master
             .write_all(format!("\x1b[<35;{col};10M").as_bytes())
@@ -625,19 +624,17 @@ fn the_escapes_help_stays_up_under_a_program_that_asks_for_the_mouse_and_focus_u
     master.write_all(b"\x1b[O\x1b[I").unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(
-        shows("typed right after Enter"),
-        "the mouse or focus took the help away"
+        shows("no kitty keyboard"),
+        "the mouse or focus took the note away"
     );
     master.write_all(b"x").unwrap();
-    until("the help gone on a key", 5, || {
-        !shows("typed right after Enter")
-    });
+    until("the note gone on a key", 5, || !shows("no kitty keyboard"));
     let _ = delish(&s).args(["close", "under-mouse"]).output();
     finish(&mut client, "the client ends with its session");
 }
 
 #[test]
-fn the_sessions_box_renames_the_session_this_client_is_on() {
+fn the_pane_renames_the_session_this_client_is_on_and_names_it_in_its_title() {
     let s = server("box-rename");
     let (mut master, slave) = terminal();
     let screen = screen_of(&master, 30, 120);
@@ -651,10 +648,12 @@ fn the_sessions_box_renames_the_session_this_client_is_on() {
     let shows = |what: &str| screen.lock().unwrap().screen().contents().contains(what);
     until("the session listed", 10, || list(&s).contains("gumbo"));
     std::thread::sleep(Duration::from_millis(500));
-    master.write_all(b"\r~").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    master.write_all(b"m").unwrap();
-    until("the box", 5, || shows("<r> rename"));
+    // a terminal with the kitty keyboard says so, and no note comes
+    master.write_all(b"\x1b[?1u\x1b[?62c").unwrap();
+    master.write_all(b"\x1b[96;5u").unwrap();
+    until("the pane", 5, || shows("<r> rename"));
+    assert!(shows("gumbo on box-rename"), "the title names the session");
+    assert!(!shows("no kitty keyboard"));
     master.write_all(b"r").unwrap();
     until("the name asked for", 5, || shows("rename gumbo to: _"));
     master.write_all(b"bisque\r").unwrap();
@@ -662,12 +661,10 @@ fn the_sessions_box_renames_the_session_this_client_is_on() {
         let l = list(&s);
         l.contains("bisque") && !l.contains("gumbo")
     });
-    until("the box says so", 5, || shows("renamed gumbo to bisque"));
-    master.write_all(b"\x1b").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    master.write_all(b"\r~").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    master.write_all(b"s").unwrap();
+    until("the pane says so", 5, || shows("renamed gumbo to bisque"));
+    master.write_all(b"\x1b[96;5u").unwrap();
+    until("Ctrl+` closes the pane", 5, || !shows("<r> rename"));
+    master.write_all(b"\x1b[96;5u").unwrap();
     until("the client goes on under the new name", 5, || {
         shows("bisque on box-rename")
     });

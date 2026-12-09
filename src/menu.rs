@@ -1,33 +1,26 @@
-//! What delish draws over a session on a terminal, from the client: the strip of escapes on the bottom row while the
-//! escape character waits for its key, a few lines (`~s`, `~?`) until the next key, and the sessions box (`~m`) to
-//! switch to another session, start, rename or close one, or keep this client alone on its session. Each is painted
-//! over the session's frame and painted again after every frame; taking it away is a whole frame drawn again.
+//! What delish draws over a session on a terminal, from the client: its pane, opened with Ctrl+`, to detach, switch
+//! to another session, start, rename or close one, or keep this client alone on its session; and a few lines on the
+//! bottom rows until the next key. Each is painted over the session's frame and painted again after every frame; taking
+//! it away is a whole frame drawn again. The pane is drawn with ratatui into a buffer of its own, which is written out
+//! as the terminal's escapes.
 
 use std::time::Duration;
 
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::{Constraint, Layout, Rect};
+use ratatui_core::style::{Color, Modifier, Style as Look};
+use ratatui_core::text::{Line, Span};
+use ratatui_core::widgets::{StatefulWidget, Widget};
+use ratatui_widgets::block::Block;
+use ratatui_widgets::clear::Clear;
+use ratatui_widgets::list::{List, ListItem, ListState};
+use ratatui_widgets::paragraph::Paragraph;
+use unicode_width::UnicodeWidthStr;
+
 use crate::msg::Key;
 
-/// how long the escape character waits before the strip shows, so that keys typed quickly never see it
-pub const HINT_AFTER: Duration = Duration::from_millis(300);
-
-/// how often the sessions box asks for the sessions again while it is open
+/// how often the pane asks for the sessions again while it is open
 pub const RELIST_EVERY: Duration = Duration::from_secs(2);
-
-/// the escapes after the escape character, in the order the strip and `~?` show them
-pub const ESCAPES: &[(char, &str, &str)] = &[
-    (
-        'd',
-        "detach",
-        "the session keeps running, this client exits",
-    ),
-    (
-        'm',
-        "sessions",
-        "a box to switch, start, rename or close them; a list on a session not drawn",
-    ),
-    ('s', "status", "this session's name, host and size"),
-    ('.', "close", "the session ends for every client"),
-];
 
 /// a piece of a line delish draws over a session: a key, drawn as one in angle brackets, as zellij draws its keys;
 /// text; or the bar between one key and what it does and the next
@@ -61,16 +54,6 @@ pub fn plain(line: &[Piece]) -> String {
         .collect()
 }
 
-/// the escapes as the strip names them, once the escape character is typed: the keys alone, as it is typed already
-pub fn strip_line() -> Vec<Piece> {
-    let keys: Vec<(String, &str)> = ESCAPES
-        .iter()
-        .map(|(k, name, _)| (k.to_string(), *name))
-        .collect();
-    let pairs: Vec<(&str, &str)> = keys.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-    keyed(&pairs)
-}
-
 /// each key and what it does, as many pairs to a line as fit in `width` with the space before them
 fn wrapped(pairs: &[(&str, &str)], width: usize) -> Vec<Vec<Piece>> {
     let mut lines: Vec<Vec<Piece>> = Vec::new();
@@ -88,18 +71,7 @@ fn wrapped(pairs: &[(&str, &str)], width: usize) -> Vec<Vec<Piece>> {
     lines
 }
 
-/// the strip on the bottom row, the cursor and its attributes kept
-pub fn strip(rows: u16, cols: u16) -> String {
-    let mut line = vec![Piece::Text(" ".into())];
-    line.extend(strip_line());
-    let bar = Style::now().bar;
-    format!(
-        "\x1b7\x1b[{rows};1H{}\x1b[m\x1b8",
-        styled(&line, cols as usize, bar)
-    )
-}
-
-/// lines on the bottom rows, the last on the last row, on the strip's bar
+/// lines on the bottom rows, the last on the last row, on delish's bar
 pub fn note(lines: &[Vec<Piece>], rows: u16, cols: u16) -> String {
     let bar = Style::now().bar;
     let n = lines.len().min(rows as usize);
@@ -170,15 +142,7 @@ fn styled(line: &[Piece], width: usize, base: &str) -> String {
     out
 }
 
-/// `s` cut or padded to `width` characters
-fn fit(s: &str, width: usize) -> String {
-    let mut out: String = s.chars().take(width).collect();
-    let n = out.chars().count();
-    out.extend(std::iter::repeat_n(' ', width - n));
-    out
-}
-
-/// a session in the box
+/// a session in the pane
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub name: String,
@@ -192,11 +156,13 @@ pub struct Item {
     pub here: bool,
 }
 
-/// what a key in the box asks of the client
+/// what a key in the pane asks of the client
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
-    /// the box goes, nothing else
+    /// the pane goes, nothing else
     Close,
+    /// Ctrl+` sent on to the session, for a delish inside it, and the pane goes
+    Pass,
     /// to the item's session, this one left running
     Switch(usize),
     /// a new login shell on the item's host, switched to
@@ -218,11 +184,14 @@ enum K {
     Enter,
     Esc,
     Back,
+    /// Ctrl+` pressed
+    Pane,
     Char(u8),
 }
 
 /// a key the kitty keyboard reports, from the parameters of its `CSI ... u`: `code[:shifted[:base]]`, then
-/// `modifiers[:event]`, then the text. A key let go is none, and so is one with a modifier but shift, but Ctrl-C
+/// `modifiers[:event]`, then the text. A key let go is none, and so is one with a modifier but shift, but Ctrl-C and
+/// Ctrl+` pressed
 fn kitty(params: &str) -> Option<K> {
     let mut fields = params.split(';');
     let mut codes = fields.next()?.split(':');
@@ -233,15 +202,17 @@ fn kitty(params: &str) -> Option<K> {
         .next()
         .filter(|s| !s.is_empty())
         .map_or(Some(1), |s| s.parse::<u32>().ok())?;
-    if m.next() == Some("3") {
+    let event = m.next();
+    if event == Some("3") {
         return None;
     }
     // caps lock and num lock are not modifiers here
     let held = mods.saturating_sub(1) & !(64 | 128);
     let shift = held & 1 != 0;
-    match (code, held & !1) {
-        (99, 4) => return Some(K::Esc),
-        (_, 0) => {}
+    match (code, held) {
+        (99, 4 | 5) => return Some(K::Esc),
+        (96, 4) => return (event != Some("2")).then_some(K::Pane),
+        (_, 0 | 1) => {}
         _ => return None,
     }
     Some(match code {
@@ -260,7 +231,7 @@ fn kitty(params: &str) -> Option<K> {
     })
 }
 
-/// the keys in a terminal's bytes that the box reads; any other sequence is passed over
+/// the keys in a terminal's bytes that the pane reads; any other sequence is passed over
 fn keys(bytes: &[u8]) -> Vec<K> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -270,7 +241,7 @@ fn keys(bytes: &[u8]) -> Vec<K> {
             [0x1b, b'[' | b'O', b'A', ..] => (Some(K::Up), 3),
             [0x1b, b'[' | b'O', b'B', ..] => (Some(K::Down), 3),
             [0x1b, b'[', ..] => {
-                // a CSI to its final byte; the kitty keyboard's Escape, Enter and Ctrl-C are read
+                // a CSI to its final byte; the kitty keyboard's keys are read
                 let end = rest[2..]
                     .iter()
                     .position(|b| (0x40..=0x7e).contains(b))
@@ -298,7 +269,7 @@ fn keys(bytes: &[u8]) -> Vec<K> {
     out
 }
 
-/// the sessions box
+/// delish's pane
 #[derive(Debug, Default)]
 pub struct Menu {
     items: Vec<Item>,
@@ -311,10 +282,14 @@ pub struct Menu {
     typing: Option<(String, Key, String)>,
     /// the session renamed last, under its new name, to be chosen again when the list has it
     follow: Option<(String, Key)>,
+    /// after `/`: the sessions shown are those whose name or host has this in it, whatever the case
+    filter: String,
+    /// whether the filter is being typed, which takes every key but the arrows
+    filtering: bool,
 }
 
 impl Menu {
-    /// the box while the sessions are asked for
+    /// the pane while the sessions are asked for
     pub fn loading() -> Menu {
         Menu {
             loading: true,
@@ -341,6 +316,7 @@ impl Menu {
         };
         self.items = items;
         self.loading = false;
+        self.snap();
     }
 
     /// a line under the sessions: what went wrong, or what is happening
@@ -362,9 +338,52 @@ impl Menu {
         self.typing.is_some()
     }
 
+    /// the items the filter lets through
+    fn shown(&self) -> Vec<usize> {
+        let f = self.filter.to_lowercase();
+        (0..self.items.len())
+            .filter(|&i| {
+                let it = &self.items[i];
+                f.is_empty()
+                    || it.name.to_lowercase().contains(&f)
+                    || it.host.to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+
+    /// the chosen item moved to the first one shown when the filter hides it
+    fn snap(&mut self) {
+        let shown = self.shown();
+        if !shown.contains(&self.at)
+            && let Some(&first) = shown.first()
+        {
+            self.at = first;
+        }
+        if self.ending != Some(self.at) {
+            self.ending = None;
+        }
+    }
+
+    /// the chosen item one up or down among those shown
+    fn step(&mut self, down: bool) {
+        let shown = self.shown();
+        if let Some(p) = shown.iter().position(|&i| i == self.at) {
+            let p = if down {
+                (p + 1).min(shown.len() - 1)
+            } else {
+                p.saturating_sub(1)
+            };
+            self.at = shown[p];
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Choice> {
         let mut out = Vec::new();
         for k in keys(bytes) {
+            if k == K::Pane {
+                out.push(Choice::Close);
+                continue;
+            }
             if let Some((of, key, name)) = &mut self.typing {
                 match k {
                     K::Enter if !name.is_empty() => {
@@ -385,16 +404,37 @@ impl Menu {
                 }
                 continue;
             }
+            if self.filtering {
+                match k {
+                    K::Up | K::Down => self.step(k == K::Down),
+                    K::Enter => self.filtering = false,
+                    K::Esc => {
+                        self.filtering = false;
+                        self.filter.clear();
+                    }
+                    K::Back => {
+                        self.filter.pop();
+                    }
+                    K::Char(c) if c.is_ascii_graphic() || c == b' ' => self.filter.push(c as char),
+                    _ => {}
+                }
+                self.snap();
+                continue;
+            }
             let ending = self.ending.take();
-            let has = !self.items.is_empty();
+            let has = self.shown().contains(&self.at);
             match k {
-                K::Up | K::Char(b'k') if has => self.at = self.at.saturating_sub(1),
-                K::Down | K::Char(b'j') if has => self.at = (self.at + 1).min(self.items.len() - 1),
+                K::Up | K::Char(b'k') if has => self.step(false),
+                K::Down | K::Char(b'j') if has => self.step(true),
                 K::Enter if has => out.push(if self.items[self.at].here {
                     Choice::Close
                 } else {
                     Choice::Switch(self.at)
                 }),
+                K::Char(b'/') => {
+                    self.line.clear();
+                    self.filtering = true;
+                }
                 K::Char(b'n') if has => out.push(Choice::New(self.at)),
                 K::Char(b'r') if has => {
                     self.line.clear();
@@ -414,7 +454,12 @@ impl Menu {
                 }
                 K::Char(b'o') => out.push(Choice::Alone),
                 K::Char(b'd') => out.push(Choice::Detach),
-                K::Esc | K::Char(b'q' | b'm') => out.push(Choice::Close),
+                K::Char(b'`') => out.push(Choice::Pass),
+                K::Esc if !self.filter.is_empty() => {
+                    self.filter.clear();
+                    self.snap();
+                }
+                K::Esc | K::Char(b'q') => out.push(Choice::Close),
                 _ => {}
             }
             if ending.is_some() && self.ending.is_none() {
@@ -424,104 +469,214 @@ impl Menu {
         out
     }
 
-    /// the box's rows, each the text between its borders, the chosen one marked; `height` rows at most
-    fn rows(&self, width: usize, height: usize) -> (Vec<String>, Option<usize>) {
-        let pairs: &[(&str, &str)] = if self.typing.is_some() {
+    /// the keys at the foot, for what is being done
+    fn pairs(&self) -> &'static [(&'static str, &'static str)] {
+        if self.typing.is_some() {
             &[("enter", "rename"), ("esc", "cancel")]
+        } else if self.filtering {
+            &[("enter", "keep"), ("esc", "clear")]
         } else {
             &[
                 ("d", "detach"),
                 ("o", "detach others"),
                 ("enter", "switch"),
+                ("/", "filter"),
                 ("n", "new"),
                 ("r", "rename"),
                 ("x", "close"),
                 ("esc", "back"),
             ]
-        };
-        let foot = wrapped(pairs, width);
-        let line = match &self.typing {
-            Some((of, _, name)) => Some(format!("rename {of} to: {name}_")),
-            None => (!self.line.is_empty()).then(|| self.line.clone()),
-        };
-        let fixed = 1 + 1 + usize::from(line.is_some()) + foot.len();
-        let room = height.saturating_sub(fixed).max(1);
-        let mut rows = vec![String::new()];
-        let mut chosen = None;
-        if self.loading {
-            rows.push("asking every host…".to_string());
-        } else if self.items.is_empty() {
-            rows.push("no sessions".to_string());
-        } else {
-            let w = |f: fn(&Item) -> usize| self.items.iter().map(f).max().unwrap_or(0);
-            let (nw, hw, aw) = (
-                w(|i| i.name.chars().count()),
-                w(|i| i.host.chars().count()),
-                w(|i| i.age.chars().count()),
-            );
-            let first = self
-                .at
-                .saturating_sub(room - 1)
-                .min(self.items.len().saturating_sub(room));
-            for (n, i) in self.items.iter().enumerate().skip(first).take(room) {
-                if n == self.at {
-                    chosen = Some(rows.len());
-                }
-                let mark = if i.here { '*' } else { ' ' };
-                rows.push(format!(
-                    "{mark} {:<nw$}  {:<hw$}  {:>aw$}  {}c  {}  {}",
-                    i.name, i.host, i.age, i.clients, i.command, i.cwd
-                ));
-            }
         }
-        rows.push(String::new());
-        rows.extend(line);
-        let mut rows: Vec<String> = rows.iter().map(|r| fit(&format!(" {r}"), width)).collect();
-        rows.extend(foot.into_iter().map(|f| {
-            let mut line = vec![Piece::Text(" ".into())];
-            line.extend(f);
-            styled(&line, width, "\x1b[0m")
-        }));
-        rows.truncate(height);
-        (rows, chosen.filter(|&c| c < height))
     }
 
-    /// the box in the middle of a terminal of `rows` by `cols`, the cursor kept and hidden
-    pub fn paint(&self, rows: u16, cols: u16) -> String {
-        let (rows, cols) = (rows as usize, cols as usize);
-        let width = cols
-            .min(100)
-            .saturating_sub(4)
-            .max(cols.min(20))
-            .saturating_sub(2)
-            .max(1);
-        let height = rows
-            .saturating_sub(4)
-            .max(rows.min(3))
-            .saturating_sub(2)
-            .max(1);
-        let (body, chosen) = self.rows(width, height);
-        let top = (rows.saturating_sub(body.len() + 2)) / 2 + 1;
-        let left = (cols.saturating_sub(width + 2)) / 2 + 1;
-        let title =
-            fit(" sessions ", width)
-                .replace(' ', "─")
-                .replacen("─sessions─", " sessions ", 1);
-        let mut out = format!("\x1b7\x1b[{top};{left}H\x1b[m┌{title}┐");
-        for (n, r) in body.iter().enumerate() {
-            let style = if Some(n) == chosen { "\x1b[7m" } else { "" };
-            out.push_str(&format!(
-                "\x1b[{};{left}H\x1b[m│{style}{r}\x1b[m│",
-                top + 1 + n
-            ));
+    /// the sessions shown, one row each, and which of them is chosen
+    fn rows(&self) -> (Vec<String>, Option<usize>) {
+        if self.loading {
+            return (vec![" asking every host…".into()], None);
         }
-        out.push_str(&format!(
-            "\x1b[{};{left}H\x1b[m└{}┘\x1b8\x1b[?25l",
-            top + 1 + body.len(),
-            "─".repeat(width)
-        ));
-        out
+        let shown = self.shown();
+        if shown.is_empty() {
+            let none = if self.items.is_empty() {
+                " no sessions"
+            } else {
+                " no session matches"
+            };
+            return (vec![none.into()], None);
+        }
+        let w = |f: fn(&Item) -> usize| shown.iter().map(|&i| f(&self.items[i])).max().unwrap_or(0);
+        let (nw, hw, aw) = (
+            w(|i| i.name.width()),
+            w(|i| i.host.width()),
+            w(|i| i.age.width()),
+        );
+        let rows = shown
+            .iter()
+            .map(|&n| {
+                let i = &self.items[n];
+                let mark = if i.here { '*' } else { ' ' };
+                format!(
+                    " {mark} {:<nw$}  {:<hw$}  {:>aw$}  {}c  {}  {}",
+                    i.name, i.host, i.age, i.clients, i.command, i.cwd
+                )
+            })
+            .collect();
+        (rows, shown.iter().position(|&i| i == self.at))
     }
+
+    /// the lines under the sessions: a blank, what is being typed or said, and the keys, wrapped to `width`
+    fn below(&self, width: usize) -> Vec<Line<'static>> {
+        let said = match (&self.typing, self.filtering) {
+            (Some((of, _, name)), _) => Some(format!(" rename {of} to: {name}_")),
+            (None, true) => Some(format!(" / {}_", self.filter)),
+            _ if !self.line.is_empty() => Some(format!(" {}", self.line)),
+            _ if !self.filter.is_empty() => Some(format!(" filtered by {}", self.filter)),
+            _ => None,
+        };
+        let mut lines = vec![Line::default()];
+        lines.extend(said.map(Line::from));
+        let (key, mark) = looks();
+        for pieces in wrapped(self.pairs(), width.saturating_sub(1)) {
+            let mut spans = vec![Span::raw(" ")];
+            for p in pieces {
+                match p {
+                    Piece::Key(k) => spans.extend([
+                        Span::styled("<", mark),
+                        Span::styled(k, key),
+                        Span::styled(">", mark),
+                    ]),
+                    Piece::Text(t) => spans.push(Span::raw(t)),
+                    Piece::Bar => spans.push(Span::styled("│", mark)),
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
+    /// the pane in the middle of a terminal of `rows` by `cols`, `title` on its top border, the cursor kept and hidden
+    pub fn paint(&self, title: &str, rows: u16, cols: u16) -> String {
+        let width = cols.min(100).saturating_sub(4).max(cols.min(20)).max(1);
+        let most = rows.saturating_sub(4).max(rows.min(3)).max(1);
+        let inner = usize::from(width.saturating_sub(2));
+        let (items, chosen) = self.rows();
+        let below = self.below(inner);
+        let want = 2 + 1 + items.len() + below.len();
+        let height = u16::try_from(want).unwrap_or(u16::MAX).min(most);
+        let area = Rect::new((cols - width) / 2, (rows - height) / 2, width, height);
+        let mut buf = Buffer::empty(area);
+        Clear.render(area, &mut buf);
+        let block = Block::bordered().title(Line::from(format!(" {title} ")));
+        let inside = block.inner(area);
+        block.render(area, &mut buf);
+        let [_, list, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(u16::try_from(below.len()).unwrap_or(u16::MAX)),
+        ])
+        .areas(inside);
+        let mut state = ListState::default().with_selected(chosen);
+        StatefulWidget::render(
+            List::new(items.into_iter().map(ListItem::new)).highlight_style(Modifier::REVERSED),
+            list,
+            &mut buf,
+            &mut state,
+        );
+        Paragraph::new(below).render(foot, &mut buf);
+        written(&buf)
+    }
+}
+
+/// the style of a key at the foot, and of its brackets and the bars between keys: bold in amber and dimmed; with
+/// NO_COLOR set, bold and plain
+fn looks() -> (Look, Look) {
+    let bold = Look::new().add_modifier(Modifier::BOLD);
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        (bold, Look::new())
+    } else {
+        (
+            bold.fg(Color::Indexed(214)),
+            Look::new().fg(Color::Indexed(244)),
+        )
+    }
+}
+
+/// a buffer as the escapes that draw it where it is on the terminal, the cursor kept and hidden
+fn written(buf: &Buffer) -> String {
+    let a = buf.area;
+    let mut out = String::from("\x1b7");
+    for y in a.top()..a.bottom() {
+        out.push_str(&format!("\x1b[{};{}H", y + 1, a.left() + 1));
+        let mut last = None;
+        let mut covered = 0;
+        for x in a.left()..a.right() {
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            let c = &buf[(x, y)];
+            let look = (c.fg, c.bg, c.modifier);
+            if last != Some(look) {
+                out.push_str(&sgr(c.fg, c.bg, c.modifier));
+                last = Some(look);
+            }
+            let s = match c.symbol() {
+                "" => " ",
+                s => s,
+            };
+            out.push_str(s);
+            covered = s.width().saturating_sub(1);
+        }
+    }
+    out.push_str("\x1b[m\x1b8\x1b[?25l");
+    out
+}
+
+/// the SGR that sets a cell's colours and attributes, from nothing
+fn sgr(fg: Color, bg: Color, m: Modifier) -> String {
+    let mut p = vec!["0".to_string()];
+    for (bit, n) in [
+        (Modifier::BOLD, "1"),
+        (Modifier::DIM, "2"),
+        (Modifier::ITALIC, "3"),
+        (Modifier::UNDERLINED, "4"),
+        (Modifier::REVERSED, "7"),
+        (Modifier::CROSSED_OUT, "9"),
+    ] {
+        if m.contains(bit) {
+            p.push(n.into());
+        }
+    }
+    for (c, base) in [(fg, 30), (bg, 40)] {
+        let named = |n: u8| {
+            if n < 8 {
+                base + n as u32
+            } else {
+                base + 60 + n as u32 - 8
+            }
+        };
+        match c {
+            Color::Reset => {}
+            Color::Indexed(i) => p.push(format!("{};5;{i}", base + 8)),
+            Color::Rgb(r, g, b) => p.push(format!("{};2;{r};{g};{b}", base + 8)),
+            Color::Black => p.push(named(0).to_string()),
+            Color::Red => p.push(named(1).to_string()),
+            Color::Green => p.push(named(2).to_string()),
+            Color::Yellow => p.push(named(3).to_string()),
+            Color::Blue => p.push(named(4).to_string()),
+            Color::Magenta => p.push(named(5).to_string()),
+            Color::Cyan => p.push(named(6).to_string()),
+            Color::Gray => p.push(named(7).to_string()),
+            Color::DarkGray => p.push(named(8).to_string()),
+            Color::LightRed => p.push(named(9).to_string()),
+            Color::LightGreen => p.push(named(10).to_string()),
+            Color::LightYellow => p.push(named(11).to_string()),
+            Color::LightBlue => p.push(named(12).to_string()),
+            Color::LightMagenta => p.push(named(13).to_string()),
+            Color::LightCyan => p.push(named(14).to_string()),
+            Color::White => p.push(named(15).to_string()),
+        }
+    }
+    format!("\x1b[{}m", p.join(";"))
 }
 
 #[cfg(test)]
@@ -553,6 +708,8 @@ mod tests {
         m
     }
 
+    const TITLE: &str = "ramen on stone · 80x24";
+
     fn nz(n: u16) -> std::num::NonZeroU16 {
         std::num::NonZeroU16::new(n).unwrap()
     }
@@ -566,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn the_box_opens_on_the_session_this_client_is_on() {
+    fn the_pane_opens_on_the_session_this_client_is_on() {
         let m = menu(&["kugel", "ramen", "taco"], 1);
         assert_eq!(m.chosen(), 1);
     }
@@ -580,19 +737,19 @@ mod tests {
         assert_eq!(
             m.feed(b"\x1b[A\x1b[A\x1b[A\r"),
             [Choice::Close],
-            "enter on this client's own session only closes the box"
+            "enter on this client's own session only closes the pane"
         );
     }
 
     #[test]
-    fn escape_q_ctrl_c_and_the_kitty_keyboards_escape_close_the_box() {
+    fn escape_q_ctrl_c_ctrl_backtick_and_the_kitty_keyboards_escape_close_the_pane() {
         for keys in [
             &b"\x1b"[..],
             b"q",
             b"\x03",
             b"\x1b[27u",
             b"\x1b[99;5u",
-            b"m",
+            b"\x1b[96;5u",
         ] {
             assert_eq!(menu(&["kugel"], 0).feed(keys), [Choice::Close], "{keys:?}");
         }
@@ -632,7 +789,7 @@ mod tests {
         let mut m = menu(&["kugel", "ramen"], 0);
         assert_eq!(m.feed(b"jrokrz\x7f\x08a@ q"), [], "every key is the name's");
         assert!(m.typing());
-        let rows = shown(24, 80, &m.paint(24, 80));
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
         assert!(
             rows.iter().any(|r| r.contains("rename ramen to: okaq_")),
             "{rows:#?}"
@@ -648,7 +805,7 @@ mod tests {
         assert_eq!(
             m.feed(b"q"),
             [Choice::Close],
-            "esc leaves the name, not the box"
+            "esc leaves the name, not the pane"
         );
         assert_eq!(m.feed(b"r\r"), [], "enter on no name is nothing");
     }
@@ -669,7 +826,7 @@ mod tests {
         assert_eq!(
             m.feed(b"\x1b[99;5u"),
             [Choice::Close],
-            "ctrl-c closes the box"
+            "ctrl-c closes the pane"
         );
     }
 
@@ -679,7 +836,7 @@ mod tests {
         m.feed(b"jrok");
         m.fill(vec![item("kugel", true)]);
         assert!(m.typing(), "ramen's host missed a listing");
-        let rows = shown(24, 80, &m.paint(24, 80));
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
         assert!(rows.iter().any(|r| r.contains("rename ramen to: ok_")));
         assert_eq!(m.feed(b"dx\r"), [renamed("ramen", "okdx")]);
     }
@@ -714,11 +871,17 @@ mod tests {
     }
 
     #[test]
-    fn the_box_is_drawn_in_the_middle_over_the_session_and_fits_any_terminal() {
+    fn the_pane_is_drawn_in_the_middle_over_the_session_and_fits_any_terminal() {
         let m = menu(&["kugel", "ramen"], 1);
-        let rows = shown(24, 80, &m.paint(24, 80));
-        assert_eq!(rows[0], "session text", "outside the box the session shows");
-        let top = rows.iter().position(|r| r.contains("┌ sessions ")).unwrap();
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
+        assert_eq!(
+            rows[0], "session text",
+            "outside the pane the session shows"
+        );
+        let top = rows
+            .iter()
+            .position(|r| r.contains("┌ ramen on stone · 80x24 "))
+            .unwrap();
         assert!(rows[top + 2].contains("kugel") && rows[top + 3].contains("* ramen"));
         let foot: String = rows
             .iter()
@@ -729,6 +892,7 @@ mod tests {
             "<d> detach",
             "<o> detach others",
             "<enter> switch",
+            "</> filter",
             "<n> new",
             "<r> rename",
             "<x> close",
@@ -736,38 +900,110 @@ mod tests {
         ] {
             assert!(foot.contains(pair), "{pair}: {rows:#?}");
         }
-        let narrow = shown(24, 40, &m.paint(24, 40));
+        let narrow = shown(24, 40, &m.paint(TITLE, 24, 40));
         assert!(
             narrow.iter().any(|r| r.contains("<esc> back")),
             "the keys wrap: {narrow:#?}"
         );
         for (r, c) in [(5, 10), (3, 20), (1, 1), (50, 300)] {
-            for row in shown(r, c, &m.paint(r, c)) {
+            for row in shown(r, c, &m.paint(TITLE, r, c)) {
                 assert!(row.chars().count() <= c as usize);
             }
         }
     }
 
     #[test]
-    fn the_chosen_session_stays_in_a_box_too_short_for_all_of_them() {
+    fn the_chosen_session_stays_in_a_pane_too_short_for_all_of_them() {
         let names: Vec<String> = (0..30).map(|i| format!("s{i}")).collect();
         let mut m = menu(&names.iter().map(String::as_str).collect::<Vec<_>>(), 0);
         m.feed(&[b'j'; 25]);
-        let rows = shown(12, 80, &m.paint(12, 80));
+        let rows = shown(12, 80, &m.paint(TITLE, 12, 80));
         assert!(rows.iter().any(|r| r.contains(" s25 ")), "{rows:#?}");
     }
 
     #[test]
-    fn the_strip_and_notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
-        let rows = shown(10, 100, &strip(10, 100));
-        assert_eq!(
-            rows[9].trim_end(),
-            " <d> detach │ <m> sessions │ <s> status │ <.> close"
+    fn a_backtick_sends_ctrl_backtick_on_and_its_repeat_or_release_is_nothing() {
+        let mut m = menu(&["kugel"], 0);
+        assert_eq!(m.feed(b"`"), [Choice::Pass]);
+        assert_eq!(m.feed(b"\x1b[96;5:2u\x1b[96;5:3u"), []);
+    }
+
+    #[test]
+    fn slash_filters_the_sessions_by_name_or_host_and_esc_clears_it() {
+        let mut m = menu(&["kugel", "ramen", "taco"], 0);
+        assert_eq!(m.feed(b"/RA"), [], "every key is the filter's");
+        assert_eq!(m.chosen(), 1, "the chosen one moves to what is shown");
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
+        assert!(rows.iter().any(|r| r.contains("/ RA_")), "{rows:#?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains("kugel") || r.contains("taco")),
+            "{rows:#?}"
         );
+        assert_eq!(
+            m.feed(b"\r\r"),
+            [Choice::Switch(1)],
+            "enter keeps the filter, then switches"
+        );
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
+        assert!(
+            rows.iter().any(|r| r.contains("filtered by RA")),
+            "{rows:#?}"
+        );
+        assert_eq!(m.feed(b"jk"), [], "moving stays within what is shown");
+        assert_eq!(m.chosen(), 1);
+        assert_eq!(m.feed(b"\x1b"), [], "esc clears the filter first");
+        assert_eq!(m.feed(b"j\x1b"), [Choice::Close]);
+        assert_eq!(m.chosen(), 2);
+        let mut m = menu(&["kugel"], 0);
+        m.feed(b"/zz");
+        let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
+        assert!(
+            rows.iter().any(|r| r.contains("no session matches")),
+            "{rows:#?}"
+        );
+        assert_eq!(m.feed(b"\rnrx\r"), [], "nothing to act on");
+        let mut m = menu(&["kugel", "stone"], 0);
+        m.items[1].host = "glass".into();
+        m.feed(b"/glass\r");
+        assert_eq!(m.chosen(), 1, "a host matches too");
+    }
+
+    #[test]
+    fn the_pane_draws_keys_bold_and_the_chosen_session_reversed() {
+        let m = menu(&["kugel", "ramen"], 1);
+        let mut t = vt100::Parser::new(nz(24), nz(80), 0);
+        t.process(m.paint(TITLE, 24, 80).as_bytes());
+        let s = t.screen();
+        let rows: Vec<String> = s.rows(0, 80).collect();
+        let (r, _) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.contains("* ramen"))
+            .unwrap();
+        let col = |row: &str, text: &str| row[..row.find(text).unwrap()].chars().count() as u16;
+        let c = col(&rows[r], "* ramen");
+        assert!(s.cell(r as u16, c).unwrap().inverse());
+        let (f, _) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.contains("<d> detach"))
+            .unwrap();
+        let d = col(&rows[f], "<d>") + 1;
+        assert!(s.cell(f as u16, d).unwrap().bold());
+        assert!(!s.cell(f as u16, d - 1).unwrap().bold());
+        assert!(s.hide_cursor(), "the cursor is hidden under the pane");
+    }
+
+    #[test]
+    fn notes_are_on_the_bottom_rows_and_the_cursor_is_kept() {
         let text = |t: &str| vec![Piece::Text(t.into())];
         let rows = shown(10, 40, &note(&[text("one"), text("two")], 10, 40));
+        assert_eq!((rows[8].trim(), rows[9].trim()), ("one", "two"));
         // a key is a key whatever its character, and text is text whatever it holds
         let mut t = vt100::Parser::new(nz(10), nz(40), 0);
+        t.process(b"\x1b[3;5H");
         t.process(
             note(
                 &[vec![Piece::Key(">".into()), Piece::Text(" <prod>".into())]],
@@ -784,20 +1020,14 @@ mod tests {
             bold,
             [false, true, false, false, false, false, false, false]
         );
-        assert_eq!((rows[8].trim(), rows[9].trim()), ("one", "two"));
-        // a key is drawn in its own style, and its brackets, and each piece of a line cut short still fits
-        let key =
-            |s: &vt100::Screen, col| s.cell(9, col).map(|c| (c.contents().to_string(), c.bold()));
-        let mut t = vt100::Parser::new(nz(10), nz(100), 0);
-        t.process(strip(10, 100).as_bytes());
-        assert_eq!(key(t.screen(), 2), Some(("d".into(), true)));
-        assert_eq!(key(t.screen(), 5), Some(("d".into(), false)));
-        for c in [1, 7, 12, 30] {
-            assert!(shown(10, c, &strip(10, c))[9].chars().count() <= c as usize);
-        }
-        let mut t = vt100::Parser::new(nz(10), nz(40), 0);
-        t.process(b"\x1b[3;5H");
-        t.process(strip(10, 40).as_bytes());
         assert_eq!(t.screen().cursor_position(), (2, 4));
+        for c in [1, 7, 12, 30] {
+            assert!(
+                shown(10, c, &note(&[text("a long line of text")], 10, c))[9]
+                    .chars()
+                    .count()
+                    <= c as usize
+            );
+        }
     }
 }

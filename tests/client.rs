@@ -72,12 +72,17 @@ fn next(c: &mut UnixStream) -> Msg {
 }
 
 fn attached(c: &mut UnixStream, input: u64) {
+    attached_on(c, input, true);
+}
+
+/// the session attached to, on pipes or on a pty, which a client on a terminal draws
+fn attached_on(c: &mut UnixStream, input: u64, pipes: bool) {
     let m = Msg::Attached {
         sid: [7; 16],
         name: "ramen".into(),
         host: "stone".into(),
         key: [9; 32],
-        pipes: true,
+        pipes,
         input,
     };
     msg::write(c, &m).unwrap();
@@ -567,7 +572,7 @@ impl OnTerminal {
 }
 
 #[test]
-fn on_a_terminal_keys_are_input_and_the_detach_escape_leaves_the_session_running() {
+fn on_a_terminal_keys_are_input_and_ctrl_backtick_d_leaves_the_session_running() {
     let f = fake(
         "tty-detach",
         vec![script(|c| {
@@ -575,7 +580,7 @@ fn on_a_terminal_keys_are_input_and_the_detach_escape_leaves_the_session_running
                 panic!("not an open")
             };
             assert!(!spawn.pipes());
-            attached(c, 0);
+            attached_on(c, 0, false);
             msg::write(c, &output(0, "ready")).unwrap();
             assert_eq!(
                 next(c),
@@ -590,7 +595,7 @@ fn on_a_terminal_keys_are_input_and_the_detach_escape_leaves_the_session_running
     let mut t = f.on_terminal(&["open", "ramen"]);
     t.read_until("ready");
     t.master.write_all(b"ls\r").unwrap();
-    t.master.write_all(b"~d").unwrap();
+    t.master.write_all(b"\x1b[96;5ud").unwrap();
     let shown = t.read_until("to return");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
     assert!(

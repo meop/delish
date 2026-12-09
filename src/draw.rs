@@ -197,6 +197,11 @@ impl Screen {
         self.told.cwd.as_deref()
     }
 
+    /// whether the program asked for the kitty keyboard's keys: else its keys are turned back into a terminal's own
+    pub fn kitty_keys(&self) -> bool {
+        self.term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES)
+    }
+
     /// whether the program is on its alternate screen
     pub fn alternate(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -436,7 +441,7 @@ pub fn frame(screen: &mut Screen, back: usize, selection: Option<&Selection>) ->
     ]
     .iter()
     .filter(|(m, _)| mode.contains(*m))
-    .fold(0, |a, (_, bit)| a | bit);
+    .fold(1, |a, (_, bit)| a | bit);
     let shape = match (style.shape, style.blinking) {
         (CursorShape::Hidden, _) => 0,
         (CursorShape::Block | CursorShape::HollowBlock, true) => 1,
@@ -1047,15 +1052,18 @@ mod tests {
     }
 
     #[test]
-    fn the_kitty_keyboard_flags_the_program_enabled_come_out_as_modes() {
+    fn the_kitty_keyboard_flags_the_program_enabled_come_out_as_modes_always_disambiguating() {
         let mut s = Screen::new(3, 20);
-        assert!(drawn(&mut s).contains("\x1b[=0;1u"));
+        assert!(drawn(&mut s).contains("\x1b[=1;1u"), "for the pane's key");
+        assert!(!s.kitty_keys());
         s.feed(b"\x1b[>1u");
         assert!(drawn(&mut s).contains("\x1b[=1;1u"));
-        s.feed(b"\x1b[>9u");
+        assert!(s.kitty_keys());
+        s.feed(b"\x1b[>8u");
         assert!(drawn(&mut s).contains("\x1b[=9;1u"));
         s.feed(b"\x1b[<2u");
-        assert!(drawn(&mut s).contains("\x1b[=0;1u"));
+        assert!(drawn(&mut s).contains("\x1b[=1;1u"));
+        assert!(!s.kitty_keys());
     }
 
     #[test]

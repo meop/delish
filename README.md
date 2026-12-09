@@ -64,8 +64,7 @@ help. The session commands have a letter, two or three, and a word that says it 
 and `un`/`uninstall` are left out, as trusting a machine installs nothing, and `cl` stays wut's `clean`. A host named
 like a command or an alias is reached as `open @host`.
 
-`open`, `attach` and `<host>` take `-e <char>` (or `DELISH_ESCAPE`) for the escape character, `-e none` for none. A host
-of `.` is this machine.
+A host of `.` is this machine.
 
 - A bare word is always a session's name (`gumbo`), and `@host` is always a host: `gumbo@stone` is the session on stone,
   and `@stone` is stone, for opening a session without a name. The first word after `open` is always the name or host,
@@ -78,7 +77,7 @@ of `.` is this machine.
   ls -l | wc -l` runs `ls -l` there. With none, the session is an interactive login shell. The command travels in the
   messages, not as a command line for anyone's shell, so nothing in it is quoted twice. `delish run` is the exception:
   its words are the command's argv as given, with no shell. `run` and `shell` open a session on this machine, with no
-  escapes.
+  pane.
 - A host named like one of delish's commands (`run`, `host`, `list`) is written after `--`.
 
 `delish shell [-c <command>]` runs your login shell, so your whole profile loads in the session: on Linux and macOS the
@@ -97,55 +96,46 @@ name was not found. `close --detached` closes the sessions nobody is attached to
 attached or not, the one it is typed in too; each takes hosts written `@host`, and every host with none. Each host
 closes its own, by who is attached to them right then, and `--detached` never closes a session on pipes.
 
-### Escapes
+### The pane
 
-On a terminal, right after Enter, as ssh's are:
-
-| keys | what it does                                         |
-| ---- | ---------------------------------------------------- |
-| `~d` | detach: the session keeps running, this client exits |
-| `~m` | the sessions box, below                              |
-| `~s` | this session's name, host and size                   |
-| `~.` | close: the session ends for every client             |
-
-`~?` prints these as lines, as ssh's does, for a session that is not drawn, where there is no strip to show them; `~~`
-types one `~`.
-
-A client whose standard input is not a terminal has no escapes. The end of a terminal's input detaches.
-
-The escape character waits for the key after it, and anything other than one of these goes to the session as typed:
-`~/bin/x` at the start of a line is typed as it is. On a session drawn on a terminal, a `~` left waiting 0.3 s shows the
-escapes on the bottom row; `~s` and `~?` show their lines there until the next key typed (the mouse, a terminal
-reporting its focus and a key let go are none, so a program that asks for them, such as zellij, leaves them up). Keys
-are drawn in angle brackets, bold in amber on a bar of delish's own, with `│` between one and the next, as zellij draws
-its own; with `NO_COLOR` set the bar is reversed and the keys bold.
-
-On a session that is not drawn (its output piped or redirected), `~m` prints the sessions as `delish list` does, on
-stderr. `~m` opens the sessions box over a session drawn on a terminal: every session in the graph but those on pipes,
-with this client's marked `*`.
+Ctrl+` opens delish's pane over a session drawn on a terminal, and Ctrl+` again closes it. Its title is the session's
+name, host and size (`ramen on stone · 120x40`), and it lists every session in the graph but those on pipes, with this
+client's marked `*`.
 
 | key                | what it does                                                           |
 | ------------------ | ---------------------------------------------------------------------- |
 | up, down, `k`, `j` | choose a session                                                       |
-| `d`                | detach                                                                 |
+| `d`                | detach: the session keeps running, this client exits                   |
 | `o`                | detach every other client from this session, so the size is this one's |
 | Enter              | switch to it: this client attaches there, the one it was on runs on    |
+| `/`                | filter the sessions by name or host: type, Enter keeps it, Esc clears  |
 | `n`                | a new login shell on the chosen session's host, switched to            |
 | `r`                | rename the chosen session: type the name, Enter; Esc lets it go        |
 | `x` `x`            | close the chosen session for every client                              |
-| Esc, `q`, `m`      | close the box                                                          |
+| `` ` ``            | send Ctrl+` on to the session, for a delish inside it                  |
+| Esc, ``q``, Ctrl+` | close the pane (Esc clears a filter first)                             |
 
-The box asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
-on one. A new name is refused when a session on any host has it already, as a new session's name is.
+The pane asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
+on one. A new name is refused when a session on any host has it already, as a new session's name is. Keys are drawn in
+angle brackets, bold in amber, with `│` between one and the next, as zellij draws its own; with `NO_COLOR` set they are
+bold. The pane is drawn with ratatui, over the session's own frame.
+
+Ctrl+``needs a terminal with the kitty keyboard protocol, which tells it apart from Ctrl+Space: ghostty, Windows
+Terminal, Konsole, Kwi, kitty, foot, WezTerm. delish keeps the terminal in the protocol's first mode while a session is
+drawn, and turns the keys back into what a terminal without it sends for each program that did not ask for it. On a
+terminal without it (Ptyxis, GNOME Console and gnome-terminal, which are VTE's), a client says so once, on the bottom
+rows until a key is typed, and the session works but for the pane:``delish detach <name>`, from another shell, or
+closing the terminal leaves it running. A client whose standard input is not a terminal, or whose session is not drawn,
+has no pane. The end of a terminal's input detaches.
 
 ### How a client ends
 
 | what happened                                      | it says                                               | exit code     |
 | -------------------------------------------------- | ----------------------------------------------------- | ------------- |
 | the command exited                                 | nothing                                               | the command's |
-| it detached (`~d`)                                 | `detached from ramen; delish attach ramen to return`  | 0             |
+| it detached (the pane's `d`)                       | `detached from ramen; delish attach ramen to return`  | 0             |
 | another client detached it (`detach`, `attach -d`) | `detached from ramen: detached by metal`              | 0             |
-| the session was closed (`~.`, `close`)             | `ramen was closed by metal`                           | 129           |
+| the session was closed (the pane's `x`, `close`)   | `ramen was closed by metal`                           | 129           |
 | the host's `delishd` was stopped                   | `ramen was closed by delishd on stone, which stopped` | 129           |
 | renamed after a split healed                       | `this session is now gumbo-2` (and carries on)        | —             |
 | no such session, refused key, cannot start         | `delish: ` and why                                    | 255           |

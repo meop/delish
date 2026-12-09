@@ -13,11 +13,6 @@ pub struct Cmd {
     pub flags: &'static [(&'static str, &'static str)],
 }
 
-const ESCAPE_FLAG: (&str, &str) = (
-    "-e <char>",
-    "The escape character (or DELISH_ESCAPE): one ASCII character, or none",
-);
-
 /// every command, in the groups the help lists them in
 pub const GROUPS: &[(&str, &[Cmd])] = &[
     (
@@ -27,18 +22,18 @@ pub const GROUPS: &[(&str, &[Cmd])] = &[
                 name: "open",
                 aliases: &["o", "op", "new"],
                 short: "Open a session and attach to it",
-                usage: &["open [-e <char>] [name][@host] [command...]"],
+                usage: &["open [name][@host] [command...]"],
                 long: "With no name it gets a dish's, with no host it is on this machine (a host of . is this
 machine too), and with no command it runs the login shell.",
-                flags: &[ESCAPE_FLAG],
+                flags: &[],
             },
             Cmd {
                 name: "attach",
                 aliases: &["a", "at", "join"],
                 short: "Attach to a session, wherever it is",
                 usage: &[
-                    "attach [-e <char>] [-d] name[@host]",
-                    "attach [-e <char>] [-d] name[@host] -c [@host] [command...]",
+                    "attach [-d] name[@host]",
+                    "attach [-d] name[@host] -c [@host] [command...]",
                 ],
                 long: "",
                 flags: &[
@@ -47,7 +42,6 @@ machine too), and with no command it runs the login shell.",
                         "-d",
                         "Detach every other client first, so the size is this one's",
                     ),
-                    ESCAPE_FLAG,
                 ],
             },
             Cmd {
@@ -228,7 +222,7 @@ pub fn help() -> String {
 
 Usage:
   delish <command> [arguments]
-  delish [-e <char>] <host> [command...]    open @host [command...], as ssh reads
+  delish <host> [command...]    open @host [command...], as ssh reads
 ",
     );
     let w = commands().map(|c| c.name.len()).max().unwrap_or(0);
@@ -241,7 +235,6 @@ Usage:
     table(
         &mut out,
         &[
-            ESCAPE_FLAG,
             ("-h, --help", "Help for delish"),
             ("-V, --version", "Print delish's version"),
         ],
@@ -310,11 +303,9 @@ pub struct Target {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `escape` is the byte to escape with, `None` for no escapes
     Open {
         target: Target,
         command: Option<String>,
-        escape: Option<u8>,
     },
     /// `create` is `-c`: where (`None`: this machine) and what to run (`None`: the login shell)
     Attach {
@@ -322,7 +313,6 @@ pub enum Command {
         host: Option<String>,
         create: Option<(Option<String>, Option<String>)>,
         exclusive: bool,
-        escape: Option<u8>,
     },
     Detach {
         names: Vec<String>,
@@ -367,14 +357,12 @@ pub enum Command {
     },
 }
 
-const DEFAULT_ESCAPE: u8 = b'~';
-
-/// `args` are the arguments without the program's; `escape_env` is `DELISH_ESCAPE`.
-pub fn parse(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
-    parse_words(args, escape_env).map_err(|e| format!("delish: {e}\n\n{}", help_about(args)))
+/// `args` are the arguments without the program's
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    parse_words(args).map_err(|e| format!("delish: {e}\n\n{}", help_about(args)))
 }
 
-fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
+fn parse_words(args: &[String]) -> Result<Command, String> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(Command::Help(help()));
     };
@@ -387,8 +375,8 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
         }
     }
     match command_word(first) {
-        "open" => open(rest, escape_env),
-        "attach" => attach(rest, escape_env),
+        "open" => open(rest),
+        "attach" => attach(rest),
         "detach" => Ok(Command::Detach {
             names: names("detach", rest)?,
         }),
@@ -428,7 +416,7 @@ fn parse_words(args: &[String], escape_env: Option<&str>) -> Result<Command, Str
             _ => Err("help takes a command, and an op for host".into()),
         },
         "host" => host(rest),
-        _ => shorthand(args, escape_env),
+        _ => shorthand(args),
     }
 }
 
@@ -440,9 +428,8 @@ fn no_arguments(what: &str, rest: &[String], command: Command) -> Result<Command
     }
 }
 
-fn open(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
-    let (escape, rest) = escape_flags(args)?;
-    let (target, command) = match rest.split_first() {
+fn open(args: &[String]) -> Result<Command, String> {
+    let (target, command) = match args.split_first() {
         None => (
             Target {
                 name: None,
@@ -455,15 +442,13 @@ fn open(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
     Ok(Command::Open {
         target,
         command: joined(command),
-        escape: resolve_escape(escape, escape_env)?,
     })
 }
 
-/// `delish [-e <char>] [--] <host> [command...]`
-fn shorthand(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
-    let (escape, flagged) = escape_flags(args)?;
-    let dashes = flagged.starts_with(&["--".to_string()]);
-    let rest = if dashes { &flagged[1..] } else { flagged };
+/// `delish [--] <host> [command...]`
+fn shorthand(args: &[String]) -> Result<Command, String> {
+    let dashes = args.starts_with(&["--".to_string()]);
+    let rest = if dashes { &args[1..] } else { args };
     let Some((host, command)) = rest.split_first() else {
         return Err("a host is needed".into());
     };
@@ -476,22 +461,16 @@ fn shorthand(args: &[String], escape_env: Option<&str>) -> Result<Command, Strin
             host: Some(host_word(host.strip_prefix('@').unwrap_or(host))?),
         },
         command: joined(command),
-        escape: resolve_escape(escape, escape_env)?,
     })
 }
 
-fn attach(args: &[String], escape_env: Option<&str>) -> Result<Command, String> {
-    let mut escape = None;
+fn attach(args: &[String]) -> Result<Command, String> {
     let mut exclusive = false;
     let mut create: Option<Option<String>> = None;
     let mut name: Option<Target> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-e" => {
-                i += 1;
-                escape = Some(escape_value(args.get(i))?);
-            }
             "-d" => exclusive = true,
             "-c" => {
                 let host = match args.get(i + 1) {
@@ -525,7 +504,6 @@ fn attach(args: &[String], escape_env: Option<&str>) -> Result<Command, String> 
         host,
         create: create.map(|h| (h, command)),
         exclusive,
-        escape: resolve_escape(escape, escape_env)?,
     })
 }
 
@@ -658,47 +636,6 @@ fn joined(words: &[String]) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-/// leading `-e <char>` flags, and the rest; the last one wins
-fn escape_flags(args: &[String]) -> Result<(Option<Option<u8>>, &[String]), String> {
-    let mut escape = None;
-    let mut rest = args;
-    while let Some((flag, tail)) = rest.split_first() {
-        if flag != "-e" {
-            break;
-        }
-        escape = Some(escape_value(tail.first())?);
-        rest = &tail[1..];
-    }
-    Ok((escape, rest))
-}
-
-fn escape_value(value: Option<&String>) -> Result<Option<u8>, String> {
-    match value {
-        None => Err("-e needs a character or none".into()),
-        Some(v) => escape_char("-e", v),
-    }
-}
-
-fn escape_char(from: &str, s: &str) -> Result<Option<u8>, String> {
-    let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        _ if s == "none" => Ok(None),
-        (Some(c), None) if c.is_ascii() => Ok(Some(c as u8)),
-        _ => Err(format!(
-            "{from} {s:?} is not an escape: one ASCII character, or none"
-        )),
-    }
-}
-
-/// the flag if there was one, else the environment's, else `~`
-fn resolve_escape(flag: Option<Option<u8>>, env: Option<&str>) -> Result<Option<u8>, String> {
-    match (flag, env) {
-        (Some(e), _) => Ok(e),
-        (None, Some(v)) if !v.is_empty() => escape_char("DELISH_ESCAPE", v),
-        (None, _) => Ok(Some(DEFAULT_ESCAPE)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,11 +645,11 @@ mod tests {
     }
 
     fn ok(line: &str) -> Command {
-        parse(&words(line), None).unwrap_or_else(|e| panic!("{line:?}: {e}"))
+        parse(&words(line)).unwrap_or_else(|e| panic!("{line:?}: {e}"))
     }
 
     fn err(line: &str) -> String {
-        match parse(&words(line), None) {
+        match parse(&words(line)) {
             Ok(c) => panic!("{line:?} parsed: {c:?}"),
             Err(e) => e,
         }
@@ -729,7 +666,6 @@ mod tests {
         Command::Open {
             target: target(name, host),
             command: command.map(String::from),
-            escape: Some(b'~'),
         }
     }
 
@@ -756,7 +692,7 @@ mod tests {
         let h = help_of("open --help");
         assert!(h.starts_with("Open a session and attach to it\n"), "{h}");
         assert!(h.contains("\nAliases:\n  open, o, op, new\n"), "{h}");
-        assert!(h.contains("\nUsage:\n  delish open [-e <char>]"), "{h}");
+        assert!(h.contains("\nUsage:\n  delish open [name][@host]"), "{h}");
         for line in ["o -h", "help open", "help new"] {
             assert_eq!(help_of(line), h, "{line:?}");
         }
@@ -892,9 +828,9 @@ mod tests {
             assert!(err(line).starts_with("delish: "), "{line:?}");
         }
         let empty = vec!["open".to_string(), "".to_string()];
-        assert!(parse(&empty, None).is_err());
+        assert!(parse(&empty).is_err());
         let spaced = vec!["open".to_string(), "a b".to_string()];
-        assert!(parse(&spaced, None).is_err());
+        assert!(parse(&spaced).is_err());
     }
 
     #[test]
@@ -912,7 +848,7 @@ mod tests {
         );
         let args = strings(&["stone", "echo", "a b"]);
         assert_eq!(
-            parse(&args, None).unwrap(),
+            parse(&args).unwrap(),
             open(None, Some("stone"), Some("echo a b"))
         );
     }
@@ -921,14 +857,7 @@ mod tests {
     fn a_double_dash_lets_a_host_be_named_like_a_command() {
         assert_eq!(ok("-- list"), open(None, Some("list"), None));
         assert_eq!(ok("-- open ls"), open(None, Some("open"), Some("ls")));
-        assert_eq!(
-            ok("-e none -- status"),
-            Command::Open {
-                target: target(None, Some("status")),
-                command: None,
-                escape: None
-            }
-        );
+        assert_eq!(ok("-- status"), open(None, Some("status"), None));
     }
 
     #[test]
@@ -936,7 +865,7 @@ mod tests {
         assert!(err("gumbo@stone").contains("not a host"));
         assert!(err("--").contains("a host is needed"));
         assert!(matches!(
-            parse(&strings(&["-e", "none", "--", "-weird"]), None),
+            parse(&strings(&["--", "-weird"])),
             Ok(Command::Open { target: Target { host: Some(h), .. }, .. }) if h == "-weird"
         ));
         assert!(err("-x").contains("unknown option"));
@@ -955,7 +884,6 @@ mod tests {
                     host: host.map(String::from),
                     create: None,
                     exclusive: false,
-                    escape: Some(b'~'),
                 },
                 "{line:?}"
             );
@@ -1021,7 +949,6 @@ mod tests {
                 host: Some("glass".into()),
                 create: Some((Some("stone".into()), Some("pwsh".into()))),
                 exclusive: true,
-                escape: Some(b'~'),
             }
         );
     }
@@ -1111,11 +1038,8 @@ mod tests {
         let argv = strings(&["echo", "a b", "--", "-x"]);
         let with = [vec!["run".to_string(), "--".to_string()], argv.clone()].concat();
         let without = [vec!["run".to_string()], argv.clone()].concat();
-        assert_eq!(
-            parse(&with, None).unwrap(),
-            Command::Run { argv: argv.clone() }
-        );
-        assert_eq!(parse(&without, None).unwrap(), Command::Run { argv });
+        assert_eq!(parse(&with).unwrap(), Command::Run { argv: argv.clone() });
+        assert_eq!(parse(&without).unwrap(), Command::Run { argv });
         assert!(err("run").contains("run needs a command"));
         assert!(err("run --").contains("run needs a command"));
     }
@@ -1125,7 +1049,7 @@ mod tests {
         assert_eq!(ok("shell"), Command::Shell { command: None });
         let args = strings(&["shell", "-c", "ls -l"]);
         assert_eq!(
-            parse(&args, None).unwrap(),
+            parse(&args).unwrap(),
             Command::Shell {
                 command: Some("ls -l".into())
             }
@@ -1161,83 +1085,14 @@ mod tests {
         }
     }
 
-    fn escape_of(line: &str, env: Option<&str>) -> Result<Option<u8>, String> {
-        match parse(&words(line), env)? {
-            Command::Open { escape, .. } | Command::Attach { escape, .. } => Ok(escape),
-            other => panic!("{line:?}: {other:?}"),
-        }
-    }
-
     #[test]
-    fn the_escape_is_a_tilde_without_a_flag_or_the_environment() {
-        for line in ["open", "attach gumbo", "stone"] {
-            assert_eq!(escape_of(line, None), Ok(Some(b'~')), "{line:?}");
-        }
-    }
-
-    #[test]
-    fn the_escape_flag_goes_before_the_target_of_open_attach_and_the_host_shorthand() {
+    fn there_is_no_escape_flag_any_more() {
         for line in [
             "open -e ^ gumbo@stone",
             "attach -e ^ gumbo",
-            "attach gumbo -e ^",
-            "-e ^ stone",
-            "-e ^ stone ls",
+            "-e none stone",
         ] {
-            assert_eq!(escape_of(line, None), Ok(Some(b'^')), "{line:?}");
+            assert!(parse(&words(line)).is_err(), "{line:?}");
         }
-    }
-
-    #[test]
-    fn the_escape_none_is_no_escape() {
-        assert_eq!(escape_of("open -e none gumbo@stone", None), Ok(None));
-        assert_eq!(escape_of("-e none stone", None), Ok(None));
-    }
-
-    #[test]
-    fn the_environment_sets_the_escape_when_there_is_no_flag() {
-        assert_eq!(escape_of("open", Some("^")), Ok(Some(b'^')));
-        assert_eq!(escape_of("open", Some("none")), Ok(None));
-        assert_eq!(escape_of("stone", Some("^")), Ok(Some(b'^')));
-        assert_eq!(escape_of("open", Some("")), Ok(Some(b'~')));
-    }
-
-    #[test]
-    fn the_escape_flag_wins_over_the_environment() {
-        assert_eq!(escape_of("open -e # x", Some("^")), Ok(Some(b'#')));
-        assert_eq!(escape_of("open -e none x", Some("^")), Ok(None));
-        assert_eq!(escape_of("open -e ^ x", Some("none")), Ok(Some(b'^')));
-    }
-
-    #[test]
-    fn the_last_escape_flag_wins() {
-        assert_eq!(escape_of("open -e ^ -e # x", None), Ok(Some(b'#')));
-    }
-
-    #[test]
-    fn an_escape_of_more_than_one_character_is_an_error_unless_it_is_none() {
-        for line in [
-            "open -e ab x",
-            "attach -e ab x",
-            "-e ab stone",
-            "open -e é x",
-        ] {
-            assert!(err(line).contains("not an escape"), "{line:?}");
-        }
-        assert!(err("open -e").contains("-e needs"));
-        let bad = parse(&words("open"), Some("ab")).unwrap_err();
-        assert!(bad.contains("DELISH_ESCAPE"));
-    }
-
-    #[test]
-    fn a_bad_environment_escape_does_not_stop_commands_that_have_no_escape() {
-        assert_eq!(
-            parse(&words("list"), Some("ab")),
-            Ok(Command::List {
-                hosts: vec![],
-                json: false
-            })
-        );
-        assert!(parse(&words("open -e ^"), Some("ab")).is_ok());
     }
 }

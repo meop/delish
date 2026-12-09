@@ -453,6 +453,18 @@ impl Terminal {
         self.master.write_all(keys.as_bytes()).unwrap();
     }
 
+    /// this client detached, from delish's pane
+    fn detach(&mut self) {
+        self.type_in("\x1b[96;5ud");
+    }
+
+    /// the session this client is on, `name`, closed from delish's pane: `x` twice on it, once the pane lists it
+    fn close_here(&mut self, name: &str) {
+        self.type_in("\x1b[96;5u");
+        self.wait_for(&format!("* {name} "));
+        self.type_in("xx");
+    }
+
     fn exit(&mut self) -> Option<i32> {
         let mut status = None;
         until("the client to end", 20, || {
@@ -481,7 +493,7 @@ fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
     second.wait_for("got:two");
     first.wait_for("got:two");
 
-    first.type_in("\r~d");
+    first.detach();
     first.wait_for("detached from soup");
     assert_eq!(first.exit(), Some(0));
     until("soup listed with one client", 15, || {
@@ -492,7 +504,7 @@ fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
 
     let mut again = g.on_terminal("a", &["attach", "soup"]);
     again.wait_for("got:two");
-    second.type_in("\r~.");
+    second.close_here("soup");
     assert_eq!(second.exit(), Some(129));
     again.wait_for("was closed by");
     assert_eq!(again.exit(), Some(129));
@@ -505,7 +517,7 @@ fn close_detached_closes_the_sessions_nobody_is_attached_to_and_close_all_every_
     g.trust_both("a", "b");
     let mut left = g.on_terminal("a", &["open", "left@b", ECHOER]);
     left.wait_for("ready");
-    left.type_in("\r~d");
+    left.detach();
     left.wait_for("detached from left");
     assert_eq!(left.exit(), Some(0));
     let mut kept = g.on_terminal("a", &["open", "kept@b", ECHOER]);
@@ -563,7 +575,7 @@ fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
     t.wait_for("got:during");
     t.type_in("after\r");
     t.wait_for("got:after");
-    t.type_in("\r~.");
+    t.close_here("stew");
     assert_eq!(t.exit(), Some(129));
 }
 
@@ -572,7 +584,6 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     let g = Graph::new("nesting", &["a", "b"]);
     g.trust_both("a", "b");
     // the outer session runs on b, its command the delish client of b's own delishd opening the inner session on a
-    // the Enter before the escape reaches the inner program too: one it ends would race the close
     let inner = "stty -echo; seq 1 60; echo INNER-END; cat > /dev/null";
     let home = g.home("b");
     let command = format!(
@@ -596,7 +607,8 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     t.type_in("\x1b[<64;1;1M");
     t.wait_for(" 3/");
 
-    t.type_in("\r~.");
+    // Ctrl+` is the outer client's: its pane, over the inner layer, closes the outer session
+    t.close_here("outer");
     assert_eq!(t.exit(), Some(129));
 }
 
