@@ -860,8 +860,8 @@ struct Taken {
 /// held, in SGR's encoding
 const TAKE: &str = "\x1b[22;0t\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 /// everything the session's frames may have set on the terminal, undone: the mouse, focus reports, the cursor's shape,
-/// the keyboard's extended keys, the title; then the alternate screen is left
-const GIVE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[0 q\x1b[=0;1u\x1b[?2004l\x1b[?1l\x1b>\x1b[23;0t\x1b[?1049l";
+/// the keyboard's extended keys, the title, the progress shown; then the alternate screen is left
+const GIVE: &str = "\x1b]9;4;0\x1b\\\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[0 q\x1b[=0;1u\x1b[?2004l\x1b[?1l\x1b>\x1b[23;0t\x1b[?1049l";
 
 impl Taken {
     fn new(raw: term::Raw, drawn: bool) -> Taken {
@@ -1162,6 +1162,11 @@ fn spawn_resizes(tx: Sender<Event>, mut last: Size) {
     });
 }
 
+/// the terminal's progress, busy for as long as it takes: shown while the client reconnects
+const BUSY: &str = "\x1b]9;4;3\x1b\\";
+/// the terminal's progress, cleared
+const IDLE: &str = "\x1b]9;4;0\x1b\\";
+
 impl Live {
     /// a line on stderr, ended as the terminal needs: raw mode does not turn `\n` into a return
     fn say(&self, line: &str) {
@@ -1201,6 +1206,7 @@ impl Live {
         self.generation += 1;
         if self.down.is_none() {
             self.say(&format!("reconnecting to {}…", self.host));
+            self.progress(BUSY);
         }
         self.down = Some(Retry {
             at: Instant::now() + RETRY.0,
@@ -1370,6 +1376,13 @@ impl Live {
             }
         }
         None
+    }
+
+    /// the terminal's progress (OSC 9;4), on its tab or taskbar where it shows one: a session drawn on it says so
+    fn progress(&self, osc: &str) {
+        if self.drawn() {
+            let _ = write_all(&mut io::stdout().lock(), osc.as_bytes());
+        }
     }
 
     fn drawn(&self) -> bool {
@@ -1672,6 +1685,7 @@ impl Live {
                     self.send(&Msg::CloseIt);
                 }
                 self.down = None;
+                self.progress(IDLE);
                 self.say("back");
                 None
             }
@@ -1716,6 +1730,7 @@ mod tests {
             "\x1b[=0;1u",
             "\x1b[23;0t",
             "\x1b[?1000l",
+            "\x1b]9;4;0\x1b\\",
         ] {
             assert!(GIVE.contains(undo), "{undo:?}");
         }

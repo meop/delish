@@ -142,8 +142,9 @@ that did not ask for them. The end of a terminal's input detaches.
 | a wrong command line                               | `delish: ` and why, then the usage                    | 2             |
 
 A network that drops, or a machine that sleeps, never ends a client at once: it says `reconnecting to stone…`, then
-`back`, and keeps trying (see Resume). Ctrl-C while it waits detaches. A client that goes away without a word (its
-terminal window closed) is detached, as zellij's is; a session on pipes waits for it (see Pipes).
+`back`, and keeps trying (see Resume). A session drawn on a terminal shows it busy meanwhile, on the terminal's tab or
+taskbar (OSC 9;4 progress). Ctrl-C while it waits detaches. A client that goes away without a word (its terminal window
+closed) is detached, as zellij's is; a session on pipes waits for it (see Pipes).
 
 ### List
 

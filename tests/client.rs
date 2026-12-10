@@ -634,6 +634,32 @@ fn on_a_terminal_keys_are_input_and_ctrl_backtick_d_leaves_the_session_running()
 }
 
 #[test]
+fn on_a_terminal_reconnecting_shows_busy_progress_until_it_is_back() {
+    let first = script(|c| {
+        next(c);
+        attached_on(c, 0, false);
+    });
+    let second = script(|c| {
+        next(c);
+        attached_on(c, 0, false);
+        msg::write(c, &output(0, "again")).unwrap();
+        msg::write(c, &Msg::Exit { code: 0 }).unwrap();
+    });
+    let f = fake("tty-progress", vec![first, second]);
+    let mut t = f.on_terminal(&["open", "ramen"]);
+    let shown = t.read_until("again");
+    assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    let busy = shown.find("\x1b]9;4;3\x1b\\").expect("busy progress");
+    let back = shown.find("back").expect("back");
+    let idle = shown[busy..].find("\x1b]9;4;0\x1b\\").expect("cleared") + busy;
+    assert!(
+        shown.find("reconnecting") < Some(busy) && idle < back,
+        "{shown:?}"
+    );
+    f.finish();
+}
+
+#[test]
 fn on_a_terminal_ctrl_c_while_reconnecting_detaches() {
     let f = fake(
         "tty-ctrl-c",
