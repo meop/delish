@@ -464,8 +464,13 @@ impl Shared {
             pointer: crate::draw::Pointer::default(),
             cid,
         });
-        if let Some(title) = s.screen.as_ref().and_then(|screen| screen.title()) {
-            let data = crate::draw::set_title(title);
+        let title = s.screen.as_ref().and_then(|screen| screen.title());
+        let progress = s.screen.as_ref().and_then(|screen| screen.progress());
+        if title.is_some() || progress.is_some() {
+            let mut data = title.map(crate::draw::set_title).unwrap_or_default();
+            if progress.is_some() {
+                data.extend(crate::draw::set_progress(progress));
+            }
             if let Some(c) = s.clients.last_mut() {
                 c.ctl.push_back(Msg::Redraw {
                     offset: c.next,
@@ -2210,6 +2215,25 @@ mod tests {
         let mut late = attach(&s);
         let first = late.next().unwrap();
         assert_eq!(data(&first), b"\x1b]2;my title\x1b\\");
+        s.close("test");
+    }
+
+    #[test]
+    fn the_progress_the_program_shows_reaches_a_client_that_attaches_later_with_its_title() {
+        let h = hub();
+        let s = h
+            .open(
+                "a".into(),
+                gated("printf '\\033]2;t\\007\\033]9;4;1;30\\007'; read h"),
+            )
+            .unwrap();
+        let mut a = attach(&s);
+        ready(&mut a);
+        a.input(0, b"\n");
+        until_has(&mut a, b"\x1b]9;4;1;30\x1b\\");
+        let mut late = attach(&s);
+        let first = late.next().unwrap();
+        assert_eq!(data(&first), b"\x1b]2;t\x1b\\\x1b]9;4;1;30\x1b\\");
         s.close("test");
     }
 

@@ -57,7 +57,7 @@ impl EventListener for Events {
 pub struct Heard {
     /// answers to the program's queries, for its input
     pub reply: Vec<u8>,
-    /// what every client's terminal is told: the title, the bell, the program's clipboard copies
+    /// what every client's terminal is told: the title, the bell, the program's clipboard copies, its progress
     pub tell: Vec<u8>,
 }
 
@@ -72,11 +72,16 @@ pub struct Screen {
 
 /// The directory a shell says it is in, as it tells its terminal at each prompt: OSC 9;9 (`"path"`, from a pwsh
 /// prompt, as Windows Terminal asks), which ConPTY passes through. OSC 7 is not read: its host may be another machine,
-/// one ssh'd to, and ConPTY drops it. alacritty drops OSC 9;9, so the output is read for it before. A sequence split
-/// across reads is joined.
+/// one ssh'd to, and ConPTY drops it. And the program's progress, OSC 9;4, for every client's terminal to show on its
+/// tab or taskbar. alacritty drops both, so the output is read for them before. A sequence split across reads is
+/// joined.
 #[derive(Default)]
 struct Told {
     cwd: Option<String>,
+    /// the progress shown, as its OSC's body: none once the program clears it
+    progress: Option<String>,
+    /// the progress, set or cleared since the clients were last told
+    progress_new: bool,
     state: Scan,
     body: Vec<u8>,
 }
@@ -106,6 +111,9 @@ impl Told {
                 (Scan::Osc, 0x07) | (Scan::OscEsc, b'\\') => {
                     if let Some(cwd) = cwd_told(&self.body) {
                         self.cwd = Some(cwd);
+                    } else if let Some(progress) = progress_told(&self.body) {
+                        self.progress = progress;
+                        self.progress_new = true;
                     }
                     Scan::Text
                 }
@@ -138,6 +146,38 @@ fn cwd_told(body: &[u8]) -> Option<String> {
         _ => return None,
     };
     (!path.is_empty() && !path.chars().any(char::is_control)).then(|| path.to_string())
+}
+
+/// the progress in an OSC's body, when it is OSC 9;4: `Some(None)` when it is cleared. Its state is 1 (a percentage),
+/// 2 (an error), 3 (busy, with no end known) or 4 (paused), and its percentage, when it has one, at most 100
+fn progress_told(body: &[u8]) -> Option<Option<String>> {
+    let rest = std::str::from_utf8(body).ok()?.strip_prefix("9;4")?;
+    let mut fields = match rest {
+        "" => return Some(None),
+        _ => rest.strip_prefix(';')?.split(';'),
+    };
+    let state: u8 = match fields.next()? {
+        "" => 0,
+        s => s.parse().ok()?,
+    };
+    let percent: Option<u8> = match fields.next() {
+        None | Some("") => None,
+        Some(p) => Some(p.parse().ok().filter(|p| *p <= 100)?),
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    match (state, percent) {
+        (0, _) => Some(None),
+        (1..=4, None) => Some(Some(format!("9;4;{state}"))),
+        (1..=4, Some(p)) => Some(Some(format!("9;4;{state};{p}"))),
+        _ => None,
+    }
+}
+
+/// the terminal's progress set to what an OSC 9;4 body says, or cleared
+pub fn set_progress(progress: Option<&str>) -> Vec<u8> {
+    format!("\x1b]{}\x1b\\", progress.unwrap_or("9;4;0")).into_bytes()
 }
 
 fn dims(rows: u16, cols: u16) -> TermSize {
@@ -190,6 +230,11 @@ impl Screen {
     /// the program's last title, which a client that attaches is told
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// the program's progress (OSC 9;4), which a client that attaches is told, while it shows one
+    pub fn progress(&self) -> Option<&str> {
+        self.told.progress.as_deref()
     }
 
     /// the directory the shell last said it is in (OSC 9;9), if it says
@@ -266,6 +311,9 @@ impl Screen {
     fn heard(&mut self) -> Heard {
         let events = std::mem::take(&mut *self.events.0.lock().unwrap());
         let mut heard = Heard::default();
+        if std::mem::take(&mut self.told.progress_new) {
+            heard.tell.extend(set_progress(self.progress()));
+        }
         for event in events {
             match event {
                 Event::PtyWrite(text) => heard.reply.extend(text.as_bytes()),
@@ -1387,6 +1435,7 @@ mod tests {
         assert_eq!(s.title(), Some("title"));
         for other in [
             &b"\x1b]9;4;1;50\x07"[..],
+            b"\x1b]9;4;0\x07",
             b"\x1b]7;file://stone/home/me\x07",
             b"\x1b]9;9;\"C:\\half\x07",
             b"\x1b]9;9;\x07",
@@ -1399,6 +1448,34 @@ mod tests {
         long.push(7);
         s.feed(&long);
         assert_eq!(s.told_cwd(), Some(r"D:\work"));
+    }
+
+    #[test]
+    fn the_progress_a_program_shows_is_told_to_every_client_until_it_clears_it() {
+        let mut s = Screen::new(5, 40);
+        let tell = |s: &mut Screen, b: &[u8]| s.feed(b).tell;
+        assert_eq!(s.progress(), None);
+        assert_eq!(tell(&mut s, b"\x1b]9;4;1;42\x07"), b"\x1b]9;4;1;42\x1b\\");
+        assert_eq!(s.progress(), Some("9;4;1;42"));
+        // split across reads
+        assert!(tell(&mut s, b"x\x1b]9;4;3").is_empty());
+        assert_eq!(tell(&mut s, b";\x1b\\"), b"\x1b]9;4;3\x1b\\");
+        assert_eq!(s.progress(), Some("9;4;3"));
+        for bad in [
+            &b"\x1b]9;4;9;10\x07"[..],
+            b"\x1b]9;4;1;101\x07",
+            b"\x1b]9;4;1;5;6\x07",
+            b"\x1b]9;4x\x07",
+            b"\x1b]9;9;C:\\x\x07",
+        ] {
+            assert!(tell(&mut s, bad).is_empty(), "{bad:?}");
+            assert_eq!(s.progress(), Some("9;4;3"), "{bad:?}");
+        }
+        assert_eq!(tell(&mut s, b"\x1b]9;4;2\x07"), b"\x1b]9;4;2\x1b\\");
+        assert_eq!(tell(&mut s, b"\x1b]9;4;0;0\x07"), b"\x1b]9;4;0\x1b\\");
+        assert_eq!(s.progress(), None);
+        assert_eq!(tell(&mut s, b"\x1b]9;4;4;7\x07"), b"\x1b]9;4;4;7\x1b\\");
+        assert_eq!(tell(&mut s, b"\x1b]9;4\x07"), b"\x1b]9;4;0\x1b\\");
     }
 
     #[test]
