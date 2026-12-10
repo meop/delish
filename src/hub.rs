@@ -709,6 +709,7 @@ impl Shared {
 
     fn exited(&self, code: i32) {
         let mut s = self.state.lock().unwrap();
+        crate::server::log(&format!("{} ended: exit {code}", s.name));
         s.exit = Some(code);
         self.cv.notify_all();
         self.leave_if_done(s);

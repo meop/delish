@@ -3,7 +3,7 @@
 //! graph, over [`crate::net`]. It holds the directory of every host's sessions, announces its own, and answers for the
 //! clients of this machine wherever their sessions are, passing their streams on to the session's host.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -31,13 +31,9 @@ const FORGET_AFTER: Duration = Duration::from_secs(95);
 
 /// the links as the log shows them, by host: `metal dialed [192.168.0.86:7397*, route]`, the path carrying the data
 /// starred
-fn format_links(mut links: Vec<(String, crate::net::Link)>) -> String {
-    if links.is_empty() {
-        return "none".into();
-    }
-    links.sort_by(|a, b| a.0.cmp(&b.0));
+fn format_links(links: Vec<(String, crate::net::Link)>) -> BTreeMap<String, String> {
     links
-        .iter()
+        .into_iter()
         .map(|(name, l)| {
             let paths: Vec<String> = l
                 .paths
@@ -45,10 +41,92 @@ fn format_links(mut links: Vec<(String, crate::net::Link)>) -> String {
                 .map(|(to, on)| format!("{to}{}", if *on { "*" } else { "" }))
                 .collect();
             let how = if l.dialed { "dialed" } else { "accepted" };
-            format!("{name} {how} [{}]", paths.join(", "))
+            (name, format!("{how} [{}]", paths.join(", ")))
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect()
+}
+
+/// the links that changed, for the log: each host whose link came, went or changed its path, and nothing more
+fn links_changed(
+    before: &BTreeMap<String, String>,
+    now: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut hosts: Vec<&String> = before.keys().chain(now.keys()).collect();
+    hosts.sort();
+    hosts.dedup();
+    let changed: Vec<String> = hosts
+        .into_iter()
+        .filter(|h| before.get(*h) != now.get(*h))
+        .map(|h| match now.get(h) {
+            Some(link) => format!("{h} {link}"),
+            None => format!("{h} gone"),
+        })
+        .collect();
+    (!changed.is_empty()).then(|| changed.join(", "))
+}
+
+/// a session's command as the log shows it: its program, as [`crate::session::program`] says, run by the login shell
+/// or not; on pipes or a terminal
+fn command(spawn: &Spawn) -> String {
+    let shown = match (spawn.login, spawn.argv.as_slice()) {
+        (true, []) => "a login shell".to_string(),
+        (true, [c, ..]) => {
+            let first = c.split_whitespace().next().unwrap_or_default().to_string();
+            format!(
+                "a login shell running {}",
+                crate::session::program(&[first])
+            )
+        }
+        (false, argv) => crate::session::program(argv),
+    };
+    let shown: String = shown.chars().filter(|c| !c.is_control()).collect();
+    let on = if spawn.pipes() { "pipes" } else { "a pty" };
+    format!("{shown}, on {on}")
+}
+
+/// a request that acts, as the log says it was asked for; none for one that only reads
+fn summary(m: &Msg) -> Option<String> {
+    let at = |host: &Option<String>| host.as_ref().map(|h| format!("@{h}")).unwrap_or_default();
+    Some(match m {
+        Msg::Open {
+            name, host, spawn, ..
+        } => format!(
+            "open {}{}: {}",
+            name.as_deref().unwrap_or("a session"),
+            at(host),
+            command(spawn)
+        ),
+        Msg::Attach {
+            name,
+            host,
+            create,
+            exclusive,
+            resume,
+            ..
+        } => format!(
+            "{} {name}{}{}{}",
+            if resume.is_some() { "resume" } else { "attach" },
+            at(host),
+            if *exclusive { ", alone" } else { "" },
+            match create {
+                Some((on, spawn)) => format!(", else open it{}: {}", at(on), command(spawn)),
+                None => String::new(),
+            }
+        ),
+        Msg::Close { names } => format!("close {}", names.join(", ")),
+        Msg::Detach { names } => format!("detach every client from {}", names.join(", ")),
+        Msg::Rename { name, host, to } => format!("rename {name}{} to {to}", at(host)),
+        Msg::CloseEvery { hosts, detached } => format!(
+            "close every {}session{}",
+            if *detached { "detached " } else { "" },
+            if hosts.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", hosts.join(", "))
+            }
+        ),
+        _ => return None,
+    })
 }
 
 /// whether this process is a server, which keeps the log: tests that start pieces of one in-process write nothing to
@@ -126,7 +204,7 @@ pub struct Server {
     wake: (Mutex<bool>, Condvar),
     known: Mutex<(Instant, HashSet<Key>)>,
     routes_shown: Mutex<String>,
-    links_shown: Mutex<String>,
+    links_shown: Mutex<BTreeMap<String, String>>,
     announcing: Mutex<()>,
 }
 
@@ -188,7 +266,8 @@ pub fn serve() -> io::Result<()> {
                         Ok(w) => w,
                         Err(e) => return log(&format!("connection: {e}")),
                     };
-                    if let Err(e) = s.request(Who::Local, stream, w) {
+                    let pid = crate::peer::pid(&stream);
+                    if let Err(e) = s.request(Who::Local, pid, stream, w) {
                         log(&format!("connection: {e}"));
                     }
                 });
@@ -281,6 +360,7 @@ impl Server {
     fn request<R: Read + Send + 'static, W: Write + Send + 'static>(
         self: &Arc<Self>,
         who: Who,
+        pid: Option<u32>,
         mut r: R,
         mut w: W,
     ) -> io::Result<()> {
@@ -288,6 +368,16 @@ impl Server {
         let Some(first) = msg::read(&mut r)? else {
             return Ok(());
         };
+        // who asked, for an action: the process here, or the host it came from. what only reads is not logged
+        let asked = summary(&first);
+        let from = match (&asked, who) {
+            (None, _) => String::new(),
+            (Some(_), Who::Local) => crate::peer::describe(pid),
+            (Some(_), Who::Remote(k)) => self.name_of(&k),
+        };
+        if let Some(asked) = &asked {
+            log(&format!("{from} asks: {asked}"));
+        }
         let refuse = |w: &mut W, why: String| msg::write(w, &Msg::Error(why));
         match first {
             Msg::Open { .. }
@@ -331,7 +421,9 @@ impl Server {
                     );
                 }
                 match self.open_here(name, spawn.clone()) {
-                    Ok(shared) => self.attached(who, shared, client, spawn.size, None, false, r, w),
+                    Ok(shared) => {
+                        self.attached(who, &from, shared, client, spawn.size, None, false, r, w)
+                    }
                     Err(e) => refuse(&mut w, e),
                 }
             }
@@ -390,7 +482,7 @@ impl Server {
                                 }
                                 return match self.open_here(Some(name), spawn.clone()) {
                                     Ok(shared) => self.attached(
-                                        who, shared, client, spawn.size, None, false, r, w,
+                                        who, &from, shared, client, spawn.size, None, false, r, w,
                                     ),
                                     Err(e) => refuse(&mut w, e),
                                 };
@@ -412,6 +504,7 @@ impl Server {
                 match (shared, create) {
                     (Some(shared), _) => self.attached(
                         who,
+                        &from,
                         shared,
                         client,
                         size,
@@ -422,9 +515,9 @@ impl Server {
                     ),
                     (None, Some((_, spawn))) if resume.is_none() => {
                         match self.open_here(Some(name), spawn.clone()) {
-                            Ok(shared) => {
-                                self.attached(who, shared, client, spawn.size, None, false, r, w)
-                            }
+                            Ok(shared) => self.attached(
+                                who, &from, shared, client, spawn.size, None, false, r, w,
+                            ),
                             Err(e) => refuse(&mut w, e),
                         }
                     }
@@ -563,10 +656,11 @@ impl Server {
                 "{name} was taken on another host at the same moment"
             ));
         }
+        let what = format!("{} in {}", command(&spawn), spawn.cwd);
         let opened = self.hub.open(name.clone(), spawn);
         self.dir.lock().unwrap().settle(&claim);
         let shared = opened?;
-        log(&format!("opened {name}"));
+        log(&format!("opened {name}: {what}"));
         self.announce_now();
         Ok(shared)
     }
@@ -576,6 +670,7 @@ impl Server {
     fn attached<R: Read + Send + 'static, W: Write + Send + 'static>(
         self: &Arc<Self>,
         who: Who,
+        from: &str,
         shared: Arc<Shared>,
         cid: msg::Cid,
         size: Size,
@@ -603,6 +698,15 @@ impl Server {
                 input: client.input_offset(),
             },
         )?;
+        log(&format!(
+            "{}: {} by {from}",
+            shared.name(),
+            if resume.is_some() {
+                "resumed"
+            } else {
+                "attached"
+            }
+        ));
         let control = client.waker();
         let leave = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let out = {
@@ -631,6 +735,7 @@ impl Server {
                 Ok(Some(Msg::OutputAck { output })) => control.ack(output),
                 Ok(Some(Msg::Mouse { data })) => control.mouse(&data),
                 Ok(Some(Msg::DetachMe)) => {
+                    log(&format!("{}: {from} detached", shared.name()));
                     leave.store(true, std::sync::atomic::Ordering::SeqCst);
                     control.wake();
                     break;
@@ -641,6 +746,7 @@ impl Server {
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => {
+                    log(&format!("{}: {from}'s stream ended", shared.name()));
                     control.wake();
                     break;
                 }
@@ -662,6 +768,9 @@ impl Server {
         mut w: W,
     ) -> io::Result<()> {
         let name = self.name_of(&host);
+        if let Some(asked) = summary(&first) {
+            log(&format!("{asked}: passed on to {name}"));
+        }
         let stream = self.net().and_then(|n| n.open(&host)).and_then(|s| {
             let (mut ur, mut uw) = s.split();
             // a QUIC stream reaches the other end with its first bytes: the request goes before the hello is read
@@ -1072,8 +1181,8 @@ impl Server {
             .collect();
         let shown = format_links(links);
         let mut last = self.links_shown.lock().unwrap();
-        if *last != shown {
-            log(&format!("links: {shown}"));
+        if let Some(changed) = links_changed(&last, &shown) {
+            log(&format!("links: {changed}"));
             *last = shown;
         }
     }
@@ -1150,7 +1259,7 @@ impl Policy for Server {
             return;
         };
         let (r, w) = stream.split();
-        if let Err(e) = this.request(Who::Remote(from), r, w) {
+        if let Err(e) = this.request(Who::Remote(from), None, r, w) {
             log(&format!("a request from {}: {e}", this.name_of(&from)));
         }
     }
@@ -1317,6 +1426,94 @@ fn session_check() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::msg::{Msg, Size, Spawn};
+
+    fn spawn(login: bool, argv: &[&str], piped: bool) -> Spawn {
+        Spawn {
+            size: Size { rows: 24, cols: 80 },
+            login,
+            stdin_tty: !piped,
+            stdout_tty: !piped,
+            stderr_tty: !piped,
+            cwd: "/home/me".into(),
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_acts_is_logged_as_asked_and_what_only_reads_is_not() {
+        let open = Msg::Open {
+            name: Some("gumbo".into()),
+            host: Some("metal".into()),
+            spawn: spawn(true, &["bash -s"], true),
+            client: [0; 16],
+        };
+        assert_eq!(
+            super::summary(&open).as_deref(),
+            Some("open gumbo@metal: a login shell running bash, on pipes")
+        );
+        let attach = Msg::Attach {
+            name: "okra".into(),
+            host: None,
+            size: Size { rows: 24, cols: 80 },
+            create: Some((Some("felt".into()), spawn(true, &[], false))),
+            exclusive: true,
+            resume: None,
+            client: [0; 16],
+        };
+        assert_eq!(
+            super::summary(&attach).as_deref(),
+            Some("attach okra, alone, else open it@felt: a login shell, on a pty")
+        );
+        assert_eq!(
+            super::summary(&Msg::CloseEvery {
+                hosts: vec!["glass".into()],
+                detached: true
+            })
+            .as_deref(),
+            Some("close every detached session on glass")
+        );
+        assert_eq!(
+            super::summary(&Msg::Rename {
+                name: "a".into(),
+                host: Some("b".into()),
+                to: "c".into()
+            })
+            .as_deref(),
+            Some("rename a@b to c")
+        );
+        for reads in [
+            Msg::List,
+            Msg::Route { host: "x".into() },
+            Msg::Ping { host: "x".into() },
+        ] {
+            assert_eq!(super::summary(&reads), None, "{reads:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_commands_program_is_logged_never_its_arguments() {
+        assert_eq!(
+            super::command(&spawn(
+                false,
+                &["/usr/bin/curl", "-H", "token: s3cret"],
+                false
+            )),
+            "curl, on a pty"
+        );
+        assert_eq!(
+            super::command(&spawn(true, &["/opt/x/deploy --password s3cret"], true)),
+            "a login shell running deploy, on pipes"
+        );
+        assert_eq!(
+            super::command(&spawn(true, &[], false)),
+            "a login shell, on a pty"
+        );
+    }
+
     #[test]
     fn links_are_shown_by_host_with_how_each_came_and_the_path_carrying_it_starred() {
         let link = |dialed, paths: &[(&str, bool)]| crate::net::Link {
@@ -1324,16 +1521,42 @@ mod tests {
             dialed,
             paths: paths.iter().map(|(t, on)| (t.to_string(), *on)).collect(),
         };
-        assert_eq!(super::format_links(Vec::new()), "none");
+        let shown = super::format_links(vec![
+            (
+                "metal".into(),
+                link(false, &[("route", true), ("192.168.0.86:7397", false)]),
+            ),
+            ("glass".into(), link(true, &[("192.168.0.30:7397", true)])),
+        ]);
+        let none = BTreeMap::new();
         assert_eq!(
-            super::format_links(vec![
-                (
-                    "metal".into(),
-                    link(false, &[("route", true), ("192.168.0.86:7397", false)])
-                ),
-                ("glass".into(), link(true, &[("192.168.0.30:7397", true)])),
-            ]),
-            "glass dialed [192.168.0.30:7397*], metal accepted [route*, 192.168.0.86:7397]"
+            super::links_changed(&none, &shown).as_deref(),
+            Some("glass dialed [192.168.0.30:7397*], metal accepted [route*, 192.168.0.86:7397]")
+        );
+        assert_eq!(super::links_changed(&shown, &shown), None);
+    }
+
+    #[test]
+    fn only_the_links_that_changed_are_logged() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(h, l)| (h.to_string(), l.to_string()))
+                .collect()
+        };
+        let before = map(&[
+            ("felt", "dialed [a*]"),
+            ("glass", "dialed [b*]"),
+            ("metal", "dialed [c*]"),
+        ]);
+        let now = map(&[
+            ("felt", "dialed [a*]"),
+            ("glass", "dialed [d*]"),
+            ("acrylic", "accepted [e*]"),
+        ]);
+        assert_eq!(
+            super::links_changed(&before, &now).as_deref(),
+            Some("acrylic accepted [e*], glass dialed [d*], metal gone")
         );
     }
 

@@ -205,6 +205,41 @@ fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
 }
 
 #[test]
+fn each_host_logs_who_asked_where_it_went_and_how_the_session_went() {
+    let g = Graph::new("audit", &["a", "b"]);
+    g.trust_both("a", "b");
+    let out = g.run("a", &["open", "soup@b", "exit 4"], Some(b""));
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    let log = |n: &str| std::fs::read_to_string(g.home(n).join(".delish/delishd.log")).unwrap();
+    let asked = "open soup@b: a login shell running exit, on pipes";
+    // the test's own process ran delish, and is its parent in the chain
+    let a = log("a");
+    assert!(
+        a.contains("open soup: a login shell running exit, on pipes: passed on to b"),
+        "{a}"
+    );
+    let here = a
+        .lines()
+        .find(|l| l.ends_with(&format!("asks: {asked}")))
+        .expect(&a);
+    assert!(
+        here.contains(" pid ") && here.contains("delish < "),
+        "{here}"
+    );
+    until("b's log has the session's end", 10, || {
+        log("b").contains("soup ended: exit 4")
+    });
+    let b = log("b");
+    for line in [
+        "a asks: open soup: a login shell running exit, on pipes",
+        "opened soup: a login shell running exit, on pipes in ",
+        "soup: attached by a",
+    ] {
+        assert!(b.contains(line), "{line:?} not in {b}");
+    }
+}
+
+#[test]
 fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
     let g = Graph::new("stdin", &["a", "b"]);
     g.trust_both("a", "b");
@@ -623,12 +658,29 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
 }
 
 /// the last `links:` line in `n`'s log
-fn last_links(g: &Graph, n: &str) -> String {
+/// what `n` last logged of its link to `host`: the log says each link as it changes
+fn last_link(g: &Graph, n: &str, host: &str) -> String {
+    let start = format!("{host} ");
     std::fs::read_to_string(g.home(n).join(".delish/delishd.log"))
         .unwrap_or_default()
         .lines()
         .rev()
-        .find_map(|l| l.split_once("links: ").map(|(_, s)| s.to_string()))
+        .filter_map(|l| l.split_once("links: ").map(|(_, s)| s.to_string()))
+        .find_map(|links| {
+            let at = if links.starts_with(&start) {
+                0
+            } else {
+                links.find(&format!(", {start}"))? + 2
+            };
+            let rest = &links[at..];
+            let end = rest.find("], ").map_or(rest.len(), |i| i + 1);
+            let end = if rest.starts_with(&format!("{start}gone")) {
+                start.len() + "gone".len()
+            } else {
+                end
+            };
+            Some(rest[..end].to_string())
+        })
         .unwrap_or_default()
 }
 
@@ -637,14 +689,14 @@ fn a_stopped_delishd_closes_its_links_so_its_hosts_drop_them_at_once() {
     let mut g = Graph::new("stop", &["a", "b"]);
     g.trust_both("a", "b");
     until("b linked to a", 20, || {
-        last_links(&g, "b").starts_with("a ")
+        last_link(&g, "b", "a").starts_with("a ") && last_link(&g, "b", "a") != "a gone"
     });
     let (_, a) = g.servers.iter_mut().find(|(n, _)| n == "a").unwrap();
     unsafe { libc::kill(a.id() as i32, libc::SIGTERM) };
     let _ = a.wait();
     // well inside the 30 s a link with no close takes to time out
     until("b dropped its link to a", 5, || {
-        last_links(&g, "b") == "none"
+        last_link(&g, "b", "a") == "a gone"
     });
 }
 
@@ -742,7 +794,7 @@ fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_a
             &format!("a and c direct both ways after {n} restarted, round {round}"),
             90,
             || {
-                link_ports(&last_links(&g, other), n)
+                link_ports(&last_link(&g, other, n), n)
                     .iter()
                     .any(|p| ports.contains(p))
                     && direct(&g, "a", "c")

@@ -16,6 +16,7 @@ pub mod menu;
 pub mod msg;
 pub mod names;
 pub mod net;
+pub mod peer;
 pub mod pty;
 pub mod route;
 pub mod server;

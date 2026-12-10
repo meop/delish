@@ -429,7 +429,13 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
 - `delishd` listens on a unix socket at `~/.delish/delishd.sock` (`%USERPROFILE%` on Windows), in a directory only its
   user can open (a directory `DELISH_SOCKET` moves it to is left as it is). It logs to `~/.delish/delishd.log`, which
   names each command's program but never its arguments, and starts again past a megabyte, the last one kept as
-  `delishd.log.1`. `list` shows the arguments: every host on it is yours.
+  `delishd.log.1`: at most two megabytes. `list` shows the arguments: every host on it is yours.
+- The log says who did what, on each host for its part. A request that acts (open, attach, resume, close, detach,
+  rename) is logged as asked, with who asked: on the host it was asked of, the process that ran `delish` and the
+  processes that started it (`pid 41 delish < zsh < claude asks: open soup@metal: a login shell running make, on
+  pipes`), and where it was passed on to; on the session's host, the host it came from. Then what was opened, each
+  client that attaches, detaches or whose stream ends, and the session's end with its exit code. The links to other
+  hosts are logged as each changes. What only reads (`list`, `route`, `ping`, `status`) is not logged.
 - A client's request is one message to the socket (and the server's `hello` before it), and for a session the messages
   go both ways until either ends it. Between two `delishd`s the same messages travel on a QUIC stream.
 - The command runs on a pty: `openpty` on Linux and macOS, the console's own ConPTY on Windows. It gets the server's
