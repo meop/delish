@@ -1607,6 +1607,9 @@ impl Live {
         self.held.clear();
         self.pane_held.clear();
         self.overlay = Overlay::None;
+        if self.drawn() {
+            let _ = write_all(&mut io::stdout().lock(), b"\x1b]9;4;0\x1b\\");
+        }
         self.connected(stream);
     }
 
