@@ -181,7 +181,7 @@ fn ask(request: &Msg) -> Result<(Stream, Msg), i32> {
     let mut stream = connect()?;
     msg::write(&mut stream, request).map_err(fail)?;
     match msg::read(&mut stream).map_err(fail)? {
-        Some(Msg::Error(why)) => Err(fail(why)),
+        Some(Msg::Error(why) | Msg::Lost { why }) => Err(fail(why)),
         Some(answer) => Ok((stream, answer)),
         None => Err(fail("delishd closed the connection before answering")),
     }
@@ -195,7 +195,7 @@ fn try_ask(request: &Msg) -> Result<(Stream, Msg), String> {
     let _ = s.set_read_timeout(None);
     msg::write(&mut s, request).map_err(|e| e.to_string())?;
     match msg::read(&mut s).map_err(|e| e.to_string())? {
-        Some(Msg::Error(why)) => Err(why),
+        Some(Msg::Error(why) | Msg::Lost { why }) => Err(why),
         Some(answer) => Ok((s, answer)),
         None => Err("delishd closed the connection before answering".into()),
     }

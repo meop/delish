@@ -254,6 +254,27 @@ fn an_error_answer_is_said_and_exits_255() {
 }
 
 #[test]
+fn a_stream_lost_before_the_answer_is_said_as_its_reason_and_exits_255() {
+    let f = fake(
+        "lost-unanswered",
+        vec![script(|c| {
+            next(c);
+            msg::write(
+                c,
+                &Msg::Lost {
+                    why: "the stream to metal broke".into(),
+                },
+            )
+            .unwrap();
+        })],
+    );
+    let out = f.delish(&["close", "ramen"], None);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(text(&out.stderr), "delish: the stream to metal broke\n");
+    f.finish();
+}
+
+#[test]
 fn a_client_with_no_server_says_so_and_exits_255() {
     let out = Command::new(env!("CARGO_BIN_EXE_delish"))
         .args(["list"])
