@@ -79,7 +79,6 @@ fn command(spawn: &Spawn) -> String {
         }
         (false, argv) => crate::session::program(argv),
     };
-    let shown: String = shown.chars().filter(|c| !c.is_control()).collect();
     let on = if spawn.pipes() { "pipes" } else { "a pty" };
     format!("{shown}, on {on}")
 }
@@ -139,9 +138,11 @@ pub fn log(msg: &str) {
     }
 }
 
-/// a line on the log, whole: one write, and one thread at a time between the rotation and it
+/// a line on the log, whole: one write, and one thread at a time between the rotation and it. What a client named
+/// is in it, so its control characters are dropped: no line is two, and none is written by a name
 fn log_to(path: &std::path::Path, msg: &str) {
     static ONE: Mutex<()> = Mutex::new(());
+    let msg: String = msg.chars().filter(|c| !c.is_control()).collect();
     let line = format!("{} {msg}\n", unix_secs());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     rotate(path, LOG_LIMIT);
@@ -1558,6 +1559,18 @@ mod tests {
             super::links_changed(&before, &now).as_deref(),
             Some("acrylic accepted [e*], glass dialed [d*], metal gone")
         );
+    }
+
+    #[test]
+    fn a_name_with_a_newline_is_one_line_on_the_log() {
+        let dir = std::env::temp_dir().join(format!("delish-log-one-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delishd.log");
+        super::log_to(&path, "x asks: close a\n1 forged\r\x1b[2Kline");
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log:?}");
+        assert!(log.ends_with("x asks: close a1 forged[2Kline\n"), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
