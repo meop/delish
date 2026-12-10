@@ -57,7 +57,8 @@ impl EventListener for Events {
 pub struct Heard {
     /// answers to the program's queries, for its input
     pub reply: Vec<u8>,
-    /// what every client's terminal is told: the title, the bell, the program's clipboard copies, its progress
+    /// what every client's terminal is told: the title, the bell, the program's clipboard copies, its progress, its
+    /// notifications
     pub tell: Vec<u8>,
 }
 
@@ -73,8 +74,8 @@ pub struct Screen {
 /// The directory a shell says it is in, as it tells its terminal at each prompt: OSC 9;9 (`"path"`, from a pwsh
 /// prompt, as Windows Terminal asks), which ConPTY passes through. OSC 7 is not read: its host may be another machine,
 /// one ssh'd to, and ConPTY drops it. And the program's progress, OSC 9;4, for every client's terminal to show on its
-/// tab or taskbar. alacritty drops both, so the output is read for them before. A sequence split across reads is
-/// joined.
+/// tab or taskbar, and its desktop notifications, OSC 9 and OSC 777. alacritty drops them all, so the output is read
+/// for them before. A sequence split across reads is joined.
 #[derive(Default)]
 struct Told {
     cwd: Option<String>,
@@ -82,6 +83,8 @@ struct Told {
     progress: Option<String>,
     /// the progress, set or cleared since the clients were last told
     progress_new: bool,
+    /// the notifications the program sent since the clients were last told, as each is sent on
+    notes: Vec<Vec<u8>>,
     state: Scan,
     body: Vec<u8>,
 }
@@ -114,6 +117,8 @@ impl Told {
                     } else if let Some(progress) = progress_told(&self.body) {
                         self.progress = progress;
                         self.progress_new = true;
+                    } else if let Some(note) = note_told(&self.body) {
+                        self.notes.push(note);
                     }
                     Scan::Text
                 }
@@ -173,6 +178,29 @@ fn progress_told(body: &[u8]) -> Option<Option<String>> {
         (1..=4, Some(p)) => Some(Some(format!("9;4;{state};{p}"))),
         _ => None,
     }
+}
+
+/// a desktop notification in an OSC's body, as the terminal is to be told it: OSC 9's text (iTerm2's; ConEmu's
+/// numbered commands, `9;4` and the rest, are not one), or OSC 777's `notify;title;body` (rxvt's). Control characters
+/// are dropped, and one cut short at [`TOLD_MAX`] is not sent
+fn note_told(body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() >= TOLD_MAX {
+        return None;
+    }
+    let body = std::str::from_utf8(body).ok()?;
+    if let Some(text) = body.strip_prefix("9;") {
+        let numbered = text
+            .split(';')
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let text = clean(text);
+        return (!numbered && !text.is_empty())
+            .then(|| format!("\x1b]9;{text}\x1b\\").into_bytes());
+    }
+    let (title, text) = body.strip_prefix("777;notify;")?.split_once(';')?;
+    let (title, text) = (clean(title), clean(text));
+    (!title.is_empty() || !text.is_empty())
+        .then(|| format!("\x1b]777;notify;{title};{text}\x1b\\").into_bytes())
 }
 
 /// the terminal's progress set to what an OSC 9;4 body says, or cleared
@@ -313,6 +341,9 @@ impl Screen {
         let mut heard = Heard::default();
         if std::mem::take(&mut self.told.progress_new) {
             heard.tell.extend(set_progress(self.progress()));
+        }
+        for note in std::mem::take(&mut self.told.notes) {
+            heard.tell.extend(note);
         }
         for event in events {
             match event {
@@ -1465,7 +1496,7 @@ mod tests {
             &b"\x1b]9;4;9;10\x07"[..],
             b"\x1b]9;4;1;101\x07",
             b"\x1b]9;4;1;5;6\x07",
-            b"\x1b]9;4x\x07",
+            b"\x1b]9;4;x\x07",
             b"\x1b]9;9;C:\\x\x07",
         ] {
             assert!(tell(&mut s, bad).is_empty(), "{bad:?}");
@@ -1476,6 +1507,41 @@ mod tests {
         assert_eq!(s.progress(), None);
         assert_eq!(tell(&mut s, b"\x1b]9;4;4;7\x07"), b"\x1b]9;4;4;7\x1b\\");
         assert_eq!(tell(&mut s, b"\x1b]9;4\x07"), b"\x1b]9;4;0\x1b\\");
+    }
+
+    #[test]
+    fn a_notification_the_program_sends_is_told_to_every_client_once() {
+        let mut s = Screen::new(5, 40);
+        let tell = |s: &mut Screen, b: &[u8]| s.feed(b).tell;
+        assert_eq!(
+            tell(&mut s, b"\x1b]9;build done\x07"),
+            b"\x1b]9;build done\x1b\\"
+        );
+        assert_eq!(
+            tell(&mut s, b"\x1b]777;notify;make;all; 3 targets\x1b\\"),
+            b"\x1b]777;notify;make;all; 3 targets\x1b\\"
+        );
+        // split across reads, control characters dropped
+        assert!(tell(&mut s, b"\x1b]9;a\x01").is_empty());
+        assert_eq!(tell(&mut s, b"b\x07"), b"\x1b]9;ab\x1b\\");
+        for not in [
+            &b"\x1b]9;9;C:\\x\x07"[..],
+            b"\x1b]9;12\x07",
+            b"\x1b]9;4;x\x07",
+            b"\x1b]9;\x07",
+            b"\x1b]777;notify;no body\x07",
+            b"\x1b]777;other;a;b\x07",
+        ] {
+            assert!(tell(&mut s, not).is_empty(), "{not:?}");
+        }
+        let mut long = b"\x1b]9;".to_vec();
+        long.extend(std::iter::repeat_n(b'a', TOLD_MAX + 10));
+        long.push(7);
+        assert!(tell(&mut s, &long).is_empty());
+        assert!(
+            tell(&mut s, b"x").is_empty(),
+            "a notification is told once, never again"
+        );
     }
 
     #[test]

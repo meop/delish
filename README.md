@@ -374,9 +374,10 @@ terminal shows them, the same in every terminal at every size.
 - What the program says to its terminal passes through to every client's: OSC 8 hyperlinks (cell by cell), the window
   title (and a client's own title comes back when it detaches), the bell, the cursor's shape, focus reports when it asks
   for them, the kitty keyboard protocol's extended keys, bracketed paste, application keys, underline styles and
-  colours, the program's own clipboard copies (OSC 52), and its progress (OSC 9;4), which a terminal shows on its tab or
-  taskbar. Synchronized updates (`?2026`) are drawn whole. Inline images (sixel, the kitty graphics protocol) do not
-  pass through a delish layer.
+  colours, the program's own clipboard copies (OSC 52), its progress (OSC 9;4), which a terminal shows on its tab or
+  taskbar, and its desktop notifications (OSC 9 and OSC 777, which ghostty shows); a session no client is attached to
+  sends them to nobody. Synchronized updates (`?2026`) are drawn whole. Inline images (sixel, the kitty graphics
+  protocol) do not pass through a delish layer.
 - What a program asks its terminal is answered by delish's own screen, never by the client's terminal: the cursor's
   position, the device attributes, the colours (`OSC 4`, `10`, `11`; a dark theme with xterm's palette unless the
   program set them), the window's size in cells and pixels.
