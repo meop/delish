@@ -173,6 +173,8 @@ pub enum Choice {
     Alone,
     /// this client detached
     Detach,
+    /// this client's view shows the prompt before its top (true) or after it, the pane gone
+    Prompt(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +454,8 @@ impl Menu {
                 }
                 K::Char(b'o') => out.push(Choice::Alone),
                 K::Char(b'd') => out.push(Choice::Detach),
+                K::Char(b'[') => out.push(Choice::Prompt(true)),
+                K::Char(b']') => out.push(Choice::Prompt(false)),
                 K::Char(b'`') => out.push(Choice::Pass),
                 K::Esc if !self.filter.is_empty() => {
                     self.filter.clear();
@@ -482,6 +486,7 @@ impl Menu {
                 ("n", "new"),
                 ("r", "rename"),
                 ("x", "close"),
+                ("[ ]", "prompts"),
                 ("esc", "back"),
             ]
         }
@@ -772,6 +777,7 @@ mod tests {
             m.feed(b"jnod"),
             [Choice::New(1), Choice::Alone, Choice::Detach]
         );
+        assert_eq!(m.feed(b"[]"), [Choice::Prompt(true), Choice::Prompt(false)]);
     }
 
     fn renamed(name: &str, to: &str) -> Choice {
@@ -894,6 +900,7 @@ mod tests {
             "<n> new",
             "<r> rename",
             "<x> close",
+            "<[ ]> prompts",
             "<esc> back",
         ] {
             assert!(foot.contains(pair), "{pair}: {rows:#?}");

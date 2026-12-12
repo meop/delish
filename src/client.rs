@@ -1498,6 +1498,17 @@ impl Live {
                     return None;
                 }
                 Choice::Detach => return Some(self.detach()),
+                Choice::Prompt(back) => {
+                    self.unshow();
+                    let jump = if back {
+                        keyboard::PROMPT_BACK
+                    } else {
+                        keyboard::PROMPT_ON
+                    };
+                    let m = self.out.input(jump);
+                    self.send(&m);
+                    return None;
+                }
                 Choice::Alone => {
                     let request = Msg::Attach {
                         name: self.inc.name().to_string(),

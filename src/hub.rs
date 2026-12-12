@@ -219,6 +219,24 @@ struct State {
     idle_since: Option<Instant>,
 }
 
+impl ClientState {
+    /// the output that scrolled the screen since this client was drawn, taken into its view: a view that is back, and
+    /// a selection, stay on their lines
+    fn catch_up(&mut self, screen: &crate::draw::Screen) {
+        let total = screen.scrollback();
+        let more = total.saturating_sub(self.seen);
+        if more > 0 {
+            if self.back > 0 {
+                self.back += more;
+            }
+            if let Some(sel) = self.pointer.selection.take() {
+                self.pointer.selection = screen.scrolled(sel, more);
+            }
+        }
+        self.seen = total;
+    }
+}
+
 impl State {
     fn start(&self) -> u64 {
         self.log.front().map_or(self.end, |c| c.offset)
@@ -286,26 +304,34 @@ struct Typed {
 const PAGE_UP: &[u8] = b"\x1b[5;2~";
 const PAGE_DOWN: &[u8] = b"\x1b[6;2~";
 
-/// what a client typed, for the program, and the pages it asked to scroll (true: further back), when those keys are
-/// delish's (`ours`): the rest goes to the program as it came. The start of a page key cut off at the end waits in
-/// `held` for the rest; a lone ESC or ESC [ goes on at once, as a key of its own
-fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<bool>) {
+/// a move of a client's view that it asked for in its input (true: further back)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    /// Shift+PageUp or Shift+PageDown
+    Page(bool),
+    /// the pane's jump to the prompt before or after the view's top
+    Prompt(bool),
+}
+
+/// what a client typed, for the program, and the moves of its view it asked for. The page keys are delish's when
+/// `ours`, else the program's; the pane's prompt jumps are always delish's. The start of one cut off at the end waits
+/// in `held` for the rest; a lone ESC, ESC [ or ESC _ goes on at once, as a key of its own
+fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
+    use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
-    if !ours {
-        return (all, Vec::new());
+    let mut found = vec![(PROMPT_BACK, Nav::Prompt(true)), (PROMPT_ON, Nav::Prompt(false))];
+    if ours {
+        found.extend([(PAGE_UP, Nav::Page(true)), (PAGE_DOWN, Nav::Page(false))]);
     }
-    let (mut typed, mut pages) = (Vec::new(), Vec::new());
+    let (mut typed, mut navs) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < all.len() {
         let rest = &all[i..];
-        if let Some((key, up)) = [(PAGE_UP, true), (PAGE_DOWN, false)]
-            .into_iter()
-            .find(|(k, _)| rest.starts_with(k))
-        {
-            pages.push(up);
+        if let Some((key, nav)) = found.iter().find(|(k, _)| rest.starts_with(k)) {
+            navs.push(*nav);
             i += key.len();
-        } else if rest.len() > 2 && (PAGE_UP.starts_with(rest) || PAGE_DOWN.starts_with(rest)) {
+        } else if rest.len() > 2 && found.iter().any(|(k, _)| k.starts_with(rest)) {
             *held = rest.to_vec();
             break;
         } else {
@@ -313,7 +339,7 @@ fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<bool>) {
             i += 1;
         }
     }
-    (typed, pages)
+    (typed, navs)
 }
 
 /// whether typed bytes are more than the terminal telling the program it was focused or not
@@ -573,7 +599,7 @@ impl Shared {
         let fresh = &data[skip..];
         if !fresh.is_empty() {
             typed.at += fresh.len() as u64;
-            let (bytes, pages) = {
+            let (bytes, navs) = {
                 let s = self.state.lock().unwrap();
                 let asked = s
                     .screen
@@ -585,8 +611,11 @@ impl Shared {
             if typing(&bytes) {
                 self.unscroll_cid(cid);
             }
-            for up in pages {
-                self.page(cid, up);
+            for nav in navs {
+                match nav {
+                    Nav::Page(up) => self.page(cid, up),
+                    Nav::Prompt(back) => self.prompt(cid, back),
+                }
             }
             if !bytes.is_empty()
                 && let Some(session) = self.session.get()
@@ -622,6 +651,35 @@ impl Shared {
         if let Some(id) = id {
             let page = i32::from(rows.saturating_sub(2).max(1));
             self.scroll(id, if up { page } else { -page });
+        }
+    }
+
+    /// a client's view moved so the prompt before its top (`back`), or after it, is its top line; with none after, the
+    /// live screen
+    fn prompt(&self, cid: &Cid, back: bool) {
+        let mut s = self.state.lock().unwrap();
+        let Some(id) = Self::id_of(&s, cid) else {
+            return;
+        };
+        let State {
+            screen, clients, ..
+        } = &mut *s;
+        let (Some(screen), Some(c)) = (screen.as_ref(), clients.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        // the jump is to a line of the screen as it is now, which the view may not have caught up with
+        c.catch_up(screen);
+        let top = -(c.back as i32);
+        let to = match screen.prompt_from(top, back) {
+            Some(line) => usize::try_from(-line).unwrap_or(0),
+            None if back => return,
+            None => 0,
+        };
+        if to != c.back {
+            c.back = to;
+            c.dirty = true;
+            self.cv.notify_all();
         }
     }
 
@@ -1042,24 +1100,13 @@ impl Client {
                     s = sh.cv.wait(s).unwrap();
                     continue;
                 }
-                let total = screen.scrollback();
-                let more = total.saturating_sub(c.seen);
-                if more > 0 {
-                    // output scrolled the screen: a view that is back, and a selection, stay on their lines
-                    if c.back > 0 {
-                        c.back += more;
-                    }
-                    if let Some(sel) = c.pointer.selection.take() {
-                        c.pointer.selection = screen.scrolled(sel, more);
-                    }
-                }
+                c.catch_up(screen);
                 let (f, back) = crate::draw::frame(screen, c.back, c.pointer.selection.as_ref());
                 let data = match (&c.frame, c.redraw) {
                     (Some(prev), false) => crate::draw::diff(&f, prev),
                     _ => crate::draw::full(&f),
                 };
-                (c.frame, c.back, c.seen, c.next, c.dirty, c.redraw) =
-                    (Some(f), back, total, end, false, false);
+                (c.frame, c.back, c.next, c.dirty, c.redraw) = (Some(f), back, end, false, false);
                 if data.is_empty() {
                     continue;
                 }
@@ -2101,6 +2148,43 @@ mod tests {
     }
 
     #[test]
+    fn the_panes_jumps_bring_each_prompt_to_the_top_and_past_the_last_the_live_screen() {
+        use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
+        let h = hub();
+        // three prompts, as a shell marks them, each with twelve lines of output, then a fourth waiting
+        let sh = "stty -echo; for p in 1 2 3; do printf '\\033]133;A\\007prompt%s\\033]133;B\\007 cmd\\n\\033]133;C\\007' $p; \
+                  seq 1 12; printf '\\033]133;D;0\\007'; done; printf '\\033]133;A\\007promptEND\\033]133;B\\007'; read g";
+        let mut sp = spawn(&["sh", "-c", sh], false);
+        sp.size = TEN;
+        let s = h.open("p".into(), sp).unwrap();
+        let mut c = s.attach(TEN, None, false).unwrap();
+        // one attached all along that has read nothing, so the screen has scrolled on since it was drawn
+        let mut late = s.attach(TEN, None, false).unwrap();
+        let mut t = term(TEN);
+        until_shows(&mut c, &mut t, "promptEND");
+        let mut late_t = term(TEN);
+        assert!(jump(&mut late, &mut late_t, &mut 0, PROMPT_BACK).starts_with("prompt3 cmd"));
+        let mut at = 0;
+        fn jump(c: &mut Client, t: &mut vt100::Parser, at: &mut u64, key: &[u8]) -> String {
+            *at = c.input(*at, key);
+            redraw(c, t);
+            rows(t)[0].clone()
+        }
+        assert!(jump(&mut c, &mut t, &mut at, PROMPT_BACK).starts_with("prompt3 cmd"));
+        assert!(jump(&mut c, &mut t, &mut at, PROMPT_BACK).starts_with("prompt2 cmd"));
+        assert!(jump(&mut c, &mut t, &mut at, PROMPT_BACK).starts_with("prompt1 cmd"));
+        // none before the first: the view stays, so the next one on is the second
+        at = c.input(at, PROMPT_BACK);
+        assert!(jump(&mut c, &mut t, &mut at, PROMPT_ON).starts_with("prompt2 cmd"));
+        jump(&mut c, &mut t, &mut at, PROMPT_ON);
+        // after the third, the one waiting is on the live screen
+        jump(&mut c, &mut t, &mut at, PROMPT_ON);
+        assert!(t.screen().contents().contains("promptEND"));
+        assert!(!t.screen().contents().contains('\u{1b}'));
+        s.close("test");
+    }
+
+    #[test]
     fn a_scrolled_view_stays_on_its_lines_as_more_output_comes() {
         let h = hub();
         let s = h.open("a".into(), numbered()).unwrap();
@@ -2332,7 +2416,7 @@ mod tests {
         assert_eq!(keys(&mut held, b"a\x1b[5", true), (b"a".to_vec(), vec![]));
         assert_eq!(
             keys(&mut held, b";2~b\x1b[6;2~", true),
-            (b"b".to_vec(), vec![true, false])
+            (b"b".to_vec(), vec![Nav::Page(true), Nav::Page(false)])
         );
         assert!(held.is_empty());
         // a lone ESC or ESC [ is a key of its own, at once
@@ -2341,6 +2425,30 @@ mod tests {
         keys(&mut held, b"\x1b[5", true);
         assert_eq!(keys(&mut held, b"x", false), (b"\x1b[5x".to_vec(), vec![]));
         assert_eq!(keys(&mut held, b"\x1b[5;2~", false).0, b"\x1b[5;2~");
+    }
+
+    #[test]
+    fn the_panes_prompt_jumps_are_delishs_whatever_the_program_asked_and_cut_in_two_still_one() {
+        use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
+        let mut held = Vec::new();
+        for ours in [true, false] {
+            let mut typed = b"a".to_vec();
+            typed.extend(PROMPT_BACK);
+            typed.push(b'b');
+            typed.extend(PROMPT_ON);
+            assert_eq!(
+                keys(&mut held, &typed, ours),
+                (b"ab".to_vec(), vec![Nav::Prompt(true), Nav::Prompt(false)])
+            );
+        }
+        let (start, end) = PROMPT_BACK.split_at(6);
+        assert_eq!(keys(&mut held, start, false), (vec![], vec![]));
+        assert_eq!(keys(&mut held, end, false), (vec![], vec![Nav::Prompt(true)]));
+        // an APC that is not delish's goes to the program as it came
+        assert_eq!(
+            keys(&mut held, b"\x1b_other\x1b\\", true).0,
+            b"\x1b_other\x1b\\"
+        );
     }
 
     #[test]

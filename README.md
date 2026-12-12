@@ -112,6 +112,7 @@ with this client's marked `*`.
 | `n`                    | a new login shell on the chosen session's host, switched to            |
 | `r`                    | rename the chosen session: type the name, Enter; Esc lets it go        |
 | `x` `x`                | close the chosen session for every client                              |
+| `[` `]`                | the prompt before the view's top, or after it, brought to the top      |
 | `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it            |
 | Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                             |
 
@@ -365,6 +366,11 @@ terminal shows them, the same in every terminal at every size.
 - Each client scrolls on its own: the mouse wheel 3 lines at a time, Shift+PageUp and Shift+PageDown a page. A marker in
   the top right corner says how far back the view is; output that comes meanwhile leaves the view where it is, and
   typing brings it back to the live screen.
+- A shell's prompts are kept in the scrollback, where it marks them (OSC 133, the marks ghostty and Windows Terminal
+  jump by): the pane's `[` brings the prompt before the view's top to the top, and `]` the one after it, or the live
+  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself; zsh and pwsh need a
+  few lines in their own hooks (`precmd` and `preexec`, the prompt function and Enter), as ghostty's shell integration
+  adds to the shells it starts.
 - The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
   encoding it asked for. Otherwise delish's own: a drag with the left button selects text, a double click a word, a
   triple click a line (clicks within 0.4 s on the same cell); a drag past the top or bottom row scrolls the view a line

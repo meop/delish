@@ -63,11 +63,13 @@ pub struct Screen {
     events: Events,
     title: Option<String>,
     told: Told,
+    /// which of the two marks the last prompt had
+    prompts: usize,
 }
 
-/// The directory a shell says it is in (OSC 9;9), the program's progress (OSC 9;4) and its notifications (OSC 9 and
-/// OSC 777): alacritty drops them, so the output is read for them first. OSC 7 is not read: its host may be another
-/// machine, and ConPTY drops it. A sequence split across reads is joined.
+/// The directory a shell says it is in (OSC 9;9), the program's progress (OSC 9;4), its notifications (OSC 9 and
+/// OSC 777) and where its prompts begin and end (OSC 133): alacritty drops them, so the output is read for them first.
+/// OSC 7 is not read: its host may be another machine, and ConPTY drops it. A sequence split across reads is joined.
 #[derive(Default)]
 struct Told {
     cwd: Option<String>,
@@ -77,6 +79,8 @@ struct Told {
     progress_new: bool,
     /// the notifications the program sent since the clients were last told, as each is sent on
     notes: Vec<Vec<u8>>,
+    /// where in the bytes fed last a prompt began (true) or ended (false), as OSC 133 says, just past its sequence
+    prompts: Vec<(usize, bool)>,
     state: Scan,
     body: Vec<u8>,
 }
@@ -95,7 +99,8 @@ const TOLD_MAX: usize = 4096;
 
 impl Told {
     fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        self.prompts.clear();
+        for (i, &b) in bytes.iter().enumerate() {
             self.state = match (self.state, b) {
                 (Scan::Text | Scan::Esc, 0x1b) => Scan::Esc,
                 (Scan::Esc, b']') => {
@@ -111,6 +116,8 @@ impl Told {
                         self.progress_new = true;
                     } else if let Some(note) = note_told(&self.body) {
                         self.notes.push(note);
+                    } else if let Some(begins) = prompt_told(&self.body) {
+                        self.prompts.push((i + 1, begins));
                     }
                     Scan::Text
                 }
@@ -194,6 +201,37 @@ fn note_told(body: &[u8]) -> Option<Vec<u8>> {
         .then(|| format!("\x1b]777;notify;{title};{text}\x1b\\").into_bytes())
 }
 
+/// whether an OSC's body begins a prompt (OSC 133;A) or ends it: the prompt's end (B), a command starting (C) or one
+/// ending (D). Their options, after another `;`, are not read
+fn prompt_told(body: &[u8]) -> Option<bool> {
+    let rest = body.strip_prefix(b"133;")?;
+    let kind = rest.first()?;
+    if rest.len() > 1 && rest[1] != b';' {
+        return None;
+    }
+    match kind {
+        b'A' => Some(true),
+        b'B' | b'C' | b'D' => Some(false),
+        _ => None,
+    }
+}
+
+/// the ids of the link that marks a prompt's cells, delish's own and never drawn as a link: one prompt has the first,
+/// the next the second, so two with no line between them (a command with no output) are still two
+const PROMPT: [&str; 2] = ["delish-prompt-0", "delish-prompt-1"];
+
+/// which of the two marks a link is, if it is one
+fn prompt_of(link: &Hyperlink) -> Option<usize> {
+    PROMPT
+        .iter()
+        .position(|id| link.id() == *id)
+        .filter(|_| link.uri().is_empty())
+}
+
+fn is_prompt(link: &Hyperlink) -> bool {
+    prompt_of(link).is_some()
+}
+
 /// the terminal's progress set to what an OSC 9;4 body says, or cleared
 pub fn set_progress(progress: Option<&str>) -> Vec<u8> {
     format!("\x1b]{}\x1b\\", progress.unwrap_or("9;4;0")).into_bytes()
@@ -226,6 +264,7 @@ impl Screen {
             events,
             title: None,
             told: Told::default(),
+            prompts: 0,
         }
     }
 
@@ -315,8 +354,54 @@ impl Screen {
     /// the output of the program, applied
     pub fn feed(&mut self, bytes: &[u8]) -> Heard {
         self.told.feed(bytes);
-        self.parser.advance(&mut self.term, bytes);
+        let mut from = 0;
+        for (at, begins) in std::mem::take(&mut self.told.prompts) {
+            self.parser.advance(&mut self.term, &bytes[from..at]);
+            self.prompt(begins);
+            from = at;
+        }
+        self.parser.advance(&mut self.term, &bytes[from..]);
         self.heard()
+    }
+
+    /// A prompt begins or ends: from its beginning to its end, each cell the shell writes carries delish's mark, as a
+    /// link does, so the mark moves with its line as the screen scrolls, reflows or drops it off the scrollback. The
+    /// alternate screen keeps none, and a link the program set itself is left alone
+    fn prompt(&mut self, begins: bool) {
+        if self.alternate() {
+            return;
+        }
+        let next = (self.prompts + 1) % PROMPT.len();
+        let template = &mut self.term.grid_mut().cursor.template;
+        let link = template.hyperlink();
+        if begins && link.as_ref().is_none_or(is_prompt) {
+            template.set_hyperlink(Some(Hyperlink::new(Some(PROMPT[next]), String::new())));
+            self.prompts = next;
+        } else if !begins && link.as_ref().is_some_and(is_prompt) {
+            template.set_hyperlink(None);
+        }
+    }
+
+    /// The line where the nearest prompt before `line` begins (`back`), or after it, if one is still in the
+    /// scrollback: the first of a run of lines with the same mark. Lines count as the screen's do, the scrollback's
+    /// below zero
+    pub fn prompt_from(&self, line: i32, back: bool) -> Option<i32> {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let mark = |l: i32| {
+            (top..=bottom).contains(&l).then(|| {
+                grid[Line(l)][..]
+                    .iter()
+                    .find_map(|c| c.hyperlink().as_ref().and_then(prompt_of))
+            })?
+        };
+        let begins = |l: i32| mark(l).is_some_and(|m| mark(l - 1) != Some(m));
+        if back {
+            (top..line.min(bottom + 1)).rev().find(|&l| begins(l))
+        } else {
+            (line.max(top - 1) + 1..=bottom).find(|&l| begins(l))
+        }
     }
 
     /// a synchronized update that ran out of time at `now` is applied as it is
@@ -685,7 +770,7 @@ impl Row {
             flags,
             underline: cell.underline_color(),
         };
-        let link = cell.hyperlink();
+        let link = cell.hyperlink().filter(|l| !is_prompt(l));
         let blank = cell.c == ' '
             && cell.zerowidth().is_none_or(<[char]>::is_empty)
             && style == Style::default()
@@ -1179,6 +1264,67 @@ mod tests {
             "{bytes:?}"
         );
         assert!(bytes.contains("\x1b]8;id="), "{bytes:?}");
+    }
+
+    /// a shell's two-line prompt as starship's under zsh hooks marks it, the command typed and its output
+    fn prompted(cmd: &str, output: &str) -> String {
+        format!(
+            "\x1b]133;A\x07~/code\r\n$ \x1b]133;B\x07{cmd}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07"
+        )
+    }
+
+    #[test]
+    fn a_prompt_is_found_at_its_first_line_back_and_on_and_never_drawn() {
+        let mut s = screen_with(4, 30, b"");
+        let mut out = String::new();
+        // the second command has no output, so the third prompt comes on the very next line
+        for (i, n) in [3, 0, 6].iter().enumerate() {
+            let lines: String = (0..*n).map(|k| format!("out{i}.{k}\r\n")).collect();
+            out += &prompted(&format!("cmd{i}"), &lines);
+        }
+        out += "\x1b]133;A\x07~/code\r\n$ \x1b]133;B\x07";
+        s.feed(out.as_bytes());
+        // each prompt two lines and its command's output after: they begin at 0, 5, 7 and 15 counted from the first
+        // line, the screen's rows being the last four
+        let first = -(s.scrollback() as i32);
+        let at = |l: i32| l - first;
+        assert_eq!(s.prompt_from(0, true).map(at), Some(7));
+        assert_eq!(s.prompt_from(first + 7, true).map(at), Some(5));
+        assert_eq!(s.prompt_from(first + 5, true).map(at), Some(0));
+        assert_eq!(s.prompt_from(first, true), None);
+        assert_eq!(s.prompt_from(first, false).map(at), Some(5));
+        assert_eq!(s.prompt_from(first + 5, false).map(at), Some(7));
+        assert_eq!(s.prompt_from(first + 7, false).map(at), Some(15));
+        assert_eq!(s.prompt_from(first + 15, false), None);
+        // the output, the commands and the lines between are not a prompt's
+        assert_eq!(s.prompt_from(first + 4, false).map(at), Some(5));
+        // the mark is delish's: no link reaches a client
+        let back = s.scrollback();
+        let bytes = String::from_utf8(full(&frame(&mut s, back, None).0)).unwrap();
+        assert!(!bytes.contains("\x1b]8;"), "{bytes:?}");
+        assert!(bytes.contains("~/code"), "{bytes:?}");
+    }
+
+    #[test]
+    fn prompt_marks_split_across_reads_keep_to_their_lines_and_a_programs_own_link_is_kept() {
+        let mut s = screen_with(4, 30, b"");
+        let all = prompted("ls", "a\r\nb\r\n") + "\x1b]133;A\x07$ ";
+        for chunk in all.as_bytes().chunks(3) {
+            s.feed(chunk);
+        }
+        let found: Vec<i32> = std::iter::successors(s.prompt_from(i32::MIN / 2, false), |&l| s.prompt_from(l, false)).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        // a prompt that is a link already keeps it, and is not delish's
+        let mut s = screen_with(3, 30, b"\x1b]8;id=k;http://e.com\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;\x1b\\");
+        assert_eq!(s.prompt_from(3, true), None);
+        assert!(drawn(&mut s).contains("http://e.com"));
+        // nor does the alternate screen keep one
+        let s = screen_with(3, 30, b"\x1b[?1049h\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(s.prompt_from(3, true), None);
+        assert_eq!(prompt_told(b"133;A;cl=line"), Some(true));
+        assert_eq!(prompt_told(b"133;D;1"), Some(false));
+        assert_eq!(prompt_told(b"133;AB"), None);
+        assert_eq!(prompt_told(b"1330;A"), None);
     }
 
     #[test]
