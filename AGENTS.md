@@ -2,8 +2,6 @@
 
 ## After every code change
 
-Run all five — do not skip any:
-
 ```sh
 cargo build --release
 cargo test
@@ -12,24 +10,9 @@ dprint fmt
 cargo clippy --all-targets -- -D warnings
 ```
 
-`dprint fmt` formats the markdown, with the settings in `dprint.json`; CI runs `dprint check`.
-
 Each OS is checked on its own CI runner, where its clippy and its tests run. Locally, clippy and the tests cover this
 machine's target only: `ring` compiles C, which a Windows target cannot do from Linux without Microsoft's SDK, so the
 Windows code is checked only by CI.
-
-## Comments
-
-No comment explains why code does what it does where a unit test can show it: the test is the explanation, and it fails
-when the reasoning stops holding. A comment is only for what no test can show.
-
-## Keeping this file current
-
-Update this file whenever a binary or source file is added, removed or renamed, the wire format changes, or a convention
-changes — do not wait to be asked. If you notice a discrepancy between this file and the code, fix the file immediately.
-
-Update `README.md` when user-visible behavior changes: a command's arguments or output, the files in `~/.delish`, the
-ports, how hosts find and reach each other, where the socket or log is, or how the server is started.
 
 ## Cross-compile
 
@@ -53,15 +36,13 @@ requirement.
 
 ## Publishing
 
-To cut a release: bump `version` in `Cargo.toml`, in the commit with the change it releases, and push to `main`. A
-version with a pre-release part (`0.1.0-rc.1`) is published as a GitHub prerelease; one without, as a release.
+To cut a release: bump `version` in `Cargo.toml` and push to `main`.
 
 The CI pipeline (`.github/workflows/pipeline.yaml`) runs: Version check (skips the release steps if `v<version>` already
 exists), Validate (`cargo fmt --check`, `dprint check` and clippy, on Linux), and for every release target a Target job
 on a runner of its own platform and architecture (macOS arm64, Linux x86_64 and arm64 on musl, Windows x86_64 and
 arm64): clippy, test, and, for a release, build and package. Then Publish, which signs `SHA256SUMS`, creates a
-GPG-signed tag `v<version>` and publishes the archives to a public GitHub release. Requires the `GPG_PRIVATE_KEY` and
-`GPG_PASSPHRASE` repository secrets. Never create the tag by hand.
+GPG-signed tag `v<version>` and publishes the archives to a public GitHub release.
 
 ## Wire format
 
@@ -110,10 +91,8 @@ different protocols do not connect.
 
 ## Testing on a real host
 
-CI runs the tests for every release target, on its own platform and architecture. On a Windows machine of your own, run
-`cargo test` in its desktop session, not an ssh login: rustup's `cargo` and `rustc` proxies cannot start in an ssh login
-(os error 448), which `delish shell -c` gets around. A test that reads a pty reads it while the command runs: macOS
-drops what a pty holds once its last user closes it.
+CI runs the tests for every release target, on its own platform and architecture. A test that reads a pty reads it while
+the command runs: macOS drops what a pty holds once its last user closes it.
 
 ## Conventions
 
