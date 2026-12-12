@@ -46,6 +46,11 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 Add a target with `rustup target add <target>` before building for it.
 
+CI uses `ubuntu-latest`, `macos-latest` and `windows-latest` for the native x64/Apple Silicon jobs. Linux ARM64 uses
+`ubuntu-26.04-arm`, and Windows ARM64 uses `windows-11-arm`, because these architectures have no standard floating
+latest label. Linux releases remain statically linked against musl, so the runner does not establish a glibc runtime
+requirement.
+
 ## Publishing
 
 To cut a release: bump `version` in `Cargo.toml`, in the commit with the change it releases, and push to `main`. A
