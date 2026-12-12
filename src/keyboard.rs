@@ -92,8 +92,7 @@ fn kitty_csi(csi: &[u8]) -> Option<Kitty> {
 /// the pane's key, as the kitty keyboard reports it: Ctrl+`
 pub const PANE: &[u8] = b"\x1b[96;5u";
 
-/// what a client's pane sends its session's host to show the prompt before the view's top, or after it: an APC
-/// string, which no terminal sends as a key, so the host takes it out of the input whatever the program asked for
+/// the pane's prompt jumps, sent in the input as APC strings, which no terminal sends as a key
 pub const PROMPT_BACK: &[u8] = b"\x1b_delish;prompt;back\x1b\\";
 pub const PROMPT_ON: &[u8] = b"\x1b_delish;prompt;on\x1b\\";
 

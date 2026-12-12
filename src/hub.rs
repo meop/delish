@@ -220,8 +220,7 @@ struct State {
 }
 
 impl ClientState {
-    /// the output that scrolled the screen since this client was drawn, taken into its view: a view that is back, and
-    /// a selection, stay on their lines
+    /// takes in the output since this client was drawn: a view that is back, and a selection, stay on their lines
     fn catch_up(&mut self, screen: &crate::draw::Screen) {
         let total = screen.scrollback();
         let more = total.saturating_sub(self.seen);
@@ -313,14 +312,16 @@ enum Nav {
     Prompt(bool),
 }
 
-/// what a client typed, for the program, and the moves of its view it asked for. The page keys are delish's when
-/// `ours`, else the program's; the pane's prompt jumps are always delish's. The start of one cut off at the end waits
-/// in `held` for the rest; a lone ESC, ESC [ or ESC _ goes on at once, as a key of its own
+/// what a client typed, for the program, and the moves of its view it asked for: the page keys when `ours`, the pane's
+/// prompt jumps always. One cut off at the end waits in `held`; a lone ESC, ESC [ or ESC _ goes on at once
 fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
     use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
-    let mut found = vec![(PROMPT_BACK, Nav::Prompt(true)), (PROMPT_ON, Nav::Prompt(false))];
+    let mut found = vec![
+        (PROMPT_BACK, Nav::Prompt(true)),
+        (PROMPT_ON, Nav::Prompt(false)),
+    ];
     if ours {
         found.extend([(PAGE_UP, Nav::Page(true)), (PAGE_DOWN, Nav::Page(false))]);
     }
@@ -654,8 +655,7 @@ impl Shared {
         }
     }
 
-    /// a client's view moved so the prompt before its top (`back`), or after it, is its top line; with none after, the
-    /// live screen
+    /// brings the prompt before a client's view top (`back`), or after it, to the top; with none after, the live screen
     fn prompt(&self, cid: &Cid, back: bool) {
         let mut s = self.state.lock().unwrap();
         let Some(id) = Self::id_of(&s, cid) else {
@@ -2443,7 +2443,10 @@ mod tests {
         }
         let (start, end) = PROMPT_BACK.split_at(6);
         assert_eq!(keys(&mut held, start, false), (vec![], vec![]));
-        assert_eq!(keys(&mut held, end, false), (vec![], vec![Nav::Prompt(true)]));
+        assert_eq!(
+            keys(&mut held, end, false),
+            (vec![], vec![Nav::Prompt(true)])
+        );
         // an APC that is not delish's goes to the program as it came
         assert_eq!(
             keys(&mut held, b"\x1b_other\x1b\\", true).0,

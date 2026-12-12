@@ -201,8 +201,7 @@ fn note_told(body: &[u8]) -> Option<Vec<u8>> {
         .then(|| format!("\x1b]777;notify;{title};{text}\x1b\\").into_bytes())
 }
 
-/// whether an OSC's body begins a prompt (OSC 133;A) or ends it: the prompt's end (B), a command starting (C) or one
-/// ending (D). Their options, after another `;`, are not read
+/// whether an OSC 133 body begins a prompt (A) or ends it (B, C or D); options after `;` are not read
 fn prompt_told(body: &[u8]) -> Option<bool> {
     let rest = body.strip_prefix(b"133;")?;
     let kind = rest.first()?;
@@ -216,8 +215,8 @@ fn prompt_told(body: &[u8]) -> Option<bool> {
     }
 }
 
-/// the ids of the link that marks a prompt's cells, delish's own and never drawn as a link: one prompt has the first,
-/// the next the second, so two with no line between them (a command with no output) are still two
+/// the ids of the link that marks a prompt's cells, never drawn: two in turn, so prompts with no line between them stay
+/// two
 const PROMPT: [&str; 2] = ["delish-prompt-0", "delish-prompt-1"];
 
 /// which of the two marks a link is, if it is one
@@ -364,9 +363,8 @@ impl Screen {
         self.heard()
     }
 
-    /// A prompt begins or ends: from its beginning to its end, each cell the shell writes carries delish's mark, as a
-    /// link does, so the mark moves with its line as the screen scrolls, reflows or drops it off the scrollback. The
-    /// alternate screen keeps none, and a link the program set itself is left alone
+    /// A prompt begins or ends: its cells carry delish's mark as a link, so the mark moves with its line through
+    /// scrolls, reflows and the scrollback's end. A link the program set itself is left alone
     fn prompt(&mut self, begins: bool) {
         if self.alternate() {
             return;
@@ -382,9 +380,8 @@ impl Screen {
         }
     }
 
-    /// The line where the nearest prompt before `line` begins (`back`), or after it, if one is still in the
-    /// scrollback: the first of a run of lines with the same mark. Lines count as the screen's do, the scrollback's
-    /// below zero
+    /// The line where the nearest prompt before `line` begins (`back`), or after it: the first of a run of lines with
+    /// the same mark. The scrollback's lines count below zero
     pub fn prompt_from(&self, line: i32, back: bool) -> Option<i32> {
         let grid = self.term.grid();
         let top = grid.topmost_line().0;
@@ -1266,7 +1263,7 @@ mod tests {
         assert!(bytes.contains("\x1b]8;id="), "{bytes:?}");
     }
 
-    /// a shell's two-line prompt as starship's under zsh hooks marks it, the command typed and its output
+    /// a two-line prompt as a shell marks it, the command typed and its output
     fn prompted(cmd: &str, output: &str) -> String {
         format!(
             "\x1b]133;A\x07~/code\r\n$ \x1b]133;B\x07{cmd}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07"
@@ -1284,8 +1281,7 @@ mod tests {
         }
         out += "\x1b]133;A\x07~/code\r\n$ \x1b]133;B\x07";
         s.feed(out.as_bytes());
-        // each prompt two lines and its command's output after: they begin at 0, 5, 7 and 15 counted from the first
-        // line, the screen's rows being the last four
+        // prompts begin at 0, 5, 7 and 15 counted from the first line; the screen is the last four
         let first = -(s.scrollback() as i32);
         let at = |l: i32| l - first;
         assert_eq!(s.prompt_from(0, true).map(at), Some(7));
@@ -1312,10 +1308,17 @@ mod tests {
         for chunk in all.as_bytes().chunks(3) {
             s.feed(chunk);
         }
-        let found: Vec<i32> = std::iter::successors(s.prompt_from(i32::MIN / 2, false), |&l| s.prompt_from(l, false)).collect();
+        let found: Vec<i32> = std::iter::successors(s.prompt_from(i32::MIN / 2, false), |&l| {
+            s.prompt_from(l, false)
+        })
+        .collect();
         assert_eq!(found.len(), 2, "{found:?}");
         // a prompt that is a link already keeps it, and is not delish's
-        let mut s = screen_with(3, 30, b"\x1b]8;id=k;http://e.com\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;\x1b\\");
+        let mut s = screen_with(
+            3,
+            30,
+            b"\x1b]8;id=k;http://e.com\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07\x1b]8;;\x1b\\",
+        );
         assert_eq!(s.prompt_from(3, true), None);
         assert!(drawn(&mut s).contains("http://e.com"));
         // nor does the alternate screen keep one
