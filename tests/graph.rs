@@ -29,6 +29,17 @@ impl Drop for Graph {
     }
 }
 
+/// a client a test spawned itself, killed when the test ends, a failed one too: a client whose delishd is gone keeps
+/// reconnecting, so one left behind would run on
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn bin(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_delish")).with_file_name(name)
 }
@@ -258,15 +269,17 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
         g.trust_both(x, y);
     }
     let home = g.home("a");
-    let mut long = Command::new(bin("delish"))
-        .args(["open", "gumbo@b", "sleep 30"])
-        .env("HOME", &home)
-        .env("DELISH_SOCKET", home.join("s.sock"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut long = Kill(
+        Command::new(bin("delish"))
+            .args(["open", "gumbo@b", "sleep 30"])
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     until("gumbo listed on c", 15, || {
         g.list("c")
             .lines()
@@ -284,7 +297,7 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
     assert!(closed.status.success(), "{}", text(&closed));
     let mut status = None;
     until("the client of the closed session to end", 15, || {
-        status = long.try_wait().unwrap();
+        status = long.0.try_wait().unwrap();
         status.is_some()
     });
     assert_eq!(status.unwrap().code(), Some(129));
@@ -300,18 +313,20 @@ fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
         g.trust_both(x, y);
     }
     let home = g.home("a");
-    let mut opened: Vec<_> = ["gumbo@b", "okra@c"]
+    let _opened: Vec<_> = ["gumbo@b", "okra@c"]
         .iter()
         .map(|t| {
-            Command::new(bin("delish"))
-                .args(["open", t, "sleep 30"])
-                .env("HOME", &home)
-                .env("DELISH_SOCKET", home.join("s.sock"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap()
+            Kill(
+                Command::new(bin("delish"))
+                    .args(["open", t, "sleep 30"])
+                    .env("HOME", &home)
+                    .env("DELISH_SOCKET", home.join("s.sock"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
         })
         .collect();
     // the renames are asked of a, so its own directory must hold both: b's settling first proves nothing
@@ -334,10 +349,6 @@ fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
             .any(|l| l.starts_with("bisque") && l.contains(" b "))
             && !l.contains("gumbo")
     });
-    for c in &mut opened {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
 }
 
 #[test]
@@ -398,7 +409,7 @@ fn a_host_taken_from_the_hosts_may_no_longer_run_sessions() {
 /// what the terminal showed is read as it comes, by a thread of its own: macOS drops what a pty holds once the last
 /// process on it closes it, so output a client writes just before it exits is kept only if it was read at once
 struct Terminal {
-    child: Child,
+    child: Kill,
     master: std::fs::File,
     shown: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     from: usize,
@@ -460,7 +471,7 @@ impl Graph {
             .spawn()
             .unwrap();
         Terminal {
-            child,
+            child: Kill(child),
             master,
             shown,
             from: 0,
@@ -510,7 +521,7 @@ impl Terminal {
     fn exit(&mut self) -> Option<i32> {
         let mut status = None;
         until("the client to end", 20, || {
-            status = self.child.try_wait().unwrap();
+            status = self.child.0.try_wait().unwrap();
             status.is_some()
         });
         status.unwrap().code()
