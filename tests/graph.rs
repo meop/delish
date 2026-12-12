@@ -314,8 +314,9 @@ fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
                 .unwrap()
         })
         .collect();
-    until("both listed on b", 15, || {
-        let l = g.list("b");
+    // the renames are asked of a, so its own directory must hold both: b's settling first proves nothing
+    until("both listed on a", 15, || {
+        let l = g.list("a");
         l.contains("gumbo") && l.contains("okra")
     });
     let taken = g.delish("a", &["rename", "gumbo", "okra"]);
