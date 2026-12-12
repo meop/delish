@@ -1,6 +1,5 @@
 //! Hosts on the same network, found by mDNS: this host advertises its key and port, and hears the others', on every
-//! IPv4 interface it has, so a host on two networks (metal, on the LAN and its guests' network) finds the hosts on both.
-//! The interfaces are looked at again every few seconds, and the advertising starts again when they change.
+//! IPv4 interface it has, so a host on two networks finds the hosts on both.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -15,8 +14,7 @@ use crate::msg::Key;
 /// the mDNS service name: `_delish._udp.local`
 const SERVICE: &str = "delish";
 const LOOK_EVERY: Duration = Duration::from_secs(5);
-/// how often the hosts on a network, between them, ask who is there: no more talkative than other cluster tools' own
-/// heartbeats. swarm-discovery's `new_interactive` asks every 0.7 seconds
+/// how often the hosts on a network, between them, ask who is there
 const CADENCE: Duration = Duration::from_secs(5);
 /// the answers a second the hosts on a network aim for, between them
 const RESPONSE_RATE: f32 = 1.0;

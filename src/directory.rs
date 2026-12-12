@@ -121,7 +121,6 @@ impl Directory {
         (a, effects)
     }
 
-    /// forget the hosts not heard from for `after`
     /// forget the hosts not heard from for `after`, and say which
     pub fn expire(&mut self, now: Instant, after: Duration) -> Vec<Key> {
         let gone: Vec<Key> = self

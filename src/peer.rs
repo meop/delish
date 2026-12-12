@@ -1,7 +1,6 @@
-//! Which program asked `delishd` for something on its socket, for the log: the process at the other end, the `delish`
-//! that was run, and the processes that started it, so that an action shows whose it was (a shell, an agent, a
-//! script). The kernel says the process; its parents are read as they are when it asks. A parent that has ended since
-//! ends the chain, and on windows a parent's id may by then be another process's.
+//! Which program asked `delishd` for something on its socket: the process at the other end and the processes that
+//! started it. Its parents are read as they are when it asks: a parent that has ended since ends the chain, and on
+//! windows a parent's id may by then be another process's.
 
 use crate::sock::Stream;
 

@@ -991,8 +991,9 @@ impl Server {
         go().map_err(|e| format!("{name}: {e}"))
     }
 
-    /// `close --detached` or `--all` on the hosts named, or on every host with a session when none: each host closes its own, by what it
-    /// holds now and not by the directory's last word of it, so a session attached a moment ago is kept
+    /// `close --detached` or `--all` on the hosts named, or on every host with a session when none: each host closes
+    /// its own, by what it holds now and not by the directory's last word of it, so a session attached a moment ago is
+    /// kept
     fn close_every(&self, hosts: &[String], detached: bool) -> Result<Msg, String> {
         let mut keys: Vec<Key> = hosts
             .iter()

@@ -102,7 +102,6 @@ impl Hub {
         });
         let session = Session::start(spawn, shared.sink())?;
         let _ = shared.session.set(session);
-        // what the program asked of its terminal before the session was there to hear it
         let early = std::mem::take(&mut shared.state.lock().unwrap().early);
         shared.reply(&early);
         sessions.push(shared.clone());
@@ -185,8 +184,7 @@ struct ClientState {
     /// the message that ends this client: it no longer counts as attached
     gone: Option<Msg>,
     woken: bool,
-    /// what this client's terminal was last drawn: a client of a session on a pty is drawn the screen, every row where
-    /// it belongs, whatever its terminal's size
+    /// what this client's terminal was last drawn
     frame: Option<crate::draw::Frame>,
     /// how far back into the scrollback this client looks (0: the live screen), and how long the scrollback was when
     /// it was drawn: a view scrolled back stays on the same lines as more come
@@ -331,8 +329,7 @@ fn typing(bytes: &[u8]) -> bool {
     false
 }
 
-/// where pty::spawn starts a command asked to start in `cwd`: there, or the user's home when a client elsewhere sent none
-/// or it is not a directory here
+/// `cwd`, or the user's home when it is empty or not a directory here
 fn start_dir(cwd: &str) -> String {
     if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.into()
@@ -533,9 +530,8 @@ impl Shared {
     }
 
     fn entry(&self) -> Entry {
-        // asked of the system before the session's lock is taken, which its clients' input and output wait on; on
-        // windows, which cannot tell, what the shell last told its terminal while it is still there. else where it
-        // started
+        // asked before the lock is taken, as clients' input and output wait on it; windows cannot tell, so there it is
+        // what the shell last told its terminal
         let live = self.session.get().and_then(Session::cwd);
         let s = self.state.lock().unwrap();
         #[cfg(windows)]
@@ -878,9 +874,7 @@ impl Shared {
         }
     }
 
-    /// the left button with no program asking for the mouse: pressed starts a selection (twice quickly, the word,
-    /// three times, the line), dragged extends it, and past the box's top or bottom scrolls; let go puts its text on
-    /// the client's clipboard; a click without a drag clears it
+    /// the left button when no program asked for the mouse
     fn select(&self, id: u64, m: &crate::draw::Mouse, rows: u16, cols: u16) {
         let mut s = self.state.lock().unwrap();
         let State {
@@ -1011,7 +1005,7 @@ impl Client {
             }
             if s.screen.is_some() {
                 if let Some(until) = s.screen.as_ref().and_then(|screen| screen.syncing()) {
-                    // the program is in the middle of an update that is drawn whole, or when its time is up
+                    // a synchronized update is drawn whole, or when its time is up
                     let now = Instant::now();
                     if now < until {
                         s = sh.cv.wait_timeout(s, until - now).unwrap().0;
@@ -1168,13 +1162,12 @@ impl Client {
 }
 
 impl Drop for Client {
-    /// a client that goes without a word leaves the session running; a session on pipes waits out its grace
+    /// the session runs on; one on pipes waits out its grace
     fn drop(&mut self) {
         self.shared.drop_client(self.id, false);
     }
 }
 
-/// what a terminal needs to show the screen as it is: the screen it is on, then its contents, cursor and input modes
 fn clean(size: Size) -> Size {
     Size {
         rows: size.rows.max(1),
@@ -1188,8 +1181,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// 16 bytes no two sessions share: two hashes of a counter and the clock, each under a key the process drew from the
-/// OS
+/// two hashes of a counter and the clock, each under a key drawn from the OS
 fn new_sid() -> Sid {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1226,7 +1218,7 @@ mod tests {
     const ME: Key = [7; 32];
     const SMALL: Size = Size { rows: 24, cols: 80 };
 
-    /// a hub whose sessions are closed when the test ends, passed or failed: none outlives its test holding a terminal
+    /// closes its sessions when the test ends, passed or failed
     struct TestHub(Arc<Hub>);
 
     impl std::ops::Deref for TestHub {
@@ -1281,8 +1273,7 @@ mod tests {
         s.attach(SMALL, None, false).unwrap()
     }
 
-    /// stops a test that would otherwise wait forever; it ends with the guard it gives, so it holds the session no
-    /// longer than the test does
+    /// stops a test that would otherwise wait forever, until the guard it gives is dropped
     #[must_use]
     fn watchdog(c: &Client) -> std::sync::mpsc::Sender<()> {
         let w = c.waker();

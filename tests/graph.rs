@@ -164,9 +164,8 @@ impl Graph {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
-    /// `on` lists `other` as a host, with its address when `anchor`: `on` then reaches `other` across what mDNS does
-    /// not join, as a laptop does a machine at home over a VPN. Hosts reach each other directly only by an anchor:
-    /// mDNS is off, as on one machine every host would find every other
+    /// `on` lists `other` as a host, with its address when `anchor`. mDNS is off, as on one machine every host would
+    /// find every other, so hosts reach each other directly only by an anchor
     fn trust(&self, on: &str, other: &str, anchor: bool) {
         let key = self.key(other);
         let addr = self.port(other).unwrap().to_string();
@@ -405,9 +404,8 @@ fn a_host_taken_from_the_hosts_may_no_longer_run_sessions() {
     );
 }
 
-/// a client on a terminal of its own: a pty for its three streams, read with a deadline
-/// what the terminal showed is read as it comes, by a thread of its own: macOS drops what a pty holds once the last
-/// process on it closes it, so output a client writes just before it exits is kept only if it was read at once
+/// a client on a terminal of its own: a pty for its three streams, read as it comes by a thread of its own, as macOS
+/// drops what a pty holds once the last process on it closes it
 struct Terminal {
     child: Kill,
     master: std::fs::File,
@@ -654,9 +652,8 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     t.wait_for("INNER-END");
     t.wait_for("\x1b[?25h");
 
-    // a selection made in the inner layer, with the inner program not asking for the mouse: the outer session's
-    // program (the inner client) asked for it, so the outer passes it down, and the copy comes back up as the outer
-    // program's own OSC 52. INNER-END is on the screen's second last row
+    // the inner client asked for the mouse, so the outer passes a selection down, and the copy comes back up as the
+    // outer program's own OSC 52. INNER-END is on the screen's second last row
     t.type_in("\x1b[<0;1;23M\x1b[<32;5;23M\x1b[<0;5;23m");
     t.wait_for("\x1b]52;c;SU5ORVI=\x07");
 
@@ -669,7 +666,6 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     assert_eq!(t.exit(), Some(129));
 }
 
-/// the last `links:` line in `n`'s log
 /// what `n` last logged of its link to `host`: the log says each link as it changes
 fn last_link(g: &Graph, n: &str, host: &str) -> String {
     let start = format!("{host} ");
@@ -768,7 +764,7 @@ fn direct(g: &Graph, from: &str, to: &str) -> bool {
 #[test]
 fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_and_restarted() {
     let mut g = Graph::new("killed", &["a", "b", "c"]);
-    // as in `a_host_is_reached_through_the_one_between_when_it_has_no_address`: a and c know only b's address
+    // a and c know only b's address
     g.trust("a", "b", true);
     g.trust("c", "b", true);
     g.trust("b", "a", false);

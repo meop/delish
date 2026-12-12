@@ -118,9 +118,8 @@ pub fn starting<T>(start: impl FnOnce() -> T) -> T {
     start()
 }
 
-/// the command runs with the server's own environment: it is the desktop session's, which is the point. what the
-/// client sends (its TERM) is for a unix terminal and is not applied here. a console (ConPTY) for the streams the
-/// client has a terminal for, and none when it has none; a pipe for each of the others
+/// the command runs with the server's own environment, the desktop session's: the client's TERM is for a unix terminal
+/// and is not applied. a console (ConPTY) for the streams the client has a terminal for; a pipe for each of the others
 pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     let _opening = OPENING.write().unwrap_or_else(PoisonError::into_inner);
     let stdin_pipe = (!s.stdin_tty).then(|| child_pipe(true)).transpose()?;

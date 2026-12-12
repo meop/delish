@@ -1,7 +1,7 @@
 //! The keyboard: the key that opens delish's pane, caught in what the terminal sends, and the kitty keyboard's keys
 //! turned back into the bytes a program gets that did not ask for them.
 //!
-//! A drawn session's terminal is kept in the kitty keyboard's disambiguating mode (draw.rs), so that Ctrl+` comes as
+//! A drawn session's terminal is kept in the kitty keyboard's disambiguating mode, so that Ctrl+` comes as
 //! `CSI 96;5u`, apart from Ctrl+Space and Ctrl+@. A terminal without the kitty keyboard sends NUL for all three, so it
 //! has no pane key: NUL stays the program's.
 

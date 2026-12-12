@@ -1,7 +1,6 @@
-//! `delish`'s commands, every one a request to this machine's own `delishd` on its socket: connect, read its hello,
-//! write the request, read the answer. A request that opens or attaches a session is followed by the session loop,
-//! which is that session's terminal here: keys and resizes in, output out. The server may be another host's
-//! stream away; the client never knows, and never dials anything but its own socket.
+//! `delish`'s commands, every one a request to this machine's own `delishd` on its socket. A request that opens or
+//! attaches a session is followed by the session loop: keys and resizes in, output out. The client never dials anything
+//! but its own socket.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -136,7 +135,7 @@ fn is_local(host: Option<&str>) -> bool {
     matches!(host, None | Some(cli::THIS_MACHINE))
 }
 
-/// what to run. the cwd means something only on this machine: a host elsewhere starts the command in the user's home
+/// what to run; the cwd means something only on this machine
 fn spawn(login: bool, argv: Vec<String>, local: bool) -> Spawn {
     let cwd = if local {
         std::env::current_dir()
@@ -885,7 +884,7 @@ impl Drop for Taken {
 enum Pressed {
     /// keys for the session
     Typed(Vec<u8>),
-    /// a mouse report (`ESC [ < b ; x ; y M` or `m`), for delishd to give the program or to scroll and select with
+    /// a mouse report (`ESC [ < b ; x ; y M` or `m`)
     Mouse(Vec<u8>),
 }
 
@@ -933,8 +932,7 @@ fn key_typed(bytes: &[u8]) -> bool {
     false
 }
 
-/// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest. Every
-/// other key is the session's, delishd deciding which of them (Shift+PageUp) it takes for itself
+/// the keyboard's bytes as keys and mouse reports; a report cut off at the end waits in `held` for the rest
 fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
@@ -1339,8 +1337,7 @@ impl Live {
             return None;
         }
         let pieces = split_keys(&mut self.held, bytes);
-        // a note stays until a key is typed: the mouse a program like zellij asks for, the terminal saying it was
-        // focused, and a key let go (kitty's keyboard) are no key
+        // a note stays until a key is typed: a mouse report, a focus report or a key let go is no key
         let pressed = |p: &Pressed| matches!(p, Pressed::Typed(b) if key_typed(b));
         if matches!(self.overlay, Overlay::Note(_)) && pieces.iter().any(pressed) {
             self.unshow();
@@ -1378,7 +1375,7 @@ impl Live {
         None
     }
 
-    /// the terminal's progress (OSC 9;4), on its tab or taskbar where it shows one: a session drawn on it says so
+    /// the terminal's progress (OSC 9;4), for a session drawn on it
     fn progress(&self, osc: &str) {
         if self.drawn() {
             let _ = write_all(&mut io::stdout().lock(), osc.as_bytes());
@@ -1441,7 +1438,7 @@ impl Live {
         self.send(&m);
     }
 
-    /// the sessions asked for on a thread of their own, as every host is asked; `first`, a request made before
+    /// the sessions asked for on a thread of their own, as every host is asked; `first`, a request made before asking
     fn list(&self, first: Option<Msg>) {
         let tx = self.tx.clone();
         thread::spawn(move || {

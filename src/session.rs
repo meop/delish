@@ -1,5 +1,4 @@
-//! One command on its terminal, whatever carries its frames: the server's own connection to a client, or a link from
-//! another server that carries many.
+//! One command on its terminal.
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

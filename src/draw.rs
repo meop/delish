@@ -1,13 +1,8 @@
-//! A session's screen as each client's terminal shows it: every row placed where it belongs, so a terminal of any size
-//! shows the session's box cell for cell, from the live screen or from as far back in its scrollback as that client
-//! has scrolled; and the mouse, which goes to the program when it asked for it, and otherwise scrolls and selects.
+//! A session's screen as each client's terminal shows it, from the live screen or as far back in the scrollback as that
+//! client has scrolled, and the mouse.
 //!
-//! The screen is `alacritty_terminal`'s `Term`, fed the program's output. What a terminal emulator answers or the
-//! program says to the terminal (queries, the title, the bell, clipboard copies) comes out of it as events, which
-//! [`Screen::feed`] turns into the bytes to write back to the program and the bytes to tell every client.
-//!
-//! A client's terminal is on its alternate screen for as long as it is attached: what is drawn there never mixes with
-//! the terminal's own scrollback, and the terminal shows what it had before once the client leaves.
+//! A client's terminal is on its alternate screen while it is attached, so what is drawn there never mixes with the
+//! terminal's own scrollback.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,8 +52,7 @@ impl EventListener for Events {
 pub struct Heard {
     /// answers to the program's queries, for its input
     pub reply: Vec<u8>,
-    /// what every client's terminal is told: the title, the bell, the program's clipboard copies, its progress, its
-    /// notifications
+    /// what every client's terminal is told
     pub tell: Vec<u8>,
 }
 
@@ -71,11 +65,9 @@ pub struct Screen {
     told: Told,
 }
 
-/// The directory a shell says it is in, as it tells its terminal at each prompt: OSC 9;9 (`"path"`, from a pwsh
-/// prompt, as Windows Terminal asks), which ConPTY passes through. OSC 7 is not read: its host may be another machine,
-/// one ssh'd to, and ConPTY drops it. And the program's progress, OSC 9;4, for every client's terminal to show on its
-/// tab or taskbar, and its desktop notifications, OSC 9 and OSC 777. alacritty drops them all, so the output is read
-/// for them before. A sequence split across reads is joined.
+/// The directory a shell says it is in (OSC 9;9), the program's progress (OSC 9;4) and its notifications (OSC 9 and
+/// OSC 777): alacritty drops them, so the output is read for them first. OSC 7 is not read: its host may be another
+/// machine, and ConPTY drops it. A sequence split across reads is joined.
 #[derive(Default)]
 struct Told {
     cwd: Option<String>,
@@ -180,9 +172,8 @@ fn progress_told(body: &[u8]) -> Option<Option<String>> {
     }
 }
 
-/// a desktop notification in an OSC's body, as the terminal is to be told it: OSC 9's text (iTerm2's; ConEmu's
-/// numbered commands, `9;4` and the rest, are not one), or OSC 777's `notify;title;body` (rxvt's). Control characters
-/// are dropped, and one cut short at [`TOLD_MAX`] is not sent
+/// a desktop notification in an OSC's body: OSC 9's text (its numbered commands, `9;4` and the rest, are not one), or
+/// OSC 777's `notify;title;body`. Control characters are dropped, and one cut short at [`TOLD_MAX`] is not sent
 fn note_told(body: &[u8]) -> Option<Vec<u8>> {
     if body.len() >= TOLD_MAX {
         return None;

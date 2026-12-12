@@ -203,8 +203,7 @@ pub enum Msg {
     OutputAck {
         output: u64,
     },
-    /// mouse events from this client's terminal, as it reports them (SGR): to the program when it asked for the
-    /// mouse, else the wheel scrolls and the left button selects
+    /// mouse events from this client's terminal, as it reports them (SGR)
     Mouse {
         data: Vec<u8>,
     },

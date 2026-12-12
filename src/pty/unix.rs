@@ -29,11 +29,11 @@ pub struct Control {
 
 /// held to write while a pty or a pipe is opened and its fds made close-on-exec, and to read while a command is
 /// started: openpty, and std's pipe on macos, cannot open them close-on-exec at once, and a command started in between
-/// would keep another session's terminal or pipe. a start that hangs (an exec from a dead network mount) holds up the
-/// next open, and the starts behind it, until it returns: a terminal kept open forever is the worse of the two
+/// would keep another session's terminal or pipe. a start that hangs holds up the next open, but a terminal kept open
+/// forever is worse
 static OPENING: RwLock<()> = RwLock::new(());
 
-/// every command not yet waited on, by the pid that leads its session, for the server's stop to hang up
+/// every command not yet waited on, by the pid that leads its session
 static LIVE: Mutex<Vec<(i32, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 
 /// what the server's stop does to every command it still runs: the hangup a closed terminal gives, to a command on a
@@ -321,8 +321,8 @@ impl Control {
         Ok(())
     }
 
-    /// the directory the program in front on the terminal is in, as tmux finds it: the terminal's foreground process
-    /// group, or the command itself on pipes; none once it is gone or where the system will not say
+    /// the directory of the terminal's foreground process group, or of the command itself on pipes; none once it is
+    /// gone or where the system will not say
     pub fn cwd(&self) -> Option<String> {
         if self.done.load(Ordering::SeqCst) {
             return None;
@@ -382,7 +382,7 @@ impl Control {
     pub fn close(&self) {}
 
     /// the readers end, though something the command left behind still holds the terminal: once they and the server
-    /// let go of the master, that holder gets the hangup a closed terminal gives, as sshd's sessions do
+    /// let go of the master, that holder gets the hangup a closed terminal gives
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }

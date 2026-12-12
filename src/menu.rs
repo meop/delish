@@ -1,8 +1,6 @@
-//! What delish draws over a session on a terminal, from the client: its pane, opened with Ctrl+`, to detach, switch
-//! to another session, start, rename or close one, or keep this client alone on its session; and a few lines on the
-//! bottom rows until the next key. Each is painted over the session's frame and painted again after every frame; taking
-//! it away is a whole frame drawn again. The pane is drawn with ratatui into a buffer of its own, which is written out
-//! as the terminal's escapes.
+//! What delish draws over a session on a terminal: its pane, opened with Ctrl+`, and a few lines on the bottom rows
+//! until the next key. Each is painted over the session's frame and again after every frame. The pane is drawn with
+//! ratatui into a buffer of its own, as the terminal is the session's.
 
 use std::time::Duration;
 
@@ -22,8 +20,8 @@ use crate::msg::Key;
 /// how often the pane asks for the sessions again while it is open
 pub const RELIST_EVERY: Duration = Duration::from_secs(2);
 
-/// a piece of a line delish draws over a session: a key, drawn as one in angle brackets, as zellij draws its keys;
-/// text; or the bar between one key and what it does and the next
+/// a piece of a line delish draws over a session: a key, drawn in angle brackets; text; or the bar between one key and
+/// what it does and the next
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
     Key(String),

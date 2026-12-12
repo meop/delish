@@ -1,7 +1,6 @@
 //! A Windows command line from argv. A program reads its own back with the C runtime's rules; a batch file is read by
 //! cmd.exe, whose rules are its own, so it gets the quoting the standard library gives one (after CVE-2024-24576):
 //! the whole line quoted once more, each argument quoted with its quotes doubled, and `%` kept from expanding.
-//! These are plain string functions, so their tests run on every platform.
 
 use std::io;
 

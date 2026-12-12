@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! The client against a server of the test's own, which speaks protocol 7 from a script: what the client asks, in
+//! The client against a server of the test's own, which speaks from a script: what the client asks, in
 //! what order, and what it does with the answers.
 
 use std::io::Write;

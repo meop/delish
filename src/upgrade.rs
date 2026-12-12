@@ -1,7 +1,5 @@
-//! a delishd that an upgrade left behind says so: it asks the program at the path it was started from (the shim on
-//! PATH, a symlink, whatever the service manager runs) for its version, and logs once when that is another version.
-//! it keeps running: the move is delish's sync, which lets the new version through the firewall and then restarts
-//! delishd, the same on every platform
+//! a delishd that an upgrade left behind says so: it asks the program at the path it was started from for its version,
+//! and logs once when that is another version. it keeps running
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

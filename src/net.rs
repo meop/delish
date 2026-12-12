@@ -1,10 +1,9 @@
 //! This `delishd`'s place in the graph: one iroh endpoint, a QUIC connection to each host it reaches, and routed
 //! packets for hosts it does not reach directly.
 //!
-//! A host not reached directly is reached through the hosts between: iroh is given a transport of delish's own,
-//! whose packets for a host ride as datagrams on the connection to the next host on the route, so the two ends hold
-//! an ordinary iroh connection, keys proved and every byte encrypted between them. iroh keeps every path it has to a
-//! host and uses the best, so a routed connection moves to a direct path when one appears.
+//! A host not reached directly is reached through the hosts between: a transport of delish's own carries its packets as
+//! datagrams on the connection to the next host on the route, so the two ends hold an ordinary iroh connection, keys
+//! proved and every byte encrypted between them.
 //!
 //! Everything here runs on a tokio runtime of its own; the rest of `delishd` is threads, and reaches it through
 //! [`Net`]'s blocking calls and its streams' blocking `Read` and `Write`.
@@ -109,9 +108,8 @@ pub struct Link {
 }
 type Inbox = Arc<Mutex<Option<mpsc::Receiver<(EndpointId, Bytes)>>>>;
 
-/// the sockets for `listen`: every address of both families when it is IPv6's every address, so that IPv4 has the
-/// port too, rather than one the endpoint picks, which a firewall opened for the port does not let in and which
-/// changes with every start
+/// the sockets for `listen`: both families when it is IPv6's every address, so that IPv4 has the port too rather than
+/// one the endpoint picks, which a firewall opened for the port does not let in
 pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
     if listen.is_ipv6() && listen.ip().is_unspecified() {
         vec![listen, SocketAddr::from(([0u8; 4], listen.port()))]
@@ -123,11 +121,8 @@ pub fn bind_addrs(listen: SocketAddr) -> Vec<SocketAddr> {
 /// the round trip of a link whose data goes directly, from its paths, each (direct, selected, round trip): the
 /// selected path when it is direct, or with none selected the quickest direct one; a link with only a route has none.
 ///
-/// Workaround for an iroh bug: after a host is killed and comes back, the other end's new connection can be left with
-/// no path selected, as iroh keeps one selection per host, still on the old connection's path, and does not select
-/// again when that connection closes. Its data goes on its direct path all the same. Fixed by
-/// <https://github.com/n0-computer/iroh/pull/4717> (issue <https://github.com/n0-computer/iroh/issues/4600>): once
-/// an iroh with it is in, the selected path alone can decide, and the none-selected case can go
+/// iroh can leave a host's new connection with no path selected while its data goes direct
+/// (<https://github.com/n0-computer/iroh/issues/4600>): once an iroh with the fix is in, the none-selected case can go
 fn direct_rtt(paths: &[(bool, bool, Duration)]) -> Option<Duration> {
     match paths.iter().find(|(_, selected, _)| *selected) {
         Some((direct, _, rtt)) => direct.then_some(*rtt),
@@ -143,9 +138,8 @@ fn direct_rtt(paths: &[(bool, bool, Duration)]) -> Option<Duration> {
 /// selector has it, so that jitter does not flip between them
 const SWITCH_FOR: Duration = Duration::from_millis(5);
 
-/// the path to a host: a direct one whenever there is one, the route through other hosts only while there is none.
-/// iroh's own selector ranks a custom transport with IP and keeps the path in use unless another is 5 ms quicker, so
-/// a route taken while a host was starting, a few ms slower than direct on a LAN, was kept for good
+/// the path to a host: a direct one whenever there is one, the route only while there is none. iroh's own selector
+/// ranks a custom transport with IP, so it would keep a route taken while a host was starting
 #[derive(Debug)]
 struct DirectFirst;
 

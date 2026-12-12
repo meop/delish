@@ -15,8 +15,7 @@ name = "delishd"
 path = "src/bin/delishd.rs"
 
 [dependencies]
-# QUIC between delishds, dialed by key; its custom transports carry routed packets through hops. pinned: that API is
-# unstable. no relays, no portmapper, no metrics
+# pinned: the custom transport API is unstable. no relays, no portmapper, no metrics
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath", "unstable-custom-transports"] }
 iroh-base = "=1.5.0"
 # the types iroh's custom transport API is written in
@@ -28,16 +27,14 @@ postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 # iroh's runtime, in delishd only
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
-# a session's screen (its grid, scrollback, selection and the answers to the program's queries), drawn for each client
-# by draw.rs. UI-free; serde is for its configuration files, which delish has none of
+# serde is for its configuration files, which delish has none of
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 n0-future = "0.3"
-# peers on the same network, by mDNS, on every interface (iroh's own wrapper of it uses only the default one)
+# mDNS on every interface: iroh's own wrapper of it uses only the default one
 swarm-discovery = "=0.6.6"
 # the interfaces to advertise on, already iroh's
 netdev = "0.48"
-# the pane delish draws over a session: its box, list, filter and keys laid out into a buffer, which menu.rs writes
-# over the session's frame itself, as the terminal is the session's and not ratatui's; no backend
+# no backend: the pane is drawn into a buffer of its own, as the terminal is the session's
 ratatui-core = { version = "0.1", features = ["std"] }
 ratatui-widgets = { version = "0.3", default-features = false, features = ["std"] }
 unicode-width = "0.2"

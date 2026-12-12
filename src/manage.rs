@@ -1,4 +1,4 @@
-//! `delish host list`, `add`, `remove` and `key`: what is in `~/.delish`, kept by hand, or by whatever distributes it.
+//! `delish host list`, `add`, `remove` and `key`: what is in `~/.delish`.
 
 use std::io;
 
