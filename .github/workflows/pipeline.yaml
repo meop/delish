@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/rc-') }}
 
 permissions:
   contents: read
@@ -23,6 +23,7 @@ jobs:
     outputs:
       changed: ${{ steps.check.outputs.changed }}
       new_version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -41,6 +42,13 @@ jobs:
             echo "Tag v$VERSION does not exist. Triggering release pipeline."
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            # a prerelease publishes from its rc- branch, a release from main
+            if [[ "$GITHUB_EVENT_NAME" == push ]] && {
+              { [[ "$VERSION" == *-* ]] && [[ "$GITHUB_REF" == refs/heads/rc-* ]]; } ||
+              { [[ "$VERSION" != *-* ]] && [[ "$GITHUB_REF" == refs/heads/main ]]; }
+            }; then
+              echo "release=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   validate:
@@ -86,7 +94,7 @@ jobs:
             artifact: windows-x86_64
     runs-on: ${{ matrix.os }}
     env:
-      RELEASE: ${{ github.ref == 'refs/heads/main' && needs.version.outputs.changed == 'true' }}
+      RELEASE: ${{ needs.version.outputs.release == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -140,7 +148,7 @@ jobs:
   publish:
     name: Publish
     needs: [ version, validate, target ]
-    if: github.ref == 'refs/heads/main' && needs.version.outputs.changed == 'true'
+    if: needs.version.outputs.release == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-latest
