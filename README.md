@@ -368,9 +368,9 @@ terminal shows them, the same in every terminal at every size.
   typing brings it back to the live screen.
 - A shell's prompts are kept in the scrollback, where it marks them (OSC 133, the marks ghostty and Windows Terminal
   jump by): the pane's `[` brings the prompt before the view's top to the top, and `]` the one after it, or the live
-  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself; zsh and pwsh need a
-  few lines in their own hooks (`precmd` and `preexec`, the prompt function and Enter), as ghostty's shell integration
-  adds to the shells it starts.
+  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself; zsh and pwsh mark
+  none of their own, and the terminals that add marks to them do so only in the shells they start, so in delish they
+  have none to jump by.
 - The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
   encoding it asked for. Otherwise delish's own: a drag with the left button selects text, a double click a word, a
   triple click a line (clicks within 0.4 s on the same cell); a drag past the top or bottom row scrolls the view a line
