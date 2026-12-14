@@ -43,7 +43,9 @@ impl Session {
     /// the command started, its output on its way to sink; an error is why it could not be run
     pub fn start(mut spawn: Spawn, sink: Sink) -> Result<Session, String> {
         if spawn.login {
-            spawn.argv = shell::login_argv(spawn.argv.first().map(String::as_str));
+            let login = shell::login(spawn.argv.first().map(String::as_str), !spawn.pipes())?;
+            spawn.argv = login.argv.into_iter().chain(login.hooks).collect();
+            spawn.env.extend(login.env);
         }
         let name = program(&spawn.argv);
         let (readers, writer, control) =

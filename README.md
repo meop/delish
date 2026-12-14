@@ -81,10 +81,9 @@ A host of `.` is this machine.
 - A host named like one of delish's commands (`run`, `host`, `list`) is written after `--`.
 
 `delish shell [-c <command>]` runs your login shell, so your whole profile loads in the session: on Linux and macOS the
-account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, the shell OpenSSH is set to
-start (`HKLM\SOFTWARE\OpenSSH\DefaultShell`, with its `DefaultShellCommandOption`, `-c` unless set), or `cmd.exe` when
-there is none. It is the shell an ssh login would get, in the desktop session. `open` and `<host>` use it too, for a
-command or without one.
+account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, pwsh 7 with `-NoLogo` (`pwsh
+-NoLogo -c '<command>'`): `~\.bin\pwsh.exe`, else `C:\Program Files\PowerShell\7\pwsh.exe`, else the session does not
+start and says neither is there. `open` and `<host>` use it too, for a command or without one.
 
 ### Pairs
 
@@ -193,7 +192,7 @@ What a `delishd` proves and trusts is in `~/.delish` (`%USERPROFILE%\.delish` on
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `key`    | this machine's private key, Ed25519, 64 hex characters, made the first time one is needed; only its user can read it, and it never leaves |
 | `hosts`  | `<name> <key> [address[:port]]`: the other machines this one works with, the key each must prove and, for an anchor, where it is          |
-| `config` | `listen <address:port>`, `mdns off`, `name <name>`: one setting a line (below)                                                            |
+| `config` | `listen <address:port>`, `mdns off`, `name <name>`, `marks off`: one setting a line (below)                                               |
 
 ```sh
 delish host key                                 # this machine's public key, to give the other machines
@@ -241,6 +240,8 @@ starts.
   other hosts.
 - `name <name>`: what this machine calls itself in what others print (`ramen was closed by stone`). Its host name up to
   the first dot, in lower case, unless set.
+- `marks off`: no prompt marks set up in an interactive zsh or pwsh (see Screen, size and scrollback). Read as each
+  session starts.
 
 A `delishd` that cannot listen (the port taken, no key) still serves its own machine, and says why in its log.
 
@@ -368,9 +369,12 @@ terminal shows them, the same in every terminal at every size.
   typing brings it back to the live screen.
 - A shell's prompts are kept in the scrollback, where it marks them (OSC 133, the marks ghostty and Windows Terminal
   jump by): the pane's `[` brings the prompt before the view's top to the top, and `]` the one after it, or the live
-  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself; zsh and pwsh mark
-  none of their own, and the terminals that add marks to them do so only in the shells they start, so in delish they
-  have none to jump by.
+  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself. An interactive login
+  zsh or pwsh gets delish's marks, as ghostty and VS Code give theirs to the shells they start, and your files stay as
+  they are: zsh starts with `ZDOTDIR` on delish's `.zshenv`, which puts yours back and reads it, then hooks the prompt
+  after your `.zshrc`; pwsh runs delish's script after your profile (`-NoExit -Command`), which wraps the `prompt` it
+  left. The scripts are written to `~/.delish/shell` as a session starts. `marks off` in `config` leaves the shells as
+  they are.
 - The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
   encoding it asked for. Otherwise delish's own: a drag with the left button selects text, a double click a word, a
   triple click a line (clicks within 0.4 s on the same cell); a drag past the top or bottom row scrolls the view a line
@@ -451,8 +455,8 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   runs: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give it, then a kill two
   seconds later for one that ignores it. A job that put itself beyond its terminal (`nohup`, `setsid`) is left running,
   as a closed terminal leaves it. A `delishd` that is killed outright says nothing, and its clients wait.
-- On Windows a login shell that is a batch file (`shell.bat`) is started through `cmd.exe` with the quoting Rust's
-  standard library gives a batch file, so `|`, `&`, `"` and `%` in the command reach the shell as written.
+- On Windows a command that is a batch file (`build.bat`) is started through `cmd.exe` with the quoting Rust's standard
+  library gives a batch file, so `|`, `&`, `"` and `%` in the command reach the shell as written.
 - `delishd` notices its own upgrades. Every five minutes it asks the program at the path it was started from (the shim
   on `PATH`, a symlink, whatever the service manager runs) for `--version`, and logs once when that is another version.
   It keeps running, the same on every platform: the move is delish's sync (`wut p s delish`), which lets the new version

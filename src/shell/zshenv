@@ -1,0 +1,18 @@
+# delish starts zsh with ZDOTDIR here, so this runs first: it puts the user's ZDOTDIR back, reads their .zshenv, and
+# from there zsh reads their own files. An interactive shell then gets delish's prompt marks
+if [[ -n "${DELISH_ZSH_ZDOTDIR+X}" ]]; then
+    builtin export ZDOTDIR="$DELISH_ZSH_ZDOTDIR"
+    builtin unset DELISH_ZSH_ZDOTDIR
+else
+    builtin unset ZDOTDIR
+fi
+
+{
+    builtin typeset _delish_file="${ZDOTDIR-$HOME}/.zshenv"
+    [[ ! -r "$_delish_file" ]] || builtin source -- "$_delish_file"
+} always {
+    if [[ -o interactive ]]; then
+        builtin source -- "${${(%):-%x}:A:h}/marks.zsh"
+    fi
+    builtin unset _delish_file
+}

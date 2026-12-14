@@ -1,7 +1,7 @@
 //! What a server proves and trusts, in `~/.delish`, the same on every platform: `key`, this machine's private key,
 //! made on first use and never sent anywhere; `hosts`, the other machines this one works with, each a name, the key
 //! it must prove and, for an anchor, where it is; `config`, where this server listens, whether it looks for hosts on
-//! the LAN and what it is called. Keys are iroh's Ed25519: a public key is written as iroh shows it, 64 lowercase hex
+//! the LAN, what it is called and whether shells get prompt marks. Keys are iroh's Ed25519: a public key is written as iroh shows it, 64 lowercase hex
 //! characters, and the private one in `key` as its 32 secret bytes in the same hex.
 
 use std::io;
@@ -178,6 +178,11 @@ pub fn name() -> Option<String> {
 /// whether this server looks for hosts on the LAN: on, unless config says `mdns off`
 pub fn mdns() -> bool {
     config("mdns").is_none_or(|v| !v.eq_ignore_ascii_case("off"))
+}
+
+/// whether an interactive zsh or pwsh gets delish's prompt marks: on, unless config says `marks off`
+pub fn marks() -> bool {
+    config("marks").is_none_or(|v| !v.eq_ignore_ascii_case("off"))
 }
 
 /// a host's name or address and its port, the default one when it names none

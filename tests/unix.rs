@@ -684,3 +684,59 @@ fn the_pane_renames_the_session_this_client_is_on_and_names_it_in_its_title() {
     let _ = delish(&s).args(["close", "bisque"]).output();
     finish(&mut client, "the client ends with its session");
 }
+
+#[test]
+fn zsh_in_delishs_zdotdir_reads_the_users_files_and_marks_its_prompts() {
+    if Command::new("zsh").arg("-fc").arg("true").status().is_err() {
+        eprintln!("no zsh here: not tested");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("delish-zsh-{}", std::process::id()));
+    let (dir, user) = (root.join("delish"), root.join("home"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(dir.join(".zshenv"), include_str!("../src/shell/zshenv")).unwrap();
+    std::fs::write(
+        dir.join("marks.zsh"),
+        include_str!("../src/shell/marks.zsh"),
+    )
+    .unwrap();
+    std::fs::write(user.join(".zshenv"), "export FROM_ZSHENV=1\n").unwrap();
+    std::fs::write(user.join(".zshrc"), "PS1='mine> '\n").unwrap();
+    // the prompt goes to stderr, the marks of a command to stdout: one stream, in the order they were written
+    let mut zsh = Command::new("sh")
+        .args(["-c", "exec zsh -i 2>&1"])
+        .env("HOME", &user)
+        .env("ZDOTDIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    zsh.stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo $FROM_ZSHENV ${ZDOTDIR-unset}\ntrue\nfalse\nexit\n")
+        .unwrap();
+    let out = zsh.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let all = String::from_utf8_lossy(&out.stdout);
+    assert!(all.contains("1 unset"), "{all:?}");
+    let marks: Vec<&str> = all
+        .match_indices("\x1b]133;")
+        .map(|(i, _)| {
+            let rest = &all[i + 6..];
+            &rest[..rest.find('\x07').unwrap()]
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            "A", "B", "C", "D;0", "A", "B", "C", "D;0", "A", "B", "C", "D;1", "A", "B", "C"
+        ],
+        "{all:?}"
+    );
+    assert!(
+        all.contains("\x1b]133;A\x07mine> \x1b]133;B\x07"),
+        "{all:?}"
+    );
+}

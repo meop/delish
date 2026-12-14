@@ -56,19 +56,25 @@ impl Hub {
         if sessions.iter().any(|s| s.name() == name) {
             return Err(format!("{name} is already open here"));
         }
+        let pipes = spawn.pipes();
         let mut argv = spawn.argv.clone();
+        let mut run = argv.clone();
+        let mut env = spawn.env.clone();
         if spawn.login {
-            argv = shell::login_argv(argv.first().map(String::as_str));
+            let login = shell::login(argv.first().map(String::as_str), !pipes)?;
+            argv = login.argv;
+            run = argv.iter().chain(&login.hooks).cloned().collect();
+            env.extend(login.env);
         }
         if argv.is_empty() {
             return Err("no command to run".into());
         }
-        let pipes = spawn.pipes();
         let size = clean(spawn.size);
         let spawn = Spawn {
             size,
             login: false,
-            argv: argv.clone(),
+            argv: run,
+            env,
             ..spawn
         };
         let shared = Arc::new(Shared {
@@ -2600,7 +2606,7 @@ mod tests {
         let h = hub();
         let mut sp = spawn(&["true"], false);
         sp.login = true;
-        let want = shell::login_argv(Some("true")).join(" ");
+        let want = shell::login(Some("true"), false).unwrap().argv.join(" ");
         let s = h.open("a".into(), sp).unwrap();
         assert_eq!(s.entry().command, want);
     }
