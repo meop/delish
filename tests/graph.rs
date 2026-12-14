@@ -509,11 +509,11 @@ impl Terminal {
         self.type_in("\x1b[96;5ud");
     }
 
-    /// the session this client is on, `name`, closed from delish's pane: `x` twice on it, once the pane lists it
+    /// the session this client is on, `name`, closed from delish's pane: `c` twice on it, once the pane lists it
     fn close_here(&mut self, name: &str) {
         self.type_in("\x1b[96;5u");
         self.wait_for(&format!("* {name} "));
-        self.type_in("xx");
+        self.type_in("cc");
     }
 
     fn exit(&mut self) -> Option<i32> {

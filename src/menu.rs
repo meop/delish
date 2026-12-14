@@ -158,19 +158,19 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     /// the pane goes, nothing else
-    Close,
+    Back,
     /// Ctrl+` sent on to the session, for a delish inside it, and the pane goes
     Pass,
-    /// to the item's session, this one left running
-    Switch(usize),
-    /// a new login shell on the item's host, switched to
-    New(usize),
+    /// attached to the item's session, this one left running
+    Attach(usize),
+    /// a new login shell opened on the item's host, attached to
+    Open(usize),
     /// the session named `name` on the host of `key` given the name typed
     Rename { name: String, key: Key, to: String },
-    /// the item's session ended for every client
-    End(usize),
+    /// the item's session closed for every client
+    Close(usize),
     /// every other client of this session detached
-    Alone,
+    Solo,
     /// this client detached
     Detach,
     /// this client's view shows the prompt before its top (true) or after it, the pane gone
@@ -381,7 +381,7 @@ impl Menu {
         let mut out = Vec::new();
         for k in keys(bytes) {
             if k == K::Pane {
-                out.push(Choice::Close);
+                out.push(Choice::Back);
                 continue;
             }
             if let Some((of, key, name)) = &mut self.typing {
@@ -427,32 +427,32 @@ impl Menu {
                 K::Up | K::Char(b'k') if has => self.step(false),
                 K::Down | K::Char(b'j') if has => self.step(true),
                 K::Enter if has => out.push(if self.items[self.at].here {
-                    Choice::Close
+                    Choice::Back
                 } else {
-                    Choice::Switch(self.at)
+                    Choice::Attach(self.at)
                 }),
                 K::Char(b'/') => {
                     self.line.clear();
                     self.filtering = true;
                 }
-                K::Char(b'n') if has => out.push(Choice::New(self.at)),
+                K::Char(b'o') if has => out.push(Choice::Open(self.at)),
                 K::Char(b'r') if has => {
                     self.line.clear();
                     let i = &self.items[self.at];
                     self.typing = Some((i.name.clone(), i.key, String::new()));
                 }
-                K::Char(b'x') if has && ending == Some(self.at) => {
+                K::Char(b'c') if has && ending == Some(self.at) => {
                     self.line.clear();
-                    out.push(Choice::End(self.at));
+                    out.push(Choice::Close(self.at));
                 }
-                K::Char(b'x') if has => {
+                K::Char(b'c') if has => {
                     self.line = format!(
-                        "x again to close {} for every client",
+                        "c again to close {} for every client",
                         self.items[self.at].name
                     );
                     self.ending = Some(self.at);
                 }
-                K::Char(b'o') => out.push(Choice::Alone),
+                K::Char(b's') => out.push(Choice::Solo),
                 K::Char(b'd') => out.push(Choice::Detach),
                 K::Char(b'[') => out.push(Choice::Prompt(true)),
                 K::Char(b']') => out.push(Choice::Prompt(false)),
@@ -461,7 +461,7 @@ impl Menu {
                     self.filter.clear();
                     self.snap();
                 }
-                K::Esc | K::Char(b'q') => out.push(Choice::Close),
+                K::Esc | K::Char(b'q') => out.push(Choice::Back),
                 _ => {}
             }
             if ending.is_some() && self.ending.is_none() {
@@ -479,13 +479,13 @@ impl Menu {
             &[("enter", "keep"), ("esc", "clear")]
         } else {
             &[
+                ("enter", "attach"),
+                ("o", "open"),
                 ("d", "detach"),
-                ("o", "detach others"),
-                ("enter", "switch"),
-                ("/", "filter"),
-                ("n", "new"),
+                ("s", "solo"),
                 ("r", "rename"),
-                ("x", "close"),
+                ("c", "close"),
+                ("/", "filter"),
                 ("[ ]", "prompts"),
                 ("esc", "back"),
             ]
@@ -732,14 +732,14 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_j_k_move_within_the_sessions_and_enter_switches() {
+    fn arrows_and_j_k_move_within_the_sessions_and_enter_attaches() {
         let mut m = menu(&["kugel", "ramen", "taco"], 0);
         assert_eq!(m.feed(b"\x1b[B\x1bOBj"), []);
         assert_eq!(m.chosen(), 2, "stops at the last");
-        assert_eq!(m.feed(b"k\r"), [Choice::Switch(1)]);
+        assert_eq!(m.feed(b"k\r"), [Choice::Attach(1)]);
         assert_eq!(
             m.feed(b"\x1b[A\x1b[A\x1b[A\r"),
-            [Choice::Close],
+            [Choice::Back],
             "enter on this client's own session only closes the pane"
         );
     }
@@ -754,17 +754,17 @@ mod tests {
             b"\x1b[99;5u",
             b"\x1b[96;5u",
         ] {
-            assert_eq!(menu(&["kugel"], 0).feed(keys), [Choice::Close], "{keys:?}");
+            assert_eq!(menu(&["kugel"], 0).feed(keys), [Choice::Back], "{keys:?}");
         }
     }
 
     #[test]
-    fn a_session_is_closed_only_on_x_pressed_twice_on_it() {
+    fn a_session_is_closed_only_on_c_pressed_twice_on_it() {
         let mut m = menu(&["kugel", "ramen"], 0);
-        assert_eq!(m.feed(b"x"), []);
+        assert_eq!(m.feed(b"c"), []);
         assert!(m.line.contains("kugel"));
-        assert_eq!(m.feed(b"x"), [Choice::End(0)]);
-        assert_eq!(m.feed(b"xjx"), [], "moving away forgets the first x");
+        assert_eq!(m.feed(b"c"), [Choice::Close(0)]);
+        assert_eq!(m.feed(b"cjc"), [], "moving away forgets the first c");
         assert!(m.line.contains("ramen"));
         assert_eq!(m.feed(b"k"), []);
         assert!(m.line.is_empty(), "and its line");
@@ -774,8 +774,8 @@ mod tests {
     fn the_other_keys_are_their_choices() {
         let mut m = menu(&["kugel", "ramen"], 0);
         assert_eq!(
-            m.feed(b"jnod"),
-            [Choice::New(1), Choice::Alone, Choice::Detach]
+            m.feed(b"josd"),
+            [Choice::Open(1), Choice::Solo, Choice::Detach]
         );
         assert_eq!(m.feed(b"[]"), [Choice::Prompt(true), Choice::Prompt(false)]);
     }
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(m.feed(b"\x1b"), []);
         assert_eq!(
             m.feed(b"q"),
-            [Choice::Close],
+            [Choice::Back],
             "esc leaves the name, not the pane"
         );
         assert_eq!(m.feed(b"r\r"), [], "enter on no name is nothing");
@@ -829,7 +829,7 @@ mod tests {
         assert!(!m.typing());
         assert_eq!(
             m.feed(b"\x1b[99;5u"),
-            [Choice::Close],
+            [Choice::Back],
             "ctrl-c closes the pane"
         );
     }
@@ -856,14 +856,14 @@ mod tests {
     }
 
     #[test]
-    fn a_refill_keeps_a_pending_x_on_the_same_session_and_drops_it_when_gone() {
+    fn a_refill_keeps_a_pending_c_on_the_same_session_and_drops_it_when_gone() {
         let mut m = menu(&["kugel", "ramen"], 0);
-        m.feed(b"x");
+        m.feed(b"c");
         m.fill(vec![item("taco", false), item("kugel", true)]);
-        assert_eq!(m.feed(b"x"), [Choice::End(1)]);
-        m.feed(b"x");
+        assert_eq!(m.feed(b"c"), [Choice::Close(1)]);
+        m.feed(b"c");
         m.fill(vec![item("taco", false)]);
-        assert_eq!(m.feed(b"x"), [], "a first x again, on taco");
+        assert_eq!(m.feed(b"c"), [], "a first c again, on taco");
     }
 
     #[test]
@@ -893,13 +893,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" │ ");
         for pair in [
+            "<enter> attach",
+            "<o> open",
             "<d> detach",
-            "<o> detach others",
-            "<enter> switch",
-            "</> filter",
-            "<n> new",
+            "<s> solo",
             "<r> rename",
-            "<x> close",
+            "<c> close",
+            "</> filter",
             "<[ ]> prompts",
             "<esc> back",
         ] {
@@ -948,8 +948,8 @@ mod tests {
         );
         assert_eq!(
             m.feed(b"\r\r"),
-            [Choice::Switch(1)],
-            "enter keeps the filter, then switches"
+            [Choice::Attach(1)],
+            "enter keeps the filter, then attaches"
         );
         let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
         assert!(
@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(m.feed(b"jk"), [], "moving stays within what is shown");
         assert_eq!(m.chosen(), 1);
         assert_eq!(m.feed(b"\x1b"), [], "esc clears the filter first");
-        assert_eq!(m.feed(b"j\x1b"), [Choice::Close]);
+        assert_eq!(m.feed(b"j\x1b"), [Choice::Back]);
         assert_eq!(m.chosen(), 2);
         let mut m = menu(&["kugel"], 0);
         m.feed(b"/zz");

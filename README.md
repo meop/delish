@@ -34,20 +34,20 @@ match stops at once and says which side to update, rather than misreading each o
 ## Commands
 
 ```sh
-delish open [name][@host] [command...]   # a new session, attached; no host: this machine; no name: a dish's
 delish attach name[@host]                # join it, wherever it is: its screen redrawn, then live
        -c [@host] [command...]           #   open it there if no session has that name
-       -d                                #   detach every other client first, so the size is this one's
+       -s, --solo                        #   detach every other client first, so the size is this one's
+delish open [name][@host] [command...]   # a new session, attached; no host: this machine; no name: a dish's
+delish open -- <command...>              # a command run by the login shell here, in a session with no name given
+delish <host> [command...]               # `open @host [command...]`, as ssh reads
+delish list [@host...] [--json]          # every session: name, host, command, cwd, age, clients
 delish detach name...                    # detach every client from it; it keeps running
 delish rename name[@host] new-name       # a new name, refused when a session on any host has it
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
-delish list [@host...] [--json]          # every session: name, host, command, cwd, age, clients
-delish <host> [command...]               # `open @host [command...]`, as ssh reads
 
-delish run [--] <cmd> [args...]          # this machine, argv as given
-delish shell [-c <command>]              # this machine's login shell
+delish run [--] <cmd> [args...]          # this machine, argv as given, no shell
 delish status | --version
 delish host [list | add | remove | key]  # the hosts this one trusts: see Keys and hosts
 delish host ping <host>                  # connect, both keys proved, and say how fast it answers
@@ -56,13 +56,14 @@ delish host route <host>                 # the path to a host, and each hop's ro
 
 `delish --help` lists the commands; `delish <command> --help` (or `delish help <command>`, and `delish host <op>
 --help`) shows one in full: its usage, its aliases and its flags, as gitbin's do. An error is followed by its command's
-help. The session commands have a letter, two or three, and a word that says it another way (`o`, `op`, `new` for
-`open`; `a`, `at`, `join` for `attach`; `d`, `de`, `leave` for `detach`; `rn`, `ren`, `mv` for `rename`; `c`, `kill` for
-`close`; `l`, `li`, `ls` for `list`); the others a short one (`ru`, `sh`, `st`, `ho`). `host`'s ops have theirs: `l`,
-`li`, `ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for `remove`, `k` for `key`, `pi` for `ping`, `ro` for
-`route`. They are wut's and gitbin's where the op is theirs too (`list`, `add`, `remove`, `run`); wut's `in`/`install`
-and `un`/`uninstall` are left out, as trusting a machine installs nothing, and `cl` stays wut's `clean`. A host named
-like a command or an alias is reached as `open @host`.
+help. The session commands have a letter, two or three, and a word that says it another way (`a`, `at`, `join` for
+`attach`; `o`, `op`, `new` for `open`; `l`, `li`, `ls` for `list`; `d`, `de`, `leave` for `detach`; `rn`, `ren`, `mv`
+for `rename`; `c`, `kill` for `close`); the others a short one (`ru`, `st`, `ho`). The commands and the pane's keys use
+the same words, in the same order: attach, open, list, detach, solo, rename, close. `host`'s ops have theirs: `l`, `li`,
+`ls` for `list`, `a`, `ad` for `add`, `r`, `rm`, `rem` for `remove`, `k` for `key`, `pi` for `ping`, `ro` for `route`.
+They are wut's and gitbin's where the op is theirs too (`list`, `add`, `remove`, `run`); wut's `in`/`install` and
+`un`/`uninstall` are left out, as trusting a machine installs nothing, and `cl` stays wut's `clean`. A host named like a
+command or an alias is reached as `open @host`.
 
 A host of `.` is this machine.
 
@@ -76,14 +77,15 @@ A host of `.` is this machine.
 - A command is the words after the name, joined with spaces as ssh joins them, and run by the login shell: `delish stone
   ls -l | wc -l` runs `ls -l` there. With none, the session is an interactive login shell. The command travels in the
   messages, not as a command line for anyone's shell, so nothing in it is quoted twice. `delish run` is the exception:
-  its words are the command's argv as given, with no shell. `run` and `shell` open a session on this machine, with no
-  pane.
+  its words are the command's argv as given, with no shell, on this machine. Every session is the same however it was
+  opened: listed, attachable from any host unless it is on pipes (below), and with the pane when it is drawn on a
+  terminal.
 - A host named like one of delish's commands (`run`, `host`, `list`) is written after `--`.
 
-`delish shell [-c <command>]` runs your login shell, so your whole profile loads in the session: on Linux and macOS the
-account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login shell, pwsh 7 with `-NoLogo` (`pwsh
--NoLogo -c '<command>'`): `~\.bin\pwsh.exe`, else `C:\Program Files\PowerShell\7\pwsh.exe`, else the session does not
-start and says neither is there. `open` and `<host>` use it too, for a command or without one.
+The login shell runs in the desktop session, the same one an app started from the desktop gets, so your whole profile
+loads in it: on Linux and macOS the account's shell with `-l` (`zsh -l -c '<command>'`); on Windows, which has no login
+shell, pwsh 7 with `-NoLogo` (`pwsh -NoLogo -c '<command>'`): `~\.bin\pwsh.exe`, else `C:\Program
+Files\PowerShell\7\pwsh.exe`, else the session does not start and says neither is there.
 
 ### Pairs
 
@@ -101,19 +103,19 @@ closes its own, by who is attached to them right then, and `--detached` never cl
 session's name, host and size (`ramen on stone · 120x40`), and it lists every session in the graph but those on pipes,
 with this client's marked `*`.
 
-| key                    | what it does                                                           |
-| ---------------------- | ---------------------------------------------------------------------- |
-| up, down, `k`, `j`     | choose a session                                                       |
-| `d`                    | detach: the session keeps running, this client exits                   |
-| `o`                    | detach every other client from this session, so the size is this one's |
-| Enter                  | switch to it: this client attaches there, the one it was on runs on    |
-| `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears  |
-| `n`                    | a new login shell on the chosen session's host, switched to            |
-| `r`                    | rename the chosen session: type the name, Enter; Esc lets it go        |
-| `x` `x`                | close the chosen session for every client                              |
-| `[` `]`                | the prompt before the view's top, or after it, brought to the top      |
-| `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it            |
-| Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                             |
+| key                    | what it does                                                                 |
+| ---------------------- | ---------------------------------------------------------------------------- |
+| up, down, `k`, `j`     | choose a session                                                             |
+| Enter                  | attach to it; the one this client was on runs on                             |
+| `o`                    | open a new login shell on the chosen session's host, attached to             |
+| `d`                    | detach: the session keeps running, this client exits                         |
+| `s`                    | solo: detach every other client from this session, so the size is this one's |
+| `r`                    | rename the chosen session: type the name, Enter; Esc lets it go              |
+| `c` `c`                | close the chosen session for every client                                    |
+| `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears        |
+| `[` `]`                | the prompt before the view's top, or after it, brought to the top            |
+| `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it                  |
+| Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                                   |
 
 The pane asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
 on one. A new name is refused when a session on any host has it already, as a new session's name is. Keys are drawn in
@@ -122,11 +124,11 @@ bold. The pane is drawn with ratatui, over the session's own frame.
 
 A session drawn on a terminal needs the kitty keyboard protocol, which tells `` Ctrl+` `` apart from Ctrl+Space: a
 client on a terminal asks it before it opens or attaches, and refuses when it does not have it or does not say within 5
-s. That is before the client knows the session, so attaching from a terminal to a session on pipes needs it too. `delish
-run`, `shell`, and a client whose standard input or output is not a terminal need nothing of it. delish keeps the
-terminal in the protocol's first mode, with alternate keys, while a session is drawn, and makes each program's keys fit
-what it asked: what a terminal without the protocol sends for one that did not ask for it, and no alternate keys for one
-that did not ask for them. The end of a terminal's input detaches.
+s. That is before the client knows the session, so attaching from a terminal to a session on pipes needs it too. A
+client whose standard input or output is not a terminal needs nothing of it, and has no pane: its input goes to the
+command as it comes. delish keeps the terminal in the protocol's first mode, with alternate keys, while a session is
+drawn, and makes each program's keys fit what it asked: what a terminal without the protocol sends for one that did not
+ask for it, and no alternate keys for one that did not ask for them. The end of a terminal's input detaches.
 
 ### How a client ends
 
@@ -134,8 +136,8 @@ that did not ask for them. The end of a terminal's input detaches.
 | -------------------------------------------------- | ----------------------------------------------------- | ------------- |
 | the command exited                                 | nothing                                               | the command's |
 | it detached (the pane's `d`)                       | `detached from ramen; delish attach ramen to return`  | 0             |
-| another client detached it (`detach`, `attach -d`) | `detached from ramen: detached by metal`              | 0             |
-| the session was closed (the pane's `x`, `close`)   | `ramen was closed by metal`                           | 129           |
+| another client detached it (`detach`, `attach -s`) | `detached from ramen: detached by metal`              | 0             |
+| the session was closed (the pane's `c`, `close`)   | `ramen was closed by metal`                           | 129           |
 | the host's `delishd` was stopped                   | `ramen was closed by delishd on stone, which stopped` | 129           |
 | renamed after a split healed                       | `this session is now gumbo-2` (and carries on)        | —             |
 | no such session, refused key, cannot start         | `delish: ` and why                                    | 255           |
@@ -360,7 +362,7 @@ terminal shows them, the same in every terminal at every size.
   text is cell for cell the same in every terminal. The command's `TERM` is `xterm-256color` and `COLORTERM` is
   `truecolor`, whatever the client's terminal is: it describes delish's screen, as tmux's does.
 - Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger terminal
-  shows the session in its top left corner. `attach -d` detaches the others first, so the size is this one's.
+  shows the session in its top left corner. `attach -s` detaches the others first, so the size is this one's.
 - While attached, the client's terminal is on its alternate screen: what it showed before comes back when the client
   detaches or exits, and the session's output is not in the terminal's own scrollback, which delish's takes the place
   of.
@@ -473,7 +475,7 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
 - On Windows, ConPTY writes its own terminal setup sequences (a screen clear, the window title, mouse and focus modes)
   to the console: they reach the client's terminal, never a stream it redirected.
 - In a Windows ssh login, OpenSSH's own tools (`ssh`, `ssh-keygen`) can lose their output, as rustup's proxies fail to
-  start: run them with `delish shell -c`, in the desktop session.
+  start: run them with `delish open -- <command>`, in the desktop session.
 - PowerShell's `-c` exits 1 for any native command that failed, whatever its code: end a remote PowerShell command with
   `; exit $LASTEXITCODE` to pass the code through a Windows host.
 - On macOS, `delishd` runs in the Aqua session, where privacy permissions apply to it: macOS asks once for Local Network

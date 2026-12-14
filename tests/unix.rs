@@ -490,7 +490,7 @@ fn rename_refuses_a_name_in_use_and_renames_to_a_free_one() {
 fn the_login_shell_runs_a_command_with_its_exact_output_and_exit_code() {
     let s = server("shell");
     let out = delish(&s)
-        .args(["shell", "-c", "printf 'a\\nb\\n'; echo err >&2; exit 5"])
+        .args(["open", "--", "printf 'a\\nb\\n'; echo err >&2; exit 5"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -640,9 +640,9 @@ fn a_session_on_a_terminal_without_the_kitty_keyboard_is_refused_before_it_is_op
         "{shown}"
     );
     assert!(!list(&s).contains("nokitty"), "no session was opened");
-    // delish shell has no pane, so it needs no kitty keyboard
+    // a session not drawn on a terminal has no pane, so it needs no kitty keyboard
     let out = delish(&s)
-        .args(["shell", "-c", "echo shell-ran"])
+        .args(["open", "--", "echo shell-ran"])
         .stdin(Stdio::null())
         .output()
         .unwrap();

@@ -19,30 +19,39 @@ pub const GROUPS: &[(&str, &[Cmd])] = &[
         "Sessions",
         &[
             Cmd {
-                name: "open",
-                aliases: &["o", "op", "new"],
-                short: "Open a session and attach to it",
-                usage: &["open [name][@host] [command...]"],
-                long: "With no name it gets a dish's, with no host it is on this machine (a host of . is this
-machine too), and with no command it runs the login shell.",
-                flags: &[],
-            },
-            Cmd {
                 name: "attach",
                 aliases: &["a", "at", "join"],
                 short: "Attach to a session, wherever it is",
                 usage: &[
-                    "attach [-d] name[@host]",
-                    "attach [-d] name[@host] -c [@host] [command...]",
+                    "attach [-s] name[@host]",
+                    "attach [-s] name[@host] -c [@host] [command...]",
                 ],
                 long: "",
                 flags: &[
                     ("-c [@host]", "Open it there if no session has that name"),
                     (
-                        "-d",
+                        "-s, --solo",
                         "Detach every other client first, so the size is this one's",
                     ),
                 ],
+            },
+            Cmd {
+                name: "open",
+                aliases: &["o", "op", "new"],
+                short: "Open a session and attach to it",
+                usage: &["open [name][@host] [command...]", "open -- <command...>"],
+                long: "With no name it gets a dish's, with no host it is on this machine (a host of . is this
+machine too), and with no command it runs the login shell; a command is run by the login shell. On a
+terminal, Ctrl+` opens delish's pane.",
+                flags: &[],
+            },
+            Cmd {
+                name: "list",
+                aliases: &["l", "li", "ls"],
+                short: "List the sessions on every host",
+                usage: &["list [@host...] [--json]"],
+                long: "",
+                flags: &[("--json", "One JSON object per session")],
             },
             Cmd {
                 name: "detach",
@@ -78,14 +87,6 @@ machine too), and with no command it runs the login shell.",
                     ("--all", "Every session, on every host or those given"),
                 ],
             },
-            Cmd {
-                name: "list",
-                aliases: &["l", "li", "ls"],
-                short: "List the sessions on every host",
-                usage: &["list [@host...] [--json]"],
-                long: "",
-                flags: &[("--json", "One JSON object per session")],
-            },
         ],
     ),
     (
@@ -94,18 +95,10 @@ machine too), and with no command it runs the login shell.",
             Cmd {
                 name: "run",
                 aliases: &["ru"],
-                short: "Run a command on this machine, its argv as given",
+                short: "Run a program on this machine, its argv as given, with no shell",
                 usage: &["run [--] <command> [args...]"],
                 long: "",
                 flags: &[],
-            },
-            Cmd {
-                name: "shell",
-                aliases: &["sh"],
-                short: "Run this machine's login shell",
-                usage: &["shell [-c <command>]"],
-                long: "",
-                flags: &[("-c <command>", "Run the command in the login shell")],
             },
             Cmd {
                 name: "status",
@@ -312,7 +305,7 @@ pub enum Command {
         name: String,
         host: Option<String>,
         create: Option<(Option<String>, Option<String>)>,
-        exclusive: bool,
+        solo: bool,
     },
     Detach {
         names: Vec<String>,
@@ -339,9 +332,6 @@ pub enum Command {
     },
     Run {
         argv: Vec<String>,
-    },
-    Shell {
-        command: Option<String>,
     },
     Status,
     Version,
@@ -393,13 +383,6 @@ fn parse_words(args: &[String]) -> Result<Command, String> {
                 })
             }
         }
-        "shell" => match rest {
-            [] => Ok(Command::Shell { command: None }),
-            [c, command] if c == "-c" => Ok(Command::Shell {
-                command: Some(command.clone()),
-            }),
-            _ => Err("shell takes -c <command> or nothing".into()),
-        },
         "status" => no_arguments("status", rest, Command::Status),
         "-V" | "--version" => no_arguments("--version", rest, Command::Version),
         "-h" | "--help" => no_arguments(first, rest, Command::Help(help())),
@@ -430,6 +413,18 @@ fn no_arguments(what: &str, rest: &[String], command: Command) -> Result<Command
 
 fn open(args: &[String]) -> Result<Command, String> {
     let (target, command) = match args.split_first() {
+        Some((dashes, command)) if dashes == "--" => {
+            if command.is_empty() {
+                return Err("open -- needs a command".into());
+            }
+            (
+                Target {
+                    name: None,
+                    host: None,
+                },
+                command,
+            )
+        }
         None => (
             Target {
                 name: None,
@@ -465,13 +460,13 @@ fn shorthand(args: &[String]) -> Result<Command, String> {
 }
 
 fn attach(args: &[String]) -> Result<Command, String> {
-    let mut exclusive = false;
+    let mut solo = false;
     let mut create: Option<Option<String>> = None;
     let mut name: Option<Target> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-d" => exclusive = true,
+            "-s" | "--solo" => solo = true,
             "-c" => {
                 let host = match args.get(i + 1) {
                     Some(h) if h.starts_with('@') => {
@@ -503,7 +498,7 @@ fn attach(args: &[String]) -> Result<Command, String> {
         name,
         host,
         create: create.map(|h| (h, command)),
-        exclusive,
+        solo,
     })
 }
 
@@ -883,7 +878,7 @@ mod tests {
                     name: name.into(),
                     host: host.map(String::from),
                     create: None,
-                    exclusive: false,
+                    solo: false,
                 },
                 "{line:?}"
             );
@@ -892,22 +887,16 @@ mod tests {
 
     #[test]
     fn attach_needs_a_name() {
-        for line in ["attach", "attach -d", "attach @stone", "attach -c @stone"] {
+        for line in ["attach", "attach -s", "attach @stone", "attach -c @stone"] {
             assert!(err(line).contains("attach needs a name"), "{line:?}");
         }
     }
 
     #[test]
-    fn attach_d_is_exclusive_before_or_after_the_name() {
-        for line in ["attach -d gumbo", "attach gumbo -d"] {
+    fn attach_s_is_solo_before_or_after_the_name() {
+        for line in ["attach -s gumbo", "attach gumbo --solo"] {
             assert!(
-                matches!(
-                    ok(line),
-                    Command::Attach {
-                        exclusive: true,
-                        ..
-                    }
-                ),
+                matches!(ok(line), Command::Attach { solo: true, .. }),
                 "{line:?}"
             );
         }
@@ -943,12 +932,12 @@ mod tests {
     #[test]
     fn attach_c_and_d_and_a_host_together() {
         assert_eq!(
-            ok("attach -d gumbo@glass -c @stone pwsh"),
+            ok("attach -s gumbo@glass -c @stone pwsh"),
             Command::Attach {
                 name: "gumbo".into(),
                 host: Some("glass".into()),
                 create: Some((Some("stone".into()), Some("pwsh".into()))),
-                exclusive: true,
+                solo: true,
             }
         );
     }
@@ -1045,17 +1034,9 @@ mod tests {
     }
 
     #[test]
-    fn shell_takes_c_and_a_command_or_nothing() {
-        assert_eq!(ok("shell"), Command::Shell { command: None });
-        let args = strings(&["shell", "-c", "ls -l"]);
-        assert_eq!(
-            parse(&args).unwrap(),
-            Command::Shell {
-                command: Some("ls -l".into())
-            }
-        );
-        assert!(err("shell -c").contains("shell takes"));
-        assert!(err("shell ls").contains("shell takes"));
+    fn open_dashes_runs_a_command_here_with_no_name() {
+        assert_eq!(ok("open -- ls -l"), open(None, None, Some("ls -l")));
+        assert!(err("open --").contains("open -- needs a command"));
     }
 
     #[test]

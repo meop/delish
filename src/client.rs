@@ -66,56 +66,38 @@ fn cid() -> Cid {
 
 pub fn run(command: Command) -> i32 {
     match command {
-        Command::Run { argv } => open(
-            Msg::Open {
-                name: None,
-                host: Some(cli::THIS_MACHINE.into()),
-                spawn: spawn(false, argv, true),
-                client: cid(),
-            },
-            false,
-        ),
-        Command::Shell { command } => open(
-            Msg::Open {
-                name: None,
-                host: Some(cli::THIS_MACHINE.into()),
-                spawn: spawn(true, command.into_iter().collect(), true),
-                client: cid(),
-            },
-            false,
-        ),
+        Command::Run { argv } => open(Msg::Open {
+            name: None,
+            host: Some(cli::THIS_MACHINE.into()),
+            spawn: spawn(false, argv, true),
+            client: cid(),
+        }),
         Command::Open { target, command } => {
             let local = is_local(target.host.as_deref());
-            open(
-                Msg::Open {
-                    name: target.name,
-                    host: target.host,
-                    spawn: spawn(true, command.into_iter().collect(), local),
-                    client: cid(),
-                },
-                true,
-            )
+            open(Msg::Open {
+                name: target.name,
+                host: target.host,
+                spawn: spawn(true, command.into_iter().collect(), local),
+                client: cid(),
+            })
         }
         Command::Attach {
             name,
             host,
             create,
-            exclusive,
-        } => open(
-            Msg::Attach {
-                name,
-                host,
-                size: term::size().unwrap_or(FALLBACK),
-                create: create.map(|(host, command)| {
-                    let local = is_local(host.as_deref());
-                    (host, spawn(true, command.into_iter().collect(), local))
-                }),
-                exclusive,
-                resume: None,
-                client: cid(),
-            },
-            true,
-        ),
+            solo,
+        } => open(Msg::Attach {
+            name,
+            host,
+            size: term::size().unwrap_or(FALLBACK),
+            create: create.map(|(host, command)| {
+                let local = is_local(host.as_deref());
+                (host, spawn(true, command.into_iter().collect(), local))
+            }),
+            exclusive: solo,
+            resume: None,
+            client: cid(),
+        }),
         Command::List { hosts, json } => list(&hosts, json),
         Command::Close { names } => done(Msg::Close { names }),
         Command::CloseEvery { hosts, detached } => done(Msg::CloseEvery { hosts, detached }),
@@ -210,17 +192,15 @@ fn unexpected(m: &Msg) -> i32 {
     ))
 }
 
-/// a session's terminal taken for it; `pane`, whether Ctrl+` opens delish's pane over it
-fn open(request: Msg, pane: bool) -> i32 {
+/// a session's terminal taken for it
+fn open(request: Msg) -> i32 {
     let mut keyboard = Keyboard {
-        pane,
         keys: None,
         typed: Vec::new(),
     };
     // raw for the answers alone, so that what the request prints, an error say, is printed as a line. The keys are read
     // from here on: raw first, as a console read already waiting keeps the mode it began in
-    if pane
-        && term::stdout_is_tty()
+    if term::stdout_is_tty()
         && let Some(raw) = term::Raw::enter()
     {
         let (tx, rx) = mpsc::channel();
@@ -280,8 +260,6 @@ enum Answer {
 /// what a session's client has of its keyboard before the session: when the terminal was asked about the kitty
 /// keyboard, the keys, read on their own thread since, with those typed while it answered
 struct Keyboard {
-    /// whether Ctrl+` opens the pane
-    pane: bool,
     keys: Option<(Sender<Event>, Receiver<Event>, Arc<AtomicUsize>)>,
     typed: Vec<u8>,
 }
@@ -1014,9 +992,8 @@ struct Live {
     out: Outgoing,
     inc: Incoming,
     raw: Option<Taken>,
-    /// whether the keys come from a terminal, and whether Ctrl+` opens the pane on it
+    /// whether the keys come from a terminal
     tty: bool,
-    pane: bool,
     /// what came of the keyboard that was not yet a whole key, once the mouse is taken out
     pane_held: Vec<u8>,
     /// what came of the keyboard that was not yet a whole mouse report or key
@@ -1044,7 +1021,7 @@ fn session(
     keyboard: Keyboard,
 ) -> i32 {
     let tty = term::is_tty();
-    let Keyboard { pane, keys, typed } = keyboard;
+    let Keyboard { keys, typed } = keyboard;
     let raw = if tty {
         term::Raw::enter().map(|r| Taken::new(r, !pipes && term::stdout_is_tty()))
     } else {
@@ -1067,7 +1044,6 @@ fn session(
         inc: Incoming::new(name),
         raw,
         tty,
-        pane,
         pane_held: Vec::new(),
         held: Vec::new(),
         conn: None,
@@ -1349,7 +1325,8 @@ impl Live {
                 Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
             }
         }
-        if !self.pane {
+        // Ctrl+` opens the pane only over a session drawn here: piped keys go as they come
+        if !self.drawn() {
             let m = self.out.input(&typed);
             self.send(&m);
             return None;
@@ -1487,7 +1464,7 @@ impl Live {
         };
         for c in choices {
             match c {
-                Choice::Close => {
+                Choice::Back => {
                     self.unshow();
                     return None;
                 }
@@ -1509,7 +1486,7 @@ impl Live {
                     self.send(&m);
                     return None;
                 }
-                Choice::Alone => {
+                Choice::Solo => {
                     let request = Msg::Attach {
                         name: self.inc.name().to_string(),
                         host: Some(crate::keys::show(&self.key)),
@@ -1521,7 +1498,7 @@ impl Live {
                     };
                     self.go(&request, "detaching the other clients…");
                 }
-                Choice::Switch(i) => {
+                Choice::Attach(i) => {
                     if let Some(it) = item(self, i) {
                         let request = Msg::Attach {
                             name: it.name.clone(),
@@ -1532,10 +1509,10 @@ impl Live {
                             resume: None,
                             client: cid(),
                         };
-                        self.go(&request, format!("switching to {}…", it.name));
+                        self.go(&request, format!("attaching to {}…", it.name));
                     }
                 }
-                Choice::New(i) => {
+                Choice::Open(i) => {
                     if let Some(it) = item(self, i) {
                         let request = Msg::Open {
                             name: None,
@@ -1554,7 +1531,7 @@ impl Live {
                         to,
                     }));
                 }
-                Choice::End(i) => match item(self, i) {
+                Choice::Close(i) => match item(self, i) {
                     Some(it) if it.here => {
                         self.closing = true;
                         self.send(&Msg::CloseIt);
@@ -1597,7 +1574,7 @@ impl Live {
             // let go without a word, so that the session waits out its grace rather than ending
             drop(stream);
             return self.menu_say(format!(
-                "{name} is on pipes, which a terminal cannot switch to"
+                "{name} is on pipes, which a terminal cannot attach to"
             ));
         }
         if let Some(mut old) = self.conn.take() {

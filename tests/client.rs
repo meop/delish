@@ -141,9 +141,9 @@ fn run_opens_on_this_machine_without_a_login_and_ends_with_the_commands_code() {
 }
 
 #[test]
-fn shell_with_a_command_is_a_login_with_the_command_as_one_argument() {
+fn open_dashes_is_a_login_here_with_the_command_as_one_argument() {
     let f = fake(
-        "shell",
+        "open-dashes",
         vec![script(|c| {
             let Msg::Open { spawn, .. } = next(c) else {
                 panic!("not an open")
@@ -155,7 +155,7 @@ fn shell_with_a_command_is_a_login_with_the_command_as_one_argument() {
         })],
     );
     assert_eq!(
-        f.delish(&["shell", "-c", "ls -l"], None).status.code(),
+        f.delish(&["open", "--", "ls", "-l"], None).status.code(),
         Some(0)
     );
     f.finish();
@@ -215,7 +215,7 @@ fn attach_asks_for_the_name_with_the_terminals_size_and_no_resume() {
             msg::write(c, &Msg::Detached { why: "x".into() }).unwrap();
         })],
     );
-    let args = ["attach", "-d", "ramen", "-c", "@glass", "pwsh"];
+    let args = ["attach", "-s", "ramen", "-c", "@glass", "pwsh"];
     let out = f.delish(&args, None);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(text(&out.stderr), "detached from ramen: x\n");
@@ -630,6 +630,51 @@ fn on_a_terminal_keys_are_input_and_ctrl_backtick_d_leaves_the_session_running()
         shown.contains("detached from ramen; delish attach ramen to return"),
         "{shown:?}"
     );
+    f.finish();
+}
+
+#[test]
+fn run_on_a_terminal_has_the_pane_too() {
+    let f = fake(
+        "tty-run-pane",
+        vec![script(|c| {
+            let Msg::Open { spawn, .. } = next(c) else {
+                panic!("not an open")
+            };
+            assert!(!spawn.login && !spawn.pipes());
+            attached_on(c, 0, false);
+            msg::write(c, &output(0, "ready")).unwrap();
+            assert_eq!(next(c), Msg::DetachMe);
+        })],
+    );
+    let mut t = f.on_terminal(&["run", "htop"]);
+    t.read_until("ready");
+    t.master.write_all(b"\x1b[96;5ud").unwrap();
+    t.read_until("to return");
+    assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    f.finish();
+}
+
+#[test]
+fn piped_input_goes_as_it_comes_even_what_reads_as_ctrl_backtick() {
+    let f = fake(
+        "piped-pane-key",
+        vec![script(|c| {
+            next(c);
+            attached(c, 0);
+            assert_eq!(
+                next(c),
+                Msg::Input {
+                    offset: 0,
+                    data: b"\x1b[96;5ud".to_vec()
+                }
+            );
+            assert_eq!(next(c), Msg::Eof);
+            msg::write(c, &Msg::Exit { code: 0 }).unwrap();
+        })],
+    );
+    let out = f.delish(&["open", "--", "x"], Some(b"\x1b[96;5ud"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     f.finish();
 }
 
