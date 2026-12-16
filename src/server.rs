@@ -113,7 +113,7 @@ fn summary(m: &Msg) -> Option<String> {
             }
         ),
         Msg::Close { names } => format!("close {}", names.join(", ")),
-        Msg::Detach { names } => format!("detach every client from {}", names.join(", ")),
+        Msg::Detach { names } => format!("have every client leave {}", names.join(", ")),
         Msg::Rename { name, host, to } => format!("rename {name}{} to {to}", at(host)),
         Msg::CloseEvery { hosts, detached } => format!(
             "close every {}session{}",
@@ -851,8 +851,8 @@ impl Server {
                         s.close(&by);
                         lines.push(format!("closed {name}"));
                     } else {
-                        s.detach_all(&format!("detached by {by}"));
-                        lines.push(format!("detached every client from {name}"));
+                        s.detach_all(&format!("{by} had every client leave"));
+                        lines.push(format!("every client left {name}"));
                     }
                 }
                 (None, Who::Remote(_)) => {

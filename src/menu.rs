@@ -161,18 +161,18 @@ pub enum Choice {
     Back,
     /// Ctrl+` sent on to the session, for a delish inside it, and the pane goes
     Pass,
-    /// attached to the item's session, this one left running
-    Attach(usize),
-    /// a new login shell opened on the item's host, attached to
-    Open(usize),
+    /// the item's session joined, this one left running
+    Join(usize),
+    /// a new login shell opened on the item's host, and joined
+    New(usize),
     /// the session named `name` on the host of `key` given the name typed
     Rename { name: String, key: Key, to: String },
     /// the item's session closed for every client
     Close(usize),
-    /// every other client of this session detached
+    /// every other client of this session made to leave
     Solo,
-    /// this client detached
-    Detach,
+    /// this client leaves, the session left running
+    Leave,
     /// this client's view shows the prompt before its top (true) or after it, the pane gone
     Prompt(bool),
 }
@@ -429,13 +429,13 @@ impl Menu {
                 K::Enter if has => out.push(if self.items[self.at].here {
                     Choice::Back
                 } else {
-                    Choice::Attach(self.at)
+                    Choice::Join(self.at)
                 }),
                 K::Char(b'/') => {
                     self.line.clear();
                     self.filtering = true;
                 }
-                K::Char(b'o') if has => out.push(Choice::Open(self.at)),
+                K::Char(b'n') if has => out.push(Choice::New(self.at)),
                 K::Char(b'r') if has => {
                     self.line.clear();
                     let i = &self.items[self.at];
@@ -453,7 +453,7 @@ impl Menu {
                     self.ending = Some(self.at);
                 }
                 K::Char(b's') => out.push(Choice::Solo),
-                K::Char(b'd') => out.push(Choice::Detach),
+                K::Char(b'l') => out.push(Choice::Leave),
                 K::Char(b'[') => out.push(Choice::Prompt(true)),
                 K::Char(b']') => out.push(Choice::Prompt(false)),
                 K::Char(b'`') => out.push(Choice::Pass),
@@ -479,9 +479,9 @@ impl Menu {
             &[("enter", "keep"), ("esc", "clear")]
         } else {
             &[
-                ("enter", "attach"),
-                ("o", "open"),
-                ("d", "detach"),
+                ("enter", "join"),
+                ("n", "join new"),
+                ("l", "leave"),
                 ("s", "solo"),
                 ("r", "rename"),
                 ("c", "close"),
@@ -732,11 +732,11 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_j_k_move_within_the_sessions_and_enter_attaches() {
+    fn arrows_and_j_k_move_within_the_sessions_and_enter_joins() {
         let mut m = menu(&["kugel", "ramen", "taco"], 0);
         assert_eq!(m.feed(b"\x1b[B\x1bOBj"), []);
         assert_eq!(m.chosen(), 2, "stops at the last");
-        assert_eq!(m.feed(b"k\r"), [Choice::Attach(1)]);
+        assert_eq!(m.feed(b"k\r"), [Choice::Join(1)]);
         assert_eq!(
             m.feed(b"\x1b[A\x1b[A\x1b[A\r"),
             [Choice::Back],
@@ -774,8 +774,8 @@ mod tests {
     fn the_other_keys_are_their_choices() {
         let mut m = menu(&["kugel", "ramen"], 0);
         assert_eq!(
-            m.feed(b"josd"),
-            [Choice::Open(1), Choice::Solo, Choice::Detach]
+            m.feed(b"jnsl"),
+            [Choice::New(1), Choice::Solo, Choice::Leave]
         );
         assert_eq!(m.feed(b"[]"), [Choice::Prompt(true), Choice::Prompt(false)]);
     }
@@ -893,9 +893,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" │ ");
         for pair in [
-            "<enter> attach",
-            "<o> open",
-            "<d> detach",
+            "<enter> join",
+            "<n> join new",
+            "<l> leave",
             "<s> solo",
             "<r> rename",
             "<c> close",
@@ -948,8 +948,8 @@ mod tests {
         );
         assert_eq!(
             m.feed(b"\r\r"),
-            [Choice::Attach(1)],
-            "enter keeps the filter, then attaches"
+            [Choice::Join(1)],
+            "enter keeps the filter, then joins"
         );
         let rows = shown(24, 80, &m.paint(TITLE, 24, 80));
         assert!(
@@ -993,9 +993,9 @@ mod tests {
         let (f, _) = rows
             .iter()
             .enumerate()
-            .find(|(_, r)| r.contains("<d> detach"))
+            .find(|(_, r)| r.contains("<l> leave"))
             .unwrap();
-        let d = col(&rows[f], "<d>") + 1;
+        let d = col(&rows[f], "<l>") + 1;
         assert!(s.cell(f as u16, d).unwrap().bold());
         assert!(!s.cell(f as u16, d - 1).unwrap().bold());
         assert!(s.hide_cursor(), "the cursor is hidden under the pane");

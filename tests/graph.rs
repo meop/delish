@@ -207,7 +207,12 @@ fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
     g.trust_both("a", "b");
     let out = g.run(
         "a",
-        &["open", "@b", "printf 'hello from'; printf ' b'; exit 3"],
+        &[
+            "join",
+            "@b",
+            "--",
+            "printf 'hello from'; printf ' b'; exit 3",
+        ],
         Some(b""),
     );
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
@@ -218,7 +223,7 @@ fn a_command_runs_on_another_host_and_its_output_and_code_come_back() {
 fn each_host_logs_who_asked_where_it_went_and_how_the_session_went() {
     let g = Graph::new("audit", &["a", "b"]);
     g.trust_both("a", "b");
-    let out = g.run("a", &["open", "soup@b", "exit 4"], Some(b""));
+    let out = g.run("a", &["join", "soup@b", "--", "exit 4"], Some(b""));
     assert_eq!(out.status.code(), Some(4), "{}", text(&out));
     let log = |n: &str| std::fs::read_to_string(g.home(n).join(".delish/delishd.log")).unwrap();
     let asked = "open soup@b: a login shell running exit, on pipes";
@@ -256,7 +261,7 @@ fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
     let input: Vec<u8> = (0..200_000u32)
         .flat_map(|i| format!("{i}\n").into_bytes())
         .collect();
-    let out = g.run("a", &["open", "@b", "wc -l"], Some(&input));
+    let out = g.run("a", &["join", "@b", "--", "wc -l"], Some(&input));
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "200000");
 }
@@ -270,7 +275,7 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
     let home = g.home("a");
     let mut long = Kill(
         Command::new(bin("delish"))
-            .args(["open", "gumbo@b", "sleep 30"])
+            .args(["join", "gumbo@b", "--", "sleep 30"])
             .env("HOME", &home)
             .env("DELISH_SOCKET", home.join("s.sock"))
             .stdin(Stdio::piped())
@@ -284,7 +289,7 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
             .lines()
             .any(|l| l.starts_with("gumbo") && l.contains(" b "))
     });
-    let again = g.run("c", &["open", "gumbo@c", "true"], Some(b""));
+    let again = g.run("c", &["join", "gumbo@c", "--", "true"], Some(b""));
     assert_eq!(again.status.code(), Some(255), "{}", text(&again));
     assert!(
         String::from_utf8_lossy(&again.stderr).contains("gumbo is open on b"),
@@ -317,7 +322,7 @@ fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
         .map(|t| {
             Kill(
                 Command::new(bin("delish"))
-                    .args(["open", t, "sleep 30"])
+                    .args(["join", t, "--", "sleep 30"])
                     .env("HOME", &home)
                     .env("DELISH_SOCKET", home.join("s.sock"))
                     .stdin(Stdio::piped())
@@ -365,7 +370,7 @@ fn a_host_is_reached_through_the_one_between_when_it_has_no_address() {
         let out = g.delish("a", &["host", "route", "c"]);
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains('b')
     });
-    let out = g.run_within(30, "a", &["open", "@c", "printf routed"]);
+    let out = g.run_within(30, "a", &["join", "@c", "--", "printf routed"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "routed");
 }
@@ -375,7 +380,7 @@ fn a_host_that_does_not_list_another_refuses_its_connection_and_its_sessions() {
     let g = Graph::new("refused", &["a", "b"]);
     // a lists b and where it is; b does not list a
     g.trust("a", "b", true);
-    let out = g.run_within(30, "a", &["open", "@b", "true"]);
+    let out = g.run_within(30, "a", &["join", "@b", "--", "true"]);
     assert_eq!(out.status.code(), Some(255), "{}", text(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("b:"),
@@ -391,11 +396,11 @@ fn a_host_that_does_not_list_another_refuses_its_connection_and_its_sessions() {
 fn a_host_taken_from_the_hosts_may_no_longer_run_sessions() {
     let g = Graph::new("removed", &["a", "b"]);
     g.trust_both("a", "b");
-    let out = g.run_within(30, "a", &["open", "@b", "printf here"]);
+    let out = g.run_within(30, "a", &["join", "@b", "--", "printf here"]);
     assert!(out.status.success(), "{}", text(&out));
     let out = g.delish("b", &["host", "remove", "a"]);
     assert!(out.status.success(), "{}", text(&out));
-    let out = g.run_within(30, "a", &["open", "@b", "printf here"]);
+    let out = g.run_within(30, "a", &["join", "@b", "--", "printf here"]);
     assert_eq!(out.status.code(), Some(255), "{}", text(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("is not one of b's hosts"),
@@ -505,8 +510,8 @@ impl Terminal {
     }
 
     /// this client detached, from delish's pane
-    fn detach(&mut self) {
-        self.type_in("\x1b[96;5ud");
+    fn leave(&mut self) {
+        self.type_in("\x1b[96;5ul");
     }
 
     /// the session this client is on, `name`, closed from delish's pane: `c` twice on it, once the pane lists it
@@ -537,19 +542,19 @@ const ECHOER: &str = "stty -echo; echo ready; while read l; do echo \"got:$l\"; 
 fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
     let g = Graph::new("shared", &["a", "b"]);
     g.trust_both("a", "b");
-    let mut first = g.on_terminal("a", &["open", "soup@b", ECHOER]);
+    let mut first = g.on_terminal("a", &["join", "soup@b", "--", ECHOER]);
     first.wait_for("ready");
     first.type_in("one\r");
     first.wait_for("got:one");
 
-    let mut second = g.on_terminal("b", &["attach", "soup"]);
+    let mut second = g.on_terminal("b", &["join", "soup"]);
     second.wait_for("got:one");
     second.type_in("two\r");
     second.wait_for("got:two");
     first.wait_for("got:two");
 
-    first.detach();
-    first.wait_for("detached from soup");
+    first.leave();
+    first.wait_for("left soup");
     assert_eq!(first.exit(), Some(0));
     until("soup listed with one client", 15, || {
         g.list("a")
@@ -557,7 +562,7 @@ fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
             .any(|l| l.starts_with("soup") && l.trim_end().ends_with('1'))
     });
 
-    let mut again = g.on_terminal("a", &["attach", "soup"]);
+    let mut again = g.on_terminal("a", &["join", "soup"]);
     again.wait_for("got:two");
     second.close_here("soup");
     assert_eq!(second.exit(), Some(129));
@@ -570,12 +575,12 @@ fn a_terminal_session_is_shared_by_clients_on_two_hosts_detached_and_closed() {
 fn close_detached_closes_the_sessions_nobody_is_attached_to_and_close_all_every_one() {
     let g = Graph::new("close-every", &["a", "b"]);
     g.trust_both("a", "b");
-    let mut left = g.on_terminal("a", &["open", "left@b", ECHOER]);
+    let mut left = g.on_terminal("a", &["join", "left@b", "--", ECHOER]);
     left.wait_for("ready");
-    left.detach();
-    left.wait_for("detached from left");
+    left.leave();
+    left.wait_for("left left");
     assert_eq!(left.exit(), Some(0));
-    let mut kept = g.on_terminal("a", &["open", "kept@b", ECHOER]);
+    let mut kept = g.on_terminal("a", &["join", "kept@b", "--", ECHOER]);
     kept.wait_for("ready");
     until("left listed with no client", 15, || {
         g.list("a")
@@ -606,7 +611,7 @@ fn close_detached_closes_the_sessions_nobody_is_attached_to_and_close_all_every_
 fn a_terminal_session_survives_its_clients_own_delishd_and_is_taken_back() {
     let mut g = Graph::new("resume", &["a", "b"]);
     g.trust_both("a", "b");
-    let mut t = g.on_terminal("a", &["open", "stew@b", ECHOER]);
+    let mut t = g.on_terminal("a", &["join", "stew@b", "--", ECHOER]);
     t.wait_for("ready");
     t.type_in("before\r");
     t.wait_for("got:before");
@@ -642,12 +647,12 @@ fn a_delish_inside_a_delish_session_gets_the_mouse_and_sends_its_copies_through_
     let inner = "stty -echo; seq 1 60; echo INNER-END; cat > /dev/null";
     let home = g.home("b");
     let command = format!(
-        "env HOME={} DELISH_SOCKET={} {} open inner@a '{inner}'",
+        "env HOME={} DELISH_SOCKET={} {} join inner@a -- '{inner}'",
         home.display(),
         home.join("s.sock").display(),
         bin("delish").display(),
     );
-    let mut t = g.on_terminal("a", &["open", "outer@b", &command]);
+    let mut t = g.on_terminal("a", &["join", "outer@b", "--", &command]);
     // the inner program's output shows on the outer terminal
     t.wait_for("INNER-END");
     t.wait_for("\x1b[?25h");

@@ -1,5 +1,5 @@
-//! `delish`'s commands, every one a request to this machine's own `delishd` on its socket. A request that opens or
-//! attaches a session is followed by the session loop: keys and resizes in, output out. The client never dials anything
+//! `delish`'s commands, every one a request to this machine's own `delishd` on its socket. A request that joins a
+//! session is followed by the session loop: keys and resizes in, output out. The client never dials anything
 //! but its own socket.
 
 use std::collections::VecDeque;
@@ -72,36 +72,15 @@ pub fn run(command: Command) -> i32 {
             spawn: spawn(false, argv, true),
             client: cid(),
         }),
-        Command::Open { target, command } => {
-            let local = is_local(target.host.as_deref());
-            open(Msg::Open {
-                name: target.name,
-                host: target.host,
-                spawn: spawn(true, command.into_iter().collect(), local),
-                client: cid(),
-            })
-        }
-        Command::Attach {
-            name,
-            host,
-            create,
+        Command::Join {
+            target,
+            command,
             solo,
-        } => open(Msg::Attach {
-            name,
-            host,
-            size: term::size().unwrap_or(FALLBACK),
-            create: create.map(|(host, command)| {
-                let local = is_local(host.as_deref());
-                (host, spawn(true, command.into_iter().collect(), local))
-            }),
-            exclusive: solo,
-            resume: None,
-            client: cid(),
-        }),
+        } => open(join_request(target.name, target.host, command, solo)),
         Command::List { hosts, json } => list(&hosts, json),
         Command::Close { names } => done(Msg::Close { names }),
         Command::CloseEvery { hosts, detached } => done(Msg::CloseEvery { hosts, detached }),
-        Command::Detach { names } => done(Msg::Detach { names }),
+        Command::Leave { names } => done(Msg::Detach { names }),
         Command::Route { host } => route(host),
         Command::Status => status(),
         Command::Ping { host } => ping(host),
@@ -110,6 +89,38 @@ pub fn run(command: Command) -> i32 {
             eprintln!("{}", cli::help());
             2
         }
+    }
+}
+
+/// a name is attached to, and opened where its host says when no host has it; a host alone, or nothing, opens a new
+/// session. A command is for a new session: with a name, one in use is refused rather than joined without it
+fn join_request(
+    name: Option<String>,
+    host: Option<String>,
+    command: Option<String>,
+    solo: bool,
+) -> Msg {
+    let spawn = spawn(
+        true,
+        command.into_iter().collect(),
+        is_local(host.as_deref()),
+    );
+    match name {
+        Some(name) if spawn.argv.is_empty() => Msg::Attach {
+            name,
+            host: host.clone(),
+            size: term::size().unwrap_or(FALLBACK),
+            create: Some((host, spawn)),
+            exclusive: solo,
+            resume: None,
+            client: cid(),
+        },
+        name => Msg::Open {
+            name,
+            host,
+            spawn,
+            client: cid(),
+        },
     }
 }
 
@@ -726,7 +737,7 @@ impl Incoming {
                 Step::Done(CLOSED),
             ],
             Msg::Detached { why } => vec![
-                Step::Say(format!("detached from {}: {why}", self.name)),
+                Step::Say(format!("left {}: {why}", self.name)),
                 Step::Done(0),
             ],
             Msg::Renamed { name } => {
@@ -766,8 +777,8 @@ impl Incoming {
     }
 }
 
-pub fn detached_from(name: &str) -> String {
-    format!("detached from {name}; delish attach {name} to return")
+pub fn left(name: &str) -> String {
+    format!("left {name}; delish join {name} to return")
 }
 
 /// the sessions a list answered, as the sessions box shows them: those on pipes left out, as a terminal cannot be
@@ -1241,7 +1252,7 @@ impl Live {
             }
             Event::KeysEnd => {
                 if self.tty {
-                    return Some(self.detach());
+                    return Some(self.leave());
                 }
                 self.eof = true;
                 self.send(&Msg::Eof);
@@ -1305,7 +1316,7 @@ impl Live {
             return self.menu_keys(&typed);
         }
         if self.raw.is_some() && self.down.is_some() && keyboard::ctrl_c(bytes) {
-            return Some(self.detach());
+            return Some(self.leave());
         }
         if !self.drawn() {
             let m = self.out.input(bytes);
@@ -1474,7 +1485,7 @@ impl Live {
                     self.send(&m);
                     return None;
                 }
-                Choice::Detach => return Some(self.detach()),
+                Choice::Leave => return Some(self.leave()),
                 Choice::Prompt(back) => {
                     self.unshow();
                     let jump = if back {
@@ -1496,9 +1507,9 @@ impl Live {
                         resume: None,
                         client: cid(),
                     };
-                    self.go(&request, "detaching the other clients…");
+                    self.go(&request, "having the other clients leave…");
                 }
-                Choice::Attach(i) => {
+                Choice::Join(i) => {
                     if let Some(it) = item(self, i) {
                         let request = Msg::Attach {
                             name: it.name.clone(),
@@ -1509,10 +1520,10 @@ impl Live {
                             resume: None,
                             client: cid(),
                         };
-                        self.go(&request, format!("attaching to {}…", it.name));
+                        self.go(&request, format!("joining {}…", it.name));
                     }
                 }
-                Choice::Open(i) => {
+                Choice::New(i) => {
                     if let Some(it) = item(self, i) {
                         let request = Msg::Open {
                             name: None,
@@ -1552,7 +1563,7 @@ impl Live {
         None
     }
 
-    /// this client on the session the request attaches to, once it has: the one it was on keeps running
+    /// this client on the session the request joins, once it has: the one it was on keeps running
     fn go(&mut self, request: &Msg, doing: impl Into<String>) {
         self.menu_say(doing);
         let (stream, attached) = match try_ask(request) {
@@ -1573,9 +1584,7 @@ impl Live {
         if pipes {
             // let go without a word, so that the session waits out its grace rather than ending
             drop(stream);
-            return self.menu_say(format!(
-                "{name} is on pipes, which a terminal cannot attach to"
-            ));
+            return self.menu_say(format!("{name} is on pipes, which a terminal cannot show"));
         }
         if let Some(mut old) = self.conn.take() {
             let _ = msg::write(&mut old, &Msg::DetachMe);
@@ -1599,10 +1608,10 @@ impl Live {
     }
 
     /// leave the session running, and say how to come back
-    fn detach(&mut self) -> i32 {
+    fn leave(&mut self) -> i32 {
         self.send(&Msg::DetachMe);
         self.raw = None;
-        eprintln!("{}", detached_from(self.inc.name()));
+        eprintln!("{}", left(self.inc.name()));
         0
     }
 
@@ -1957,7 +1966,7 @@ mod tests {
         assert_eq!(
             i.handle(detached, Instant::now()),
             vec![
-                Step::Say("detached from ramen: attached with -d from metal".into()),
+                Step::Say("left ramen: attached with -d from metal".into()),
                 Step::Done(0)
             ]
         );
@@ -2290,10 +2299,7 @@ acrylic  not reachable: no route
     }
 
     #[test]
-    fn a_detach_says_how_to_come_back() {
-        assert_eq!(
-            detached_from("ramen"),
-            "detached from ramen; delish attach ramen to return"
-        );
+    fn leaving_says_how_to_come_back() {
+        assert_eq!(left("ramen"), "left ramen; delish join ramen to return");
     }
 }

@@ -141,9 +141,9 @@ fn run_opens_on_this_machine_without_a_login_and_ends_with_the_commands_code() {
 }
 
 #[test]
-fn open_dashes_is_a_login_here_with_the_command_as_one_argument() {
+fn join_dashes_is_a_login_here_with_the_command_as_one_argument() {
     let f = fake(
-        "open-dashes",
+        "join-dashes",
         vec![script(|c| {
             let Msg::Open { spawn, .. } = next(c) else {
                 panic!("not an open")
@@ -155,16 +155,16 @@ fn open_dashes_is_a_login_here_with_the_command_as_one_argument() {
         })],
     );
     assert_eq!(
-        f.delish(&["open", "--", "ls", "-l"], None).status.code(),
+        f.delish(&["join", "--", "ls", "-l"], None).status.code(),
         Some(0)
     );
     f.finish();
 }
 
 #[test]
-fn open_with_a_name_and_host_is_a_login_session_there() {
+fn join_a_host_alone_opens_a_login_session_there() {
     let f = fake(
-        "open",
+        "join-host",
         vec![script(|c| {
             let Msg::Open {
                 name, host, spawn, ..
@@ -172,10 +172,7 @@ fn open_with_a_name_and_host_is_a_login_session_there() {
             else {
                 panic!("not an open")
             };
-            assert_eq!(
-                (name.as_deref(), host.as_deref()),
-                (Some("gumbo"), Some("glass"))
-            );
+            assert_eq!((name, host.as_deref()), (None, Some("glass")));
             assert!(spawn.login);
             assert_eq!(spawn.argv, ["top -b"]);
             assert_eq!(spawn.cwd, "", "this machine's cwd means nothing on glass");
@@ -183,15 +180,15 @@ fn open_with_a_name_and_host_is_a_login_session_there() {
             msg::write(c, &Msg::Exit { code: 0 }).unwrap();
         })],
     );
-    let out = f.delish(&["open", "gumbo@glass", "top", "-b"], None);
+    let out = f.delish(&["glass", "top", "-b"], None);
     assert_eq!(out.status.code(), Some(0));
     f.finish();
 }
 
 #[test]
-fn attach_asks_for_the_name_with_the_terminals_size_and_no_resume() {
+fn join_a_name_attaches_opening_it_where_its_host_says_when_missing() {
     let f = fake(
-        "attach",
+        "join",
         vec![script(|c| {
             let Msg::Attach {
                 name,
@@ -205,20 +202,44 @@ fn attach_asks_for_the_name_with_the_terminals_size_and_no_resume() {
             else {
                 panic!("not an attach")
             };
-            assert_eq!((name.as_str(), host), ("ramen", None));
+            assert_eq!((name.as_str(), host.as_deref()), ("ramen", Some("glass")));
             assert!(exclusive && resume.is_none());
             assert_eq!(size, Size { rows: 24, cols: 80 });
-            let (at, spawn) = create.expect("-c");
+            let (at, spawn) = create.expect("opened when missing");
             assert_eq!(at.as_deref(), Some("glass"));
-            assert_eq!(spawn.argv, ["pwsh"]);
+            assert!(spawn.login && spawn.argv.is_empty());
             attached(c, 0);
             msg::write(c, &Msg::Detached { why: "x".into() }).unwrap();
         })],
     );
-    let args = ["attach", "-s", "ramen", "-c", "@glass", "pwsh"];
-    let out = f.delish(&args, None);
+    let out = f.delish(&["join", "-s", "ramen@glass"], None);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(text(&out.stderr), "detached from ramen: x\n");
+    assert_eq!(text(&out.stderr), "left ramen: x\n");
+    f.finish();
+}
+
+#[test]
+fn join_a_name_with_a_command_opens_it_and_a_name_in_use_is_refused() {
+    let f = fake(
+        "join-command",
+        vec![script(|c| {
+            let Msg::Open {
+                name, host, spawn, ..
+            } = next(c)
+            else {
+                panic!("not an open")
+            };
+            assert_eq!(
+                (name.as_deref(), host.as_deref()),
+                (Some("build"), Some("stone"))
+            );
+            assert_eq!(spawn.argv, ["make"]);
+            msg::write(c, &Msg::Error("build is open on stone".into())).unwrap();
+        })],
+    );
+    let out = f.delish(&["join", "build@stone", "--", "make"], None);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(text(&out.stderr), "delish: build is open on stone\n");
     f.finish();
 }
 
@@ -247,7 +268,7 @@ fn an_error_answer_is_said_and_exits_255() {
             msg::write(c, &Msg::Error("no session is named ramen".into())).unwrap();
         })],
     );
-    let out = f.delish(&["attach", "ramen"], None);
+    let out = f.delish(&["join", "ramen"], None);
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(text(&out.stderr), "delish: no session is named ramen\n");
     f.finish();
@@ -600,12 +621,16 @@ impl OnTerminal {
 }
 
 #[test]
-fn on_a_terminal_keys_are_input_and_ctrl_backtick_d_leaves_the_session_running() {
+fn on_a_terminal_keys_are_input_and_ctrl_backtick_l_leaves_the_session_running() {
     let f = fake(
         "tty-detach",
         vec![script(|c| {
-            let Msg::Open { spawn, .. } = next(c) else {
-                panic!("not an open")
+            let Msg::Attach {
+                create: Some((_, spawn)),
+                ..
+            } = next(c)
+            else {
+                panic!("not a join")
             };
             assert!(!spawn.pipes());
             attached_on(c, 0, false);
@@ -620,14 +645,14 @@ fn on_a_terminal_keys_are_input_and_ctrl_backtick_d_leaves_the_session_running()
             assert_eq!(next(c), Msg::DetachMe);
         })],
     );
-    let mut t = f.on_terminal(&["open", "ramen"]);
+    let mut t = f.on_terminal(&["join", "ramen"]);
     t.read_until("ready");
     t.master.write_all(b"ls\r").unwrap();
-    t.master.write_all(b"\x1b[96;5ud").unwrap();
+    t.master.write_all(b"\x1b[96;5ul").unwrap();
     let shown = t.read_until("to return");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
     assert!(
-        shown.contains("detached from ramen; delish attach ramen to return"),
+        shown.contains("left ramen; delish join ramen to return"),
         "{shown:?}"
     );
     f.finish();
@@ -649,7 +674,7 @@ fn run_on_a_terminal_has_the_pane_too() {
     );
     let mut t = f.on_terminal(&["run", "htop"]);
     t.read_until("ready");
-    t.master.write_all(b"\x1b[96;5ud").unwrap();
+    t.master.write_all(b"\x1b[96;5ul").unwrap();
     t.read_until("to return");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
     f.finish();
@@ -673,7 +698,7 @@ fn piped_input_goes_as_it_comes_even_what_reads_as_ctrl_backtick() {
             msg::write(c, &Msg::Exit { code: 0 }).unwrap();
         })],
     );
-    let out = f.delish(&["open", "--", "x"], Some(b"\x1b[96;5ud"));
+    let out = f.delish(&["join", "--", "x"], Some(b"\x1b[96;5ud"));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     f.finish();
 }
@@ -691,7 +716,7 @@ fn on_a_terminal_reconnecting_shows_busy_progress_until_it_is_back() {
         msg::write(c, &Msg::Exit { code: 0 }).unwrap();
     });
     let f = fake("tty-progress", vec![first, second]);
-    let mut t = f.on_terminal(&["open", "ramen"]);
+    let mut t = f.on_terminal(&["join", "ramen"]);
     let shown = t.read_until("again");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
     let busy = shown.find("\x1b]9;4;3\x1b\\").expect("busy progress");
@@ -720,13 +745,13 @@ fn on_a_terminal_ctrl_c_while_reconnecting_detaches() {
             );
         })],
     );
-    let mut t = f.on_terminal(&["open", "ramen"]);
+    let mut t = f.on_terminal(&["join", "ramen"]);
     t.master.write_all(b"x").unwrap();
-    let shown = t.read_until("reconnecting to stone…\r\n");
-    assert!(shown.contains("reconnecting to stone…\r\n"), "{shown:?}");
+    let shown = t.read_until("reconnecting to stone…");
+    assert!(shown.contains("reconnecting to stone…"), "{shown:?}");
     t.master.write_all(&[3]).unwrap();
     let shown = t.read_until("to return");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
-    assert!(shown.contains("detached from ramen"), "{shown:?}");
+    assert!(shown.contains("left ramen"), "{shown:?}");
     f.finish();
 }

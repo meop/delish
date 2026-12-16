@@ -371,7 +371,7 @@ fn a_stopped_server_hangs_up_a_command_on_pipes_and_one_that_ignores_the_hangup(
 fn a_running_local_session_is_listed_with_its_name_and_pipes() {
     let s = server("listed");
     let mut c = delish(&s)
-        .args(["open", "gumbo", "sleep 300"])
+        .args(["join", "gumbo", "--", "sleep 300"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -390,7 +390,7 @@ fn a_running_local_session_is_listed_with_its_name_and_pipes() {
 fn close_ends_a_session_and_its_client_exits_129() {
     let s = server("close");
     let mut c = delish(&s)
-        .args(["open", "gumbo", "sleep 300"])
+        .args(["join", "gumbo", "--", "sleep 300"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -411,10 +411,10 @@ fn close_ends_a_session_and_its_client_exits_129() {
 }
 
 #[test]
-fn a_name_already_taken_fails_with_255_and_says_where() {
+fn a_name_already_taken_is_refused_with_a_command_and_joined_without_one() {
     let s = server("taken");
     let mut first = delish(&s)
-        .args(["open", "gumbo", "sleep 300"])
+        .args(["join", "gumbo", "--", "sleep 300"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -422,13 +422,25 @@ fn a_name_already_taken_fails_with_255_and_says_where() {
         .unwrap();
     until("gumbo listed", 10, || list(&s).contains("gumbo"));
     let second = delish(&s)
-        .args(["open", "gumbo", "true"])
+        .args(["join", "gumbo", "--", "true"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(255), "{}", text(&second));
     let said = String::from_utf8_lossy(&second.stderr);
     assert!(said.contains("gumbo is open on taken"), "{}", text(&second));
+    let joined = delish(&s)
+        .args(["join", "gumbo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(joined.status.code(), Some(255), "{}", text(&joined));
+    assert!(
+        String::from_utf8_lossy(&joined.stderr).contains("gumbo already has its client"),
+        "joined, and a session on pipes takes one client: {}",
+        text(&joined)
+    );
+    assert_eq!(list(&s).matches("gumbo").count(), 1, "no second gumbo");
     let _ = first.kill();
     let _ = first.wait();
 }
@@ -440,7 +452,7 @@ fn rename_refuses_a_name_in_use_and_renames_to_a_free_one() {
         .iter()
         .map(|n| {
             delish(&s)
-                .args(["open", n, "sleep 300"])
+                .args(["join", n, "--", "sleep 300"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -490,7 +502,7 @@ fn rename_refuses_a_name_in_use_and_renames_to_a_free_one() {
 fn the_login_shell_runs_a_command_with_its_exact_output_and_exit_code() {
     let s = server("shell");
     let out = delish(&s)
-        .args(["open", "--", "printf 'a\\nb\\n'; echo err >&2; exit 5"])
+        .args(["join", "--", "printf 'a\\nb\\n'; echo err >&2; exit 5"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -622,7 +634,7 @@ fn a_session_on_a_terminal_without_the_kitty_keyboard_is_refused_before_it_is_op
     let (master, slave) = terminal();
     let screen = screen_answering(&master, 30, 120, false);
     let mut client = delish(&s)
-        .args(["open", "nokitty", "sleep 60"])
+        .args(["join", "nokitty", "--", "sleep 60"])
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
@@ -642,7 +654,7 @@ fn a_session_on_a_terminal_without_the_kitty_keyboard_is_refused_before_it_is_op
     assert!(!list(&s).contains("nokitty"), "no session was opened");
     // a session not drawn on a terminal has no pane, so it needs no kitty keyboard
     let out = delish(&s)
-        .args(["open", "--", "echo shell-ran"])
+        .args(["join", "--", "echo shell-ran"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -655,7 +667,7 @@ fn the_pane_renames_the_session_this_client_is_on_and_names_it_in_its_title() {
     let (mut master, slave) = terminal();
     let screen = screen_of(&master, 30, 120);
     let mut client = delish(&s)
-        .args(["open", "gumbo", "sleep 60"])
+        .args(["join", "gumbo", "--", "sleep 60"])
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))

@@ -19,31 +19,23 @@ pub const GROUPS: &[(&str, &[Cmd])] = &[
         "Sessions",
         &[
             Cmd {
-                name: "attach",
-                aliases: &["a", "at", "join"],
-                short: "Attach to a session, wherever it is",
+                name: "join",
+                aliases: &["j", "jo"],
+                short: "Join a session, opening it when missing",
                 usage: &[
-                    "attach [-s] name[@host]",
-                    "attach [-s] name[@host] -c [@host] [command...]",
+                    "join [-s] [name][@host]",
+                    "join [-s] [name][@host] -- <command...>",
                 ],
-                long: "",
+                long: "A name is looked for on every host, or on the host given, and opened there (or here) when no
+session has it. A host alone opens a new session there, and nothing at all opens one here (a host
+of . is this machine too); a new session runs the login shell. A command after -- always opens a
+new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's pane.",
                 flags: &[
-                    ("-c [@host]", "Open it there if no session has that name"),
                     (
                         "-s, --solo",
                         "Detach every other client first, so the size is this one's",
                     ),
                 ],
-            },
-            Cmd {
-                name: "open",
-                aliases: &["o", "op", "new"],
-                short: "Open a session and attach to it",
-                usage: &["open [name][@host] [command...]", "open -- <command...>"],
-                long: "With no name it gets a dish's, with no host it is on this machine (a host of . is this
-machine too), and with no command it runs the login shell; a command is run by the login shell. On a
-terminal, Ctrl+` opens delish's pane.",
-                flags: &[],
             },
             Cmd {
                 name: "list",
@@ -54,10 +46,10 @@ terminal, Ctrl+` opens delish's pane.",
                 flags: &[("--json", "One JSON object per session")],
             },
             Cmd {
-                name: "detach",
-                aliases: &["d", "de", "leave"],
-                short: "Detach every client from sessions; they keep running",
-                usage: &["detach name..."],
+                name: "leave",
+                aliases: &["le", "lv"],
+                short: "Have every client leave sessions; they keep running",
+                usage: &["leave name..."],
                 long: "",
                 flags: &[],
             },
@@ -215,7 +207,7 @@ pub fn help() -> String {
 
 Usage:
   delish <command> [arguments]
-  delish <host> [command...]    open @host [command...], as ssh reads
+  delish <host> [command...]    join @host -- [command...], as ssh reads
 ",
     );
     let w = commands().map(|c| c.name.len()).max().unwrap_or(0);
@@ -296,18 +288,13 @@ pub struct Target {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Open {
+    /// `command` runs in a new session
+    Join {
         target: Target,
         command: Option<String>,
-    },
-    /// `create` is `-c`: where (`None`: this machine) and what to run (`None`: the login shell)
-    Attach {
-        name: String,
-        host: Option<String>,
-        create: Option<(Option<String>, Option<String>)>,
         solo: bool,
     },
-    Detach {
+    Leave {
         names: Vec<String>,
     },
     Rename {
@@ -365,10 +352,9 @@ fn parse_words(args: &[String]) -> Result<Command, String> {
         }
     }
     match command_word(first) {
-        "open" => open(rest),
-        "attach" => attach(rest),
-        "detach" => Ok(Command::Detach {
-            names: names("detach", rest)?,
+        "join" => join(rest),
+        "leave" => Ok(Command::Leave {
+            names: names("leave", rest)?,
         }),
         "rename" => rename(rest),
         "close" => close(rest),
@@ -411,32 +397,31 @@ fn no_arguments(what: &str, rest: &[String], command: Command) -> Result<Command
     }
 }
 
-fn open(args: &[String]) -> Result<Command, String> {
-    let (target, command) = match args.split_first() {
-        Some((dashes, command)) if dashes == "--" => {
-            if command.is_empty() {
-                return Err("open -- needs a command".into());
-            }
-            (
-                Target {
-                    name: None,
-                    host: None,
-                },
-                command,
-            )
+fn join(args: &[String]) -> Result<Command, String> {
+    let (mut solo, mut found) = (false, None);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => break,
+            "-s" | "--solo" => solo = true,
+            a if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            _ if found.is_some() => return Err("join takes one session".into()),
+            a => found = Some(target(a)?),
         }
-        None => (
-            Target {
-                name: None,
-                host: None,
-            },
-            &[][..],
-        ),
-        Some((t, command)) => (target(t)?, command),
+        i += 1;
+    }
+    let command = match args.get(i) {
+        Some(_) if i + 1 == args.len() => return Err("join -- needs a command".into()),
+        Some(_) => joined(&args[i + 1..]),
+        None => None,
     };
-    Ok(Command::Open {
-        target,
-        command: joined(command),
+    Ok(Command::Join {
+        target: found.unwrap_or(Target {
+            name: None,
+            host: None,
+        }),
+        command,
+        solo,
     })
 }
 
@@ -450,55 +435,13 @@ fn shorthand(args: &[String]) -> Result<Command, String> {
     if host.starts_with('-') && !dashes {
         return Err(format!("unknown option {host}"));
     }
-    Ok(Command::Open {
+    Ok(Command::Join {
         target: Target {
             name: None,
             host: Some(host_word(host.strip_prefix('@').unwrap_or(host))?),
         },
         command: joined(command),
-    })
-}
-
-fn attach(args: &[String]) -> Result<Command, String> {
-    let mut solo = false;
-    let mut create: Option<Option<String>> = None;
-    let mut name: Option<Target> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-s" | "--solo" => solo = true,
-            "-c" => {
-                let host = match args.get(i + 1) {
-                    Some(h) if h.starts_with('@') => {
-                        i += 1;
-                        Some(host_word(&h[1..])?)
-                    }
-                    _ => None,
-                };
-                create = Some(host);
-            }
-            a if name.is_none() && a.starts_with('-') => return Err(format!("unknown option {a}")),
-            a if name.is_none() => name = Some(target(a)?),
-            _ => break,
-        }
-        i += 1;
-    }
-    let command = joined(&args[i..]);
-    let Some(Target {
-        name: Some(name),
-        host,
-    }) = name
-    else {
-        return Err("attach needs a name".into());
-    };
-    if command.is_some() && create.is_none() {
-        return Err("attach takes a command only with -c".into());
-    }
-    Ok(Command::Attach {
-        name,
-        host,
-        create: create.map(|h| (h, command)),
-        solo,
+        solo: false,
     })
 }
 
@@ -658,9 +601,10 @@ mod tests {
     }
 
     fn open(name: Option<&str>, host: Option<&str>, command: Option<&str>) -> Command {
-        Command::Open {
+        Command::Join {
             target: target(name, host),
             command: command.map(String::from),
+            solo: false,
         }
     }
 
@@ -684,11 +628,17 @@ mod tests {
 
     #[test]
     fn a_commands_help_is_asked_after_it_or_of_help_and_names_its_aliases() {
-        let h = help_of("open --help");
-        assert!(h.starts_with("Open a session and attach to it\n"), "{h}");
-        assert!(h.contains("\nAliases:\n  open, o, op, new\n"), "{h}");
-        assert!(h.contains("\nUsage:\n  delish open [name][@host]"), "{h}");
-        for line in ["o -h", "help open", "help new"] {
+        let h = help_of("join --help");
+        assert!(
+            h.starts_with("Join a session, opening it when missing\n"),
+            "{h}"
+        );
+        assert!(h.contains("\nAliases:\n  join, j, jo\n"), "{h}");
+        assert!(
+            h.contains("\nUsage:\n  delish join [-s] [name][@host]\n"),
+            "{h}"
+        );
+        for line in ["j -h", "help join", "help jo"] {
             assert_eq!(help_of(line), h, "{line:?}");
         }
         let op = help_of("host rm --help");
@@ -729,11 +679,10 @@ mod tests {
                 assert_eq!(command_word(a), c.name);
             }
         }
-        assert_eq!(ok("o gumbo@stone"), ok("open gumbo@stone"));
-        assert_eq!(ok("join gumbo"), ok("attach gumbo"));
+        assert_eq!(ok("j gumbo@stone"), ok("join gumbo@stone"));
         assert_eq!(ok("kill gumbo"), ok("close gumbo"));
         assert_eq!(ok("c --all"), ok("close --all"));
-        assert_eq!(ok("leave gumbo"), ok("detach gumbo"));
+        assert_eq!(ok("le gumbo"), ok("leave gumbo"));
         assert_eq!(ok("mv gumbo okra"), ok("rename gumbo okra"));
         assert_eq!(ok("ho rem stone"), ok("host remove stone"));
         assert_eq!(ok("ho pi stone"), ok("host ping stone"));
@@ -753,7 +702,7 @@ mod tests {
 
     #[test]
     fn an_error_is_followed_by_its_commands_help() {
-        assert!(err("attach").ends_with(&help_for(find(commands(), "attach").unwrap(), false)));
+        assert!(err("leave").ends_with(&help_for(find(commands(), "leave").unwrap(), false)));
         assert!(err("host ping").ends_with(&help_for(&HOST_OPS[4], true)));
         assert!(err("-x").ends_with(&help()));
     }
@@ -787,45 +736,62 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_word_after_open_is_a_name_and_at_host_is_a_host() {
+    fn a_bare_word_after_join_is_a_name_and_at_host_is_a_host() {
         for (line, name, host) in [
-            ("open", None, None),
-            ("open gumbo", Some("gumbo"), None),
-            ("open @stone", None, Some("stone")),
-            ("open gumbo@stone", Some("gumbo"), Some("stone")),
-            ("open @.", None, Some(".")),
-            ("open gumbo@.", Some("gumbo"), Some(".")),
+            ("join gumbo", Some("gumbo"), None),
+            ("join @stone", None, Some("stone")),
+            ("join gumbo@stone", Some("gumbo"), Some("stone")),
+            ("join @.", None, Some(".")),
+            ("join gumbo@.", Some("gumbo"), Some(".")),
         ] {
             assert_eq!(ok(line), open(name, host, None), "{line:?}");
         }
+        assert_eq!(ok("join"), open(None, None, None));
+        assert!(err("join gumbo okra").contains("join takes one session"));
     }
 
     #[test]
-    fn the_words_after_the_target_of_open_are_joined_into_the_command() {
+    fn the_words_after_dashes_are_joined_into_the_command_for_one_session() {
         assert_eq!(
-            ok("open gumbo@stone zellij attach -c main"),
+            ok("join gumbo@stone -- zellij attach -c main"),
             open(Some("gumbo"), Some("stone"), Some("zellij attach -c main"))
         );
-        assert_eq!(ok("open @. ls"), open(None, Some("."), Some("ls")));
+        assert_eq!(ok("join @. -- ls"), open(None, Some("."), Some("ls")));
+        assert_eq!(ok("join -- ls -l"), open(None, None, Some("ls -l")));
+        assert!(err("join --").contains("join -- needs a command"));
     }
 
     #[test]
-    fn a_command_word_after_the_target_of_open_is_not_a_flag() {
-        assert_eq!(
-            ok("open gumbo -e none -d"),
-            open(Some("gumbo"), None, Some("-e none -d"))
-        );
+    fn join_s_is_solo_before_or_after_the_session() {
+        for line in ["join -s gumbo", "join gumbo --solo"] {
+            assert_eq!(
+                ok(line),
+                Command::Join {
+                    target: target(Some("gumbo"), None),
+                    command: None,
+                    solo: true,
+                },
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
-    fn open_refuses_a_target_that_is_not_a_name_or_a_host() {
-        for line in ["open a@b@c", "open @", "open gumbo@", "open -x", "open -e"] {
+    fn join_refuses_a_target_that_is_not_a_name_or_a_host() {
+        for line in ["join a@b@c", "join @", "join gumbo@", "join -x", "join -e"] {
             assert!(err(line).starts_with("delish: "), "{line:?}");
         }
-        let empty = vec!["open".to_string(), "".to_string()];
+        let empty = vec!["join".to_string(), "".to_string()];
         assert!(parse(&empty).is_err());
-        let spaced = vec!["open".to_string(), "a b".to_string()];
+        let spaced = vec!["join".to_string(), "a b".to_string()];
         assert!(parse(&spaced).is_err());
+    }
+
+    #[test]
+    fn the_words_that_were_commands_are_gone() {
+        for gone in ["open", "attach", "detach", "o", "new", "at"] {
+            assert!(find(commands(), gone).is_none(), "{gone}");
+        }
     }
 
     #[test]
@@ -851,7 +817,7 @@ mod tests {
     #[test]
     fn a_double_dash_lets_a_host_be_named_like_a_command() {
         assert_eq!(ok("-- list"), open(None, Some("list"), None));
-        assert_eq!(ok("-- open ls"), open(None, Some("open"), Some("ls")));
+        assert_eq!(ok("-- join ls"), open(None, Some("join"), Some("ls")));
         assert_eq!(ok("-- status"), open(None, Some("status"), None));
     }
 
@@ -861,102 +827,21 @@ mod tests {
         assert!(err("--").contains("a host is needed"));
         assert!(matches!(
             parse(&strings(&["--", "-weird"])),
-            Ok(Command::Open { target: Target { host: Some(h), .. }, .. }) if h == "-weird"
+            Ok(Command::Join { target, .. }) if target.host.as_deref() == Some("-weird")
         ));
         assert!(err("-x").contains("unknown option"));
     }
 
     #[test]
-    fn attach_takes_a_name_with_or_without_a_host() {
-        for (line, name, host) in [
-            ("attach gumbo", "gumbo", None),
-            ("attach gumbo@stone", "gumbo", Some("stone")),
-        ] {
-            assert_eq!(
-                ok(line),
-                Command::Attach {
-                    name: name.into(),
-                    host: host.map(String::from),
-                    create: None,
-                    solo: false,
-                },
-                "{line:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn attach_needs_a_name() {
-        for line in ["attach", "attach -s", "attach @stone", "attach -c @stone"] {
-            assert!(err(line).contains("attach needs a name"), "{line:?}");
-        }
-    }
-
-    #[test]
-    fn attach_s_is_solo_before_or_after_the_name() {
-        for line in ["attach -s gumbo", "attach gumbo --solo"] {
-            assert!(
-                matches!(ok(line), Command::Attach { solo: true, .. }),
-                "{line:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn attach_c_creates_where_given_and_runs_the_joined_command() {
-        let create = |c: Option<(Option<&str>, Option<&str>)>| {
-            c.map(|(h, cmd)| (h.map(String::from), cmd.map(String::from)))
-        };
-        for (line, want) in [
-            ("attach gumbo -c", (None, None)),
-            ("attach gumbo -c @stone", (Some("stone"), None)),
-            ("attach gumbo -c zsh -l", (None, Some("zsh -l"))),
-            (
-                "attach gumbo -c @stone zellij attach -c main",
-                (Some("stone"), Some("zellij attach -c main")),
-            ),
-            ("attach -c @glass gumbo pwsh", (Some("glass"), Some("pwsh"))),
-        ] {
-            match ok(line) {
-                Command::Attach {
-                    name, create: c, ..
-                } => {
-                    assert_eq!(name, "gumbo", "{line:?}");
-                    assert_eq!(c, create(Some(want)), "{line:?}");
-                }
-                other => panic!("{line:?}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn attach_c_and_d_and_a_host_together() {
+    fn leave_takes_names() {
         assert_eq!(
-            ok("attach -s gumbo@glass -c @stone pwsh"),
-            Command::Attach {
-                name: "gumbo".into(),
-                host: Some("glass".into()),
-                create: Some((Some("stone".into()), Some("pwsh".into()))),
-                solo: true,
-            }
-        );
-    }
-
-    #[test]
-    fn attach_takes_a_command_only_with_c() {
-        assert!(err("attach gumbo zsh").contains("only with -c"));
-    }
-
-    #[test]
-    fn detach_takes_names() {
-        assert_eq!(
-            ok("detach a b"),
-            Command::Detach {
+            ok("leave a b"),
+            Command::Leave {
                 names: strings(&["a", "b"])
             }
         );
-        assert!(err("detach").contains("detach needs a name"));
-        assert!(err("detach a@stone").contains("not a session name"));
+        assert!(err("leave").contains("leave needs a name"));
+        assert!(err("leave a@stone").contains("not a session name"));
     }
 
     #[test]
@@ -1034,12 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn open_dashes_runs_a_command_here_with_no_name() {
-        assert_eq!(ok("open -- ls -l"), open(None, None, Some("ls -l")));
-        assert!(err("open --").contains("open -- needs a command"));
-    }
-
-    #[test]
     fn host_takes_an_op_by_name_or_alias_and_is_list_alone() {
         let host = |op: &str, args: &[&str]| Command::Host {
             op: op.into(),
@@ -1068,11 +947,7 @@ mod tests {
 
     #[test]
     fn there_is_no_escape_flag_any_more() {
-        for line in [
-            "open -e ^ gumbo@stone",
-            "attach -e ^ gumbo",
-            "-e none stone",
-        ] {
+        for line in ["join -e ^ gumbo@stone", "-e none stone"] {
             assert!(parse(&words(line)).is_err(), "{line:?}");
         }
     }
