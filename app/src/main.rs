@@ -70,8 +70,10 @@ impl Workspace {
                     })
                     .collect();
                 l.sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
+                // a host the listing names but `hosts` does not, by a part of its key, still has its sessions shown
                 let mut hosts: Vec<String> =
                     delish::keys::hosts().into_iter().map(|h| h.name).collect();
+                hosts.extend(l.iter().map(|s| s.host.clone()));
                 hosts.push(here);
                 hosts.sort();
                 hosts.dedup();
@@ -83,9 +85,27 @@ impl Workspace {
         cx.notify();
     }
 
+    /// joined on another thread, as the answer may come from another host: the window goes on meanwhile
     fn join(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let size = Size { rows: 24, cols: 80 };
-        match link::join(target, size) {
+        cx.spawn_in(window, async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { link::join(target, size) })
+                .await;
+            let _ = this.update_in(cx, |w, window, cx| w.joined(got, size, window, cx));
+        })
+        .detach();
+    }
+
+    fn joined(
+        &mut self,
+        got: Result<link::Joined, String>,
+        size: Size,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match got {
             Ok(joined) => {
                 let pane = cx.new(|cx| TerminalView::new(joined, size, cx));
                 cx.observe(&pane, |_, _, cx| cx.notify()).detach();
@@ -233,7 +253,8 @@ impl Render for Workspace {
     }
 }
 
-/// `[name][@host]...`, each joined in a pane; `-- command` after one opens it running the command
+/// `[name][@host]...`, each joined in a pane; `-- command...` after the last opens it running the command, its words
+/// joined with spaces as `delish join` joins them
 fn targets(args: Vec<String>) -> Vec<Target> {
     let mut out = Vec::new();
     let mut words = args.into_iter().peekable();
@@ -245,7 +266,7 @@ fn targets(args: Vec<String>) -> Vec<Target> {
         let name = (!name.is_empty()).then_some(name);
         if words.peek().is_some_and(|w| w == "--") {
             words.next();
-            let command = words.next().unwrap_or_default();
+            let command = words.by_ref().collect::<Vec<_>>().join(" ");
             out.push(Target::Run {
                 name,
                 host,

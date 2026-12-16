@@ -7,7 +7,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
 use delish::msg::{Msg, Size};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,14 +15,15 @@ use gpui_kit::*;
 
 use crate::link::{Heard, Joined, Link};
 
-/// what the grid asks for while it is fed: its answers to the program's queries
+/// what the grid is told to put on the clipboard (OSC 52), as the hub copies a selection. Its answers to queries are
+/// dropped: the hub answers the program's own, and a frame asks nothing
 #[derive(Clone, Default)]
-struct Replies(Arc<Mutex<Vec<u8>>>);
+struct Replies(Arc<Mutex<Vec<String>>>);
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(s) = event {
-            self.0.lock().unwrap().extend_from_slice(s.as_bytes());
+        if let Event::ClipboardStore(_, text) = event {
+            self.0.lock().unwrap().push(text);
         }
     }
 }
@@ -40,8 +41,10 @@ pub struct TerminalView {
     /// the cell's size, and the grid's place, as last painted
     cell: Size2,
     origin: Point<Pixels>,
-    /// the mouse buttons held, for drags
+    /// the mouse button held, for drags
     held: Option<u8>,
+    /// the wheel's turn not yet a whole notch
+    scrolled: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,6 +58,7 @@ fn dims(size: Size) -> TermSize {
 }
 
 pub const FONT_SIZE: f32 = 14.;
+const MIN: Size = Size { rows: 4, cols: 20 };
 const FONTS: &[&str] = &[
     "JetBrainsMono Nerd Font Mono",
     "JetBrains Mono",
@@ -71,6 +75,7 @@ impl TerminalView {
         let replies = Replies::default();
         let config = Config {
             kitty_keyboard: true,
+            osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         let heard = joined.heard;
@@ -95,6 +100,7 @@ impl TerminalView {
             cell: Size2::default(),
             origin: Point::default(),
             held: None,
+            scrolled: 0.,
         }
     }
 
@@ -106,9 +112,9 @@ impl TerminalView {
         match h {
             Heard::Output(data) => {
                 self.parser.advance(&mut self.term, &data);
-                let reply = std::mem::take(&mut *self.replies.0.lock().unwrap());
-                if !reply.is_empty() {
-                    self.link.input(&reply);
+                let copied = self.replies.0.lock().unwrap().pop();
+                if let Some(text) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
             Heard::Ended(why) => self.ended = Some(why),
@@ -116,8 +122,10 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// the session sized to the pane, unless the pane is too small to be anyone's terminal: the session is as small as
+    /// its smallest client, every other client's too
     fn resize(&mut self, size: Size) {
-        if size != self.size && size.rows > 0 && size.cols > 0 {
+        if size != self.size && size.rows >= MIN.rows && size.cols >= MIN.cols {
             self.size = size;
             self.term.resize(dims(size));
             self.link.send(&Msg::Resize(size));
@@ -141,7 +149,8 @@ impl TerminalView {
             }
             return;
         }
-        if let Some(bytes) = encode(k) {
+        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = encode(k, app_cursor) {
             self.link.input(&bytes);
             window.prevent_default();
             cx.stop_propagation();
@@ -170,6 +179,30 @@ impl TerminalView {
             x.min(self.size.cols.saturating_sub(1)) + 1,
             y.min(self.size.rows.saturating_sub(1)) + 1,
         )
+    }
+
+    fn up(&mut self, e: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(b) = button_code(e.button) {
+            if self.held == Some(b) {
+                self.held = None;
+            }
+            self.mouse(b, &e.modifiers, e.position, false);
+        }
+    }
+
+    /// the wheel's notches, each a line of a mouse wheel; a trackpad's pixels added up until they make one
+    fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
+        let lines = match e.delta {
+            ScrollDelta::Lines(d) => d.y,
+            ScrollDelta::Pixels(d) => f32::from(d.y) / f32::from(self.cell.h.max(px(1.))),
+        };
+        self.scrolled += lines;
+        let notches = self.scrolled.trunc();
+        self.scrolled -= notches;
+        let b = if notches > 0. { 64 } else { 65 };
+        for _ in 0..(notches.abs() as usize).min(10) {
+            self.mouse(b, &e.modifiers, e.position, true);
+        }
     }
 
     fn mouse(&mut self, button: u8, mods: &Modifiers, at: Point<Pixels>, pressed: bool) {
@@ -204,8 +237,12 @@ fn mods(m: &Modifiers) -> u8 {
     1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control) + 8 * u8::from(m.platform)
 }
 
-/// a key as a terminal with the kitty keyboard's flags 1 and 4 sends it
-pub fn encode(k: &Keystroke) -> Option<Vec<u8>> {
+/// a key as a terminal with the kitty keyboard's flags 1 and 4 sends it; arrows, Home and End as SS3 in the
+/// program's application cursor mode. On macOS a key with Cmd is the app's
+pub fn encode(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
+    if cfg!(target_os = "macos") && k.modifiers.platform {
+        return None;
+    }
     let m = mods(&k.modifiers);
     let plain = m == 1;
     let csi = |code: u32, end: char| -> Vec<u8> {
@@ -217,7 +254,9 @@ pub fn encode(k: &Keystroke) -> Option<Vec<u8>> {
         .into_bytes()
     };
     let letter = |end: char| -> Vec<u8> {
-        if plain {
+        if plain && app_cursor {
+            format!("\x1bO{end}")
+        } else if plain {
             format!("\x1b[{end}")
         } else {
             format!("\x1b[1;{m}{end}")
@@ -328,22 +367,12 @@ impl Render for TerminalView {
                     v.mouse(1, &e.modifiers, e.position, true);
                 }),
             )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|v, e: &MouseUpEvent, _, _| {
-                    if let Some(b) = button_code(e.button) {
-                        v.held = None;
-                        v.mouse(b, &e.modifiers, e.position, false);
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, e: &MouseUpEvent, _, _| {
-                    v.held = None;
-                    v.mouse(0, &e.modifiers, e.position, false);
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, _| {
                 if let Some(b) = v.held
                     && e.pressed_button.is_some()
@@ -351,17 +380,7 @@ impl Render for TerminalView {
                     v.mouse(b + 32, &e.modifiers, e.position, true);
                 }
             }))
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, _| {
-                let dy = match e.delta {
-                    ScrollDelta::Lines(d) => d.y,
-                    ScrollDelta::Pixels(d) => f32::from(d.y) / f32::from(v.cell.h.max(px(1.))),
-                };
-                let steps = dy.abs().round().max(if dy == 0. { 0. } else { 1. }) as usize;
-                let b = if dy > 0. { 64 } else { 65 };
-                for _ in 0..steps.min(10) {
-                    v.mouse(b, &e.modifiers, e.position, true);
-                }
-            }))
+            .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement { view })
             .when_some(self.ended.clone(), |d, why| {
                 d.child(
@@ -697,7 +716,7 @@ mod tests {
     }
 
     fn sent(k: Keystroke) -> String {
-        String::from_utf8(encode(&k).unwrap()).unwrap()
+        String::from_utf8(encode(&k, false).unwrap()).unwrap()
     }
 
     const CTRL: Modifiers = Modifiers {
@@ -763,7 +782,14 @@ mod tests {
     }
 
     #[test]
+    fn arrows_are_ss3_in_application_cursor_mode_unless_modified() {
+        let up = |m| String::from_utf8(encode(&key("up", None, m), true).unwrap()).unwrap();
+        assert_eq!(up(Modifiers::none()), "\x1bOA");
+        assert_eq!(up(CTRL), "\x1b[1;5A");
+    }
+
+    #[test]
     fn a_key_with_no_bytes_sends_nothing() {
-        assert!(encode(&key("shift", None, Modifiers::none())).is_none());
+        assert!(encode(&key("shift", None, Modifiers::none()), false).is_none());
     }
 }

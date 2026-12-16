@@ -550,11 +550,12 @@ joined in panes side by side. It is a client like `delish`, to this machine's `d
 host. Not released yet; build and run it with
 
 ```sh
-cargo run -p delish-app --release -- [name][@host]... [name@host -- command]
+cargo run -p delish-app --release -- [name][@host]... [-- command...]
 ```
 
-Click a session to join it in a new pane, `+` beside a host for a new login shell there, `×` on a pane to leave its
-session running. Paste is Ctrl+Shift+V (Cmd+V on macOS). On Linux it needs Wayland or X11 and Vulkan.
+A command after `--` is for the last session named, opened running it. Click a session to join it in a new pane, `+`
+beside a host for a new login shell there, `×` on a pane to leave its session running. Paste is Ctrl+Shift+V (Cmd+V on
+macOS). On Linux it needs Wayland or X11 and Vulkan.
 
 ## Cross-compile
 
