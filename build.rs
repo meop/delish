@@ -93,12 +93,13 @@ fn closure(lock: &str) -> Vec<String> {
             .map(|(k, _)| k.clone())
     };
     let mut seen = BTreeSet::new();
-    let mut todo: Vec<(String, String)> = find("delish", None).into_iter().collect();
+    let mut todo = vec![find("delish", None).expect("Cargo.lock has no delish")];
     while let Some(k) = todo.pop() {
         for (name, version) in dependencies(&all[&k]) {
-            if let Some(d) = find(&name, version.as_deref())
-                && seen.insert(d.clone())
-            {
+            let d = find(&name, version.as_deref()).unwrap_or_else(|| {
+                panic!("Cargo.lock has no {name} {version:?}, which {} needs", k.0)
+            });
+            if seen.insert(d.clone()) {
                 todo.push(d);
             }
         }
@@ -145,8 +146,18 @@ fn main() {
     for file in ["rust-toolchain.toml", ".cargo/config.toml"] {
         h.text(&fs::read_to_string(root.join(file)).unwrap_or_default());
     }
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let rustc = std::process::Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .unwrap_or_else(|e| panic!("{rustc} -vV: {e}"));
+    h.text(&String::from_utf8_lossy(&rustc.stdout));
+    for var in ["TARGET", "PROFILE", "CARGO_ENCODED_RUSTFLAGS"] {
+        h.text(&std::env::var(var).unwrap_or_default());
+    }
 
-    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+    let lock =
+        fs::read_to_string(root.join("Cargo.lock")).expect("delishd's build id needs Cargo.lock");
     for package in closure(&lock) {
         h.text(&package);
     }
@@ -157,4 +168,6 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=rust-toolchain.toml");
     println!("cargo:rerun-if-changed=.cargo/config.toml");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
 }

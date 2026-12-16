@@ -100,9 +100,10 @@ the command runs: macOS drops what a pty holds once its last user closes it.
 - Two binaries in one crate, both released on every platform: `delish` and `delishd`
 - Version is in `Cargo.toml`; CI creates a signed tag on version bump
 - `build.rs` hashes what `delishd` is built from into its build id (`msg::DAEMON`): every source but the client's own
-  (its `CLIENT` list), the manifest without the version, the toolchain files and delish's dependencies in the lockfile.
-  `delish status` exits 0 for a `delishd` of the same id, so a release that leaves it as it was needs no restart. A
-  module `delishd` comes to use leaves that list; `tests/daemon_build.rs` fails until it does
+  (its `CLIENT` list), the manifest without the version, the toolchain (`rustc -vV`, target, profile, flags, its files)
+  and delish's dependencies in the lockfile, which it must have. `delish status` exits 0 for a `delishd` of the same id,
+  so a release that leaves it as it was needs no restart. A module `delishd` comes to use leaves that list;
+  `tests/daemon_build.rs` fails until it does
 - An async runtime exists in `delishd`'s network only (`net.rs`: tokio, because iroh is async); the rest is threads and
   blocking I/O, and reaches the network through `Net`'s blocking calls and `Stream`'s `Read` and `Write`. `delish`, the
   client, is all threads.
