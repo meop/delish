@@ -1,3 +1,6 @@
+[workspace]
+members = ["app"]
+
 [package]
 name = "delish"
 version = "0.20.0"

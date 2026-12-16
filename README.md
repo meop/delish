@@ -543,6 +543,19 @@ cargo build --release
 Produces `target/release/delish` and `target/release/delishd`. `delishd` is about 6 MB (5.6 MB built), as iroh, QUIC,
 rustls with ring and tokio are in it; `delish` talks only to its own `delishd` over the socket and is about 0.5 MB.
 
+### The app
+
+`app/` is delish's app, in its first trial: a window with every host and its sessions on the left, and the sessions
+joined in panes side by side. It is a client like `delish`, to this machine's `delishd`, so it needs nothing new on any
+host. Not released yet; build and run it with
+
+```sh
+cargo run -p delish-app --release -- [name][@host]... [name@host -- command]
+```
+
+Click a session to join it in a new pane, `+` beside a host for a new login shell there, `×` on a pane to leave its
+session running. Paste is Ctrl+Shift+V (Cmd+V on macOS). On Linux it needs Wayland or X11 and Vulkan.
+
 ## Cross-compile
 
 Add the target with `rustup target add <target>` then build:
