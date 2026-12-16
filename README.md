@@ -66,12 +66,14 @@ A host named like a command or an alias is reached as `join @host`.
 A host of `.` is this machine.
 
 - A bare word is always a session's name (`gumbo`), and `@host` is always a host: `gumbo@stone` is the session on stone,
-  and `@stone` is stone, for opening a session without a name. Every word after `join` is a name or a host, and a
-  command comes after `--`.
+  and `@stone` is stone, for opening a session without a name. The word after `join` is a name or a host, and a command
+  comes after `--`.
 - `join gumbo` finds gumbo wherever it is, and opens it on this machine when no host has it; `join gumbo@stone` looks on
-  stone, and opens it there. Two sessions with one name (see Names) make `join` stop and list them as `gumbo@stone,
-  gumbo@glass`, to be told apart by host. A command after `--` always opens a new session: `join build@stone -- make`
-  refuses a name already in use (`build is open on stone`) rather than joining a session that would not run it.
+  stone, and opens it there. While a listed host cannot be reached, it may have gumbo: `join gumbo` then refuses to open
+  one here (`no host reached has gumbo, and glass cannot be reached: join gumbo@. opens it here`). Two sessions with one
+  name (see Names) make `join` stop and list them as `gumbo@stone, gumbo@glass`, to be told apart by host. A command
+  after `--` always opens a new session: `join build@stone -- make` refuses a name already in use (`build is open on
+  stone`) rather than joining a session that would not run it.
 - A session opened without a name gets a dish's name that is free across the graph: `ramen`, `gumbo`, `taco`.
 - A command is the words after `--` (or after the host, in `delish <host> [command...]`), joined with spaces as ssh
   joins them, and run by the login shell: `delish stone ls -l | wc -l` runs `ls -l` there. With none, the session is an

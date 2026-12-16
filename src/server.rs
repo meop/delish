@@ -467,6 +467,18 @@ impl Server {
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => match create {
+                            // a host out of reach may have the name: a second session is opened only where asked
+                            Some(_) if host.is_none() && !self.unreachable().is_empty() => {
+                                let out: Vec<String> =
+                                    self.unreachable().into_iter().map(|(n, _)| n).collect();
+                                return refuse(
+                                    &mut w,
+                                    format!(
+                                        "no host reached has {name}, and {} cannot be reached: join {name}@. opens it here",
+                                        out.join(", ")
+                                    ),
+                                );
+                            }
                             Some((on, spawn)) => {
                                 let target = match self.host_key(on.as_deref()) {
                                     Ok(k) => k,

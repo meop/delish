@@ -752,3 +752,48 @@ fn zsh_in_delishs_zdotdir_reads_the_users_files_and_marks_its_prompts() {
         "{all:?}"
     );
 }
+
+#[test]
+fn a_name_no_host_reached_has_is_opened_only_where_asked_while_a_host_is_out_of_reach() {
+    let s = server("unreached");
+    // a real key whose host never runs
+    let elsewhere = home("unreached-ghost");
+    let key = Command::new(env!("CARGO_BIN_EXE_delish"))
+        .args(["host", "key"])
+        .env("HOME", &elsewhere)
+        .output()
+        .unwrap();
+    let ghost = String::from_utf8_lossy(&key.stdout).trim().to_string();
+    let added = delish(&s)
+        .args(["host", "add", "ghost", &ghost])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", text(&added));
+    let refused = delish(&s)
+        .args(["join", "gumbo"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(255), "{}", text(&refused));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains(
+            "no host reached has gumbo, and ghost cannot be reached: join gumbo@. opens it here"
+        ),
+        "{}",
+        text(&refused)
+    );
+    let here = delish(&s)
+        .args(["join", "gumbo@.", "--", "printf here"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&here.stdout),
+        "here",
+        "{}",
+        text(&here)
+    );
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
