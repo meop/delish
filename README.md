@@ -374,12 +374,12 @@ terminal shows them, the same in every terminal at every size.
   typing brings it back to the live screen.
 - A shell's prompts are kept in the scrollback, where it marks them (OSC 133, the marks ghostty and Windows Terminal
   jump by): the pane's `[` brings the prompt before the view's top to the top, and `]` the one after it, or the live
-  screen past the last. The marks are delish's own, never drawn. nushell marks its prompts itself. An interactive login
-  zsh or pwsh gets delish's marks, as ghostty and VS Code give theirs to the shells they start, and your files stay as
-  they are: zsh starts with `ZDOTDIR` on delish's `.zshenv`, which puts yours back and reads it, then hooks the prompt
-  after your `.zshrc`; pwsh runs delish's script after your profile (`-NoExit -Command`), which wraps the `prompt` it
-  left. The scripts are written to `~/.delish/shell` as a session starts. `marks off` in `config` leaves the shells as
-  they are.
+  screen past the last. The marks are delish's own, never drawn. An interactive login zsh, pwsh or nushell gets them, as
+  ghostty and VS Code give theirs to the shells they start, and your files stay as they are: zsh starts with `ZDOTDIR`
+  on delish's `.zshenv`, which puts yours back and reads it, then hooks the prompt after your `.zshrc`; pwsh, on Windows
+  or as a unix account's shell, runs delish's script after your profile (`-NoExit -Command`), which wraps the `prompt`
+  it left; nushell marks its prompts itself, and delish turns that on after your config (`--execute`). The scripts are
+  written to `~/.delish/shell` as a session starts. `marks off` in `config` leaves the shells as they are.
 - The mouse is the program's when it asks for it (vim, htop, zellij): clicks, drags and the wheel go to it, in the
   encoding it asked for. Otherwise delish's own: a drag with the left button selects text, a double click a word, a
   triple click a line (clicks within 0.4 s on the same cell); a drag past the top or bottom row scrolls the view a line

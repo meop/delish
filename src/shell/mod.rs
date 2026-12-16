@@ -1,6 +1,6 @@
 //! The user's login shell: on unix the account's, started with `-l` so the whole profile loads; on windows pwsh 7,
 //! which loads its profile as it is. An interactive zsh or pwsh gets delish's prompt marks (OSC 133), set up the way
-//! ghostty and VS Code set up theirs, unless `config` says `marks off`; nushell marks its own prompts.
+//! ghostty and VS Code set up theirs, and nushell its own marks turned on, unless `config` says `marks off`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const ZSHENV: &str = include_str!("zshenv");
 #[cfg_attr(windows, allow(dead_code))]
 const MARKS_ZSH: &str = include_str!("marks.zsh");
-#[cfg_attr(unix, allow(dead_code))]
 const MARKS_PS1: &str = include_str!("marks.ps1");
 
 /// the login shell as it is started: `hooks` go after `argv` and `env` on top of delishd's; the session is listed as
@@ -27,15 +26,20 @@ pub fn login(cmd: Option<&str>, interactive: bool) -> Result<Login, String> {
     #[cfg(unix)]
     {
         let shell = account_shell();
-        let zdotdir = (marks && is_zsh(&shell))
-            .then(|| install("zsh", &[(".zshenv", ZSHENV), ("marks.zsh", MARKS_ZSH)]))
-            .flatten();
-        Ok(unix_login(
-            &shell,
-            cmd,
-            zdotdir.as_deref(),
-            std::env::var("ZDOTDIR").ok(),
-        ))
+        let kind = if marks { kind(&shell) } else { None };
+        let marks = match kind {
+            Some(Kind::Zsh) => install("zsh", &[(".zshenv", ZSHENV), ("marks.zsh", MARKS_ZSH)])
+                .map(|zdotdir| Marks::Zsh {
+                    zdotdir,
+                    users: std::env::var("ZDOTDIR").ok(),
+                }),
+            Some(Kind::Pwsh) => {
+                pwsh_marks(&crate::sock::dir().join("shell").join("pwsh")).map(Marks::Pwsh)
+            }
+            Some(Kind::Nu) => Some(Marks::Nu),
+            None => None,
+        };
+        Ok(unix_login(&shell, cmd, marks.unwrap_or(Marks::None)))
     }
     #[cfg(windows)]
     {
@@ -53,34 +57,76 @@ pub fn login(cmd: Option<&str>, interactive: bool) -> Result<Login, String> {
     }
 }
 
-pub fn is_zsh(shell: &str) -> bool {
-    Path::new(shell).file_name().is_some_and(|n| n == "zsh")
+/// the shells delish marks the prompts of
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Zsh,
+    Pwsh,
+    Nu,
 }
 
-/// with `zdotdir`, zsh reads delish's `.zshenv` first, which puts the user's ZDOTDIR (or none) back
-pub fn unix_login(
-    shell: &str,
-    cmd: Option<&str>,
-    zdotdir: Option<&Path>,
-    users: Option<String>,
-) -> Login {
+pub fn kind(shell: &str) -> Option<Kind> {
+    match Path::new(shell).file_name()?.to_str()? {
+        "zsh" => Some(Kind::Zsh),
+        "pwsh" => Some(Kind::Pwsh),
+        "nu" => Some(Kind::Nu),
+        _ => None,
+    }
+}
+
+/// how a unix login shell gets its marks
+#[derive(Debug, PartialEq, Eq)]
+pub enum Marks {
+    None,
+    /// zsh reads delish's `.zshenv` in `zdotdir` first, which puts the user's ZDOTDIR (or none) back
+    Zsh {
+        zdotdir: PathBuf,
+        users: Option<String>,
+    },
+    /// pwsh's script, run after the profile
+    Pwsh(PathBuf),
+    /// nushell marks its prompts itself, once its config says so: turned on after the user's config
+    Nu,
+}
+
+pub fn unix_login(shell: &str, cmd: Option<&str>, marks: Marks) -> Login {
+    // pwsh takes -l only as its first argument
     let mut argv = vec![shell.to_string(), "-l".to_string()];
+    if kind(shell) == Some(Kind::Pwsh) {
+        argv.push("-NoLogo".into());
+    }
     if let Some(c) = cmd {
         argv.push("-c".into());
         argv.push(c.into());
     }
     let mut env = Vec::new();
-    if let Some(dir) = zdotdir {
-        env.push(("ZDOTDIR".into(), dir.to_string_lossy().into_owned()));
-        if let Some(u) = users {
-            env.push(("DELISH_ZSH_ZDOTDIR".into(), u));
+    let mut hooks = Vec::new();
+    match marks {
+        Marks::None => {}
+        Marks::Zsh { zdotdir, users } => {
+            env.push(("ZDOTDIR".into(), zdotdir.to_string_lossy().into_owned()));
+            if let Some(u) = users {
+                env.push(("DELISH_ZSH_ZDOTDIR".into(), u));
+            }
+        }
+        Marks::Pwsh(script) => hooks = pwsh_hooks(&script),
+        Marks::Nu => {
+            hooks = vec![
+                "--execute".into(),
+                "$env.config.shell_integration.osc133 = true".into(),
+            ]
         }
     }
-    Login {
-        argv,
-        hooks: Vec::new(),
-        env,
-    }
+    Login { argv, hooks, env }
+}
+
+/// pwsh dot-sources the marks script after its profile, and stays at the prompt
+fn pwsh_hooks(script: &Path) -> Vec<String> {
+    vec![
+        "-NoExit".into(),
+        "-Command".into(),
+        format!(". '{}'", script.to_string_lossy().replace('\'', "''")),
+    ]
 }
 
 /// `-NoExit -Command` runs the marks after the profile and stays at the prompt
@@ -90,14 +136,7 @@ pub fn windows_login(pwsh: &Path, cmd: Option<&str>, script: Option<&Path>) -> L
         argv.push("-c".into());
         argv.push(c.into());
     }
-    let hooks = match script {
-        Some(s) => vec![
-            "-NoExit".into(),
-            "-Command".into(),
-            format!(". '{}'", s.to_string_lossy().replace('\'', "''")),
-        ],
-        None => Vec::new(),
-    };
+    let hooks = script.map(pwsh_hooks).unwrap_or_default();
     Login {
         argv,
         hooks,
@@ -113,7 +152,6 @@ fn install(shell: &str, files: &[(&str, &str)]) -> Option<PathBuf> {
 }
 
 /// pwsh's marks written in `dir`: the script itself, which pwsh dot-sources, not its folder
-#[cfg(any(windows, test))]
 fn pwsh_marks(dir: &Path) -> Option<PathBuf> {
     install_in(dir, &[("marks.ps1", MARKS_PS1)]).map(|d| d.join("marks.ps1"))
 }
@@ -182,42 +220,73 @@ mod tests {
     #[test]
     fn a_unix_login_shell_takes_l_and_a_command_after_c() {
         assert_eq!(
-            unix_login("/bin/zsh", None, None, None).argv,
+            unix_login("/bin/zsh", None, Marks::None).argv,
             ["/bin/zsh", "-l"]
         );
         assert_eq!(
-            unix_login("/bin/zsh", Some("git status"), None, None).argv,
+            unix_login("/bin/zsh", Some("git status"), Marks::None).argv,
             ["/bin/zsh", "-l", "-c", "git status"]
+        );
+        assert_eq!(
+            unix_login("/usr/bin/pwsh", Some("ls"), Marks::None).argv,
+            ["/usr/bin/pwsh", "-l", "-NoLogo", "-c", "ls"]
         );
     }
 
     #[test]
     fn zsh_with_marks_starts_in_delishs_zdotdir_and_keeps_the_users() {
-        let dir = Path::new("/home/u/.delish/shell/zsh");
-        let l = unix_login("/bin/zsh", None, Some(dir), None);
+        let dir = PathBuf::from("/home/u/.delish/shell/zsh");
+        let zsh = |users| Marks::Zsh {
+            zdotdir: dir.clone(),
+            users,
+        };
+        let l = unix_login("/bin/zsh", None, zsh(None));
         assert_eq!(l.env, [("ZDOTDIR".to_string(), dir.display().to_string())]);
         assert!(l.hooks.is_empty());
-        let l = unix_login(
-            "/bin/zsh",
-            None,
-            Some(dir),
-            Some("/home/u/.config/zsh".into()),
-        );
+        let l = unix_login("/bin/zsh", None, zsh(Some("/home/u/.config/zsh".into())));
         assert_eq!(
             l.env[1],
             ("DELISH_ZSH_ZDOTDIR".into(), "/home/u/.config/zsh".into())
         );
-        assert!(
-            unix_login("/bin/zsh", None, None, Some("x".into()))
-                .env
-                .is_empty()
+    }
+
+    #[test]
+    fn pwsh_on_unix_runs_its_marks_after_the_profile_as_on_windows() {
+        let l = unix_login(
+            "/usr/bin/pwsh",
+            None,
+            Marks::Pwsh("/home/u/.delish/shell/pwsh/marks.ps1".into()),
+        );
+        assert_eq!(l.argv, ["/usr/bin/pwsh", "-l", "-NoLogo"]);
+        assert_eq!(
+            l.hooks,
+            [
+                "-NoExit",
+                "-Command",
+                ". '/home/u/.delish/shell/pwsh/marks.ps1'"
+            ]
         );
     }
 
     #[test]
-    fn only_zsh_is_zsh() {
-        assert!(is_zsh("/usr/bin/zsh") && is_zsh("zsh"));
-        assert!(!is_zsh("/bin/bash") && !is_zsh("/usr/bin/zsh5") && !is_zsh("/usr/bin/nu"));
+    fn nushell_has_its_own_marks_turned_on_after_the_users_config() {
+        let l = unix_login("/usr/bin/nu", None, Marks::Nu);
+        assert_eq!(l.argv, ["/usr/bin/nu", "-l"]);
+        assert_eq!(
+            l.hooks,
+            ["--execute", "$env.config.shell_integration.osc133 = true"]
+        );
+    }
+
+    #[test]
+    fn zsh_pwsh_and_nushell_are_marked_and_nothing_else() {
+        assert_eq!(kind("/usr/bin/zsh"), Some(Kind::Zsh));
+        assert_eq!(kind("zsh"), Some(Kind::Zsh));
+        assert_eq!(kind("/home/u/.gitbin/bin/pwsh"), Some(Kind::Pwsh));
+        assert_eq!(kind("/usr/bin/nu"), Some(Kind::Nu));
+        for other in ["/bin/bash", "/usr/bin/zsh5", "/usr/bin/fish", ""] {
+            assert_eq!(kind(other), None, "{other}");
+        }
     }
 
     #[test]
