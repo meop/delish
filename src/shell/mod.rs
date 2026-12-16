@@ -47,7 +47,7 @@ pub fn login(cmd: Option<&str>, interactive: bool) -> Result<Login, String> {
             )
         })?;
         let script = marks
-            .then(|| install("pwsh", &[("marks.ps1", MARKS_PS1)]))
+            .then(|| pwsh_marks(&crate::sock::dir().join("shell").join("pwsh")))
             .flatten();
         Ok(windows_login(&pwsh, cmd, script.as_deref()))
     }
@@ -107,8 +107,15 @@ pub fn windows_login(pwsh: &Path, cmd: Option<&str>, script: Option<&Path>) -> L
 
 /// the scripts for `shell` in `~/.delish/shell/<shell>`, written when they differ from this delish's; the folder, or
 /// none when it cannot be written
+#[cfg(unix)]
 fn install(shell: &str, files: &[(&str, &str)]) -> Option<PathBuf> {
     install_in(&crate::sock::dir().join("shell").join(shell), files)
+}
+
+/// pwsh's marks written in `dir`: the script itself, which pwsh dot-sources, not its folder
+#[cfg(any(windows, test))]
+fn pwsh_marks(dir: &Path) -> Option<PathBuf> {
+    install_in(dir, &[("marks.ps1", MARKS_PS1)]).map(|d| d.join("marks.ps1"))
 }
 
 fn install_in(dir: &Path, files: &[(&str, &str)]) -> Option<PathBuf> {
@@ -230,6 +237,15 @@ mod tests {
             l.hooks,
             ["-NoExit", "-Command", r". 'C:\Users\o''b\marks.ps1'"]
         );
+    }
+
+    #[test]
+    fn pwsh_is_given_its_marks_script_not_the_folder() {
+        let home = std::env::temp_dir().join(format!("delish-pwsh-{}", std::process::id()));
+        let script = pwsh_marks(&home.join("pwsh")).unwrap();
+        assert!(script.ends_with("marks.ps1"), "{}", script.display());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), MARKS_PS1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
