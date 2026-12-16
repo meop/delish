@@ -3,7 +3,7 @@
 
 fn main() {
     if matches!(std::env::args().nth(1).as_deref(), Some("-V" | "--version")) {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        println!("{}", delish::msg::daemon_version());
         return;
     }
     if let Err(e) = delish::server::serve() {

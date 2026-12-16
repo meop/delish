@@ -25,8 +25,10 @@ other.
 `delishd` passes what it asks on to the host that has the session.
 
 `delish status` says whether a server is listening, and which version it is: it exits 0 when it is this delish's
-version, 1 with no server, and 3 with another, the case after an upgrade until the server is restarted. `delish
---version` prints the client's.
+`delishd`, 1 with no server, and 3 with another, the case after an upgrade that changed `delishd` until the server is
+restarted. A release that changes only the client leaves `delishd` as it was, and status exits 0 for it: `delishd
+--version` gives its version and a build id (`0.20.0+4983462dde56cb2b`), a hash of what `delishd` is built from, which
+stays the same across such releases. `delish --version` prints the client's.
 
 A client and its server speak a numbered protocol, and the server says its own and its version first: a pair that do not
 match stops at once and says which side to update, rather than misreading each other. This version is protocol 10.
@@ -464,9 +466,9 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
 - On Windows a command that is a batch file (`build.bat`) is started through `cmd.exe` with the quoting Rust's standard
   library gives a batch file, so `|`, `&`, `"` and `%` in the command reach the shell as written.
 - `delishd` notices its own upgrades. Every five minutes it asks the program at the path it was started from (the shim
-  on `PATH`, a symlink, whatever the service manager runs) for `--version`, and logs once when that is another version.
-  It keeps running, the same on every platform: the move is delish's sync (`wut p s delish`), which lets the new version
-  through the firewall and then restarts `delishd`. `delish status` says so too.
+  on `PATH`, a symlink, whatever the service manager runs) for `--version`, and logs once when that is another
+  `delishd`, by build id. It keeps running, the same on every platform: the move is delish's sync (`wut p s delish`),
+  which lets the new version through the firewall and then restarts `delishd`. `delish status` says so too.
 - On Windows `delishd` is a GUI subsystem binary, so no console window opens in the session.
 - Commands run with the server's rights, never the ssh login's. An administrator's ssh login on Windows is elevated; a
   server started in the desktop session has the user's own, filtered token, so its commands are not. `delishd` refuses
@@ -499,10 +501,10 @@ display and token. Stopping it leaves programs a session started and left runnin
 | macOS   | a LaunchAgent with `RunAtLoad`, `LimitLoadToSessionType` `Aqua` and `AbandonProcessGroup`                     | `launchctl kickstart -k gui/$UID/<label>`           |
 | Windows | a scheduled task at logon, interactive, `RunLevel` limited, no time limit (`Register-ScheduledTask`)          | `Stop-Process -Name delishd`, `Start-ScheduledTask` |
 
-An upgrade replaces the binary, not the server already running; until it is restarted, `delish status` exits 3. The
-binary it runs from has to stay until then: macOS's firewall drops every connection to a program whose binary is gone,
-and a client then hears that the server closed the connection before answering. ghpm keeps a version a program runs from
-(0.17.2 on), and its `tidy` removes it once nothing does.
+An upgrade replaces the binary, not the server already running; until it is restarted, `delish status` exits 3, unless
+the upgrade left `delishd` as it was. The binary it runs from has to stay until then: macOS's firewall drops every
+connection to a program whose binary is gone, and a client then hears that the server closed the connection before
+answering. ghpm keeps a version a program runs from (0.17.2 on), and its `tidy` removes it once nothing does.
 
 A restart ends every session the server runs, the one it was typed in too, so have the service manager do it
 (`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart

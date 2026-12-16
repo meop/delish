@@ -37,13 +37,14 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(|v| v.trim_start_matches('v').to_string())
 }
 
-/// the version to say is installed: one other than ours and other than the one already said
+/// the version to say is installed: one of another delishd than ours, and other than the one already said
 pub fn newly_installed<'a>(
     ours: &str,
     found: Option<&'a str>,
     said: Option<&str>,
 ) -> Option<&'a str> {
-    found.filter(|f| *f != ours && Some(*f) != said)
+    use crate::msg::daemon;
+    found.filter(|f| daemon(f) != daemon(ours) && Some(*f) != said)
 }
 
 /// the version of the program at path, or none when it does not answer in time
@@ -87,7 +88,8 @@ pub fn watch() {
         .ok()
         .and_then(|s| s.parse().ok())
         .map_or(CHECK_EVERY, Duration::from_secs);
-    let ours = env!("CARGO_PKG_VERSION");
+    let ours = crate::msg::daemon_version();
+    let ours = ours.as_str();
     let mut said: Option<String> = None;
     loop {
         std::thread::sleep(every);
@@ -156,5 +158,10 @@ mod tests {
         );
         assert_eq!(newly_installed("0.7.1", Some("0.7.1"), None), None);
         assert_eq!(newly_installed("0.7.1", None, None), None);
+        assert_eq!(newly_installed("0.7.1+aa", Some("0.7.2+aa"), None), None);
+        assert_eq!(
+            newly_installed("0.7.1+aa", Some("0.7.2+bb"), None),
+            Some("0.7.2+bb")
+        );
     }
 }

@@ -362,13 +362,23 @@ pub fn status() -> i32 {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     match msg::read(&mut stream) {
-        Ok(Some(Msg::Hello { version, .. })) if version == msg::VERSION => {
-            println!("delishd {version} is listening on {}", path.display());
+        Ok(Some(Msg::Hello { version, .. })) if msg::daemon(&version) == msg::DAEMON => {
+            let running = msg::release(&version);
+            if running == msg::VERSION {
+                println!("delishd {running} is listening on {}", path.display());
+            } else {
+                println!(
+                    "delishd {running} is listening on {}, the same delishd as this delish {}'s",
+                    path.display(),
+                    msg::VERSION
+                );
+            }
             0
         }
         Ok(Some(Msg::Hello { version, .. })) => {
             println!(
-                "delishd {version} is listening on {}, and this delish is {}: {}",
+                "delishd {} is listening on {}, and this delish is {}: {}",
+                msg::release(&version),
                 path.display(),
                 msg::VERSION,
                 crate::upgrade::MOVE_HINT

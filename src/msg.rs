@@ -11,6 +11,23 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 10;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// what delishd is built from, by build.rs: two releases with the same one have the same delishd
+pub const DAEMON: &str = env!("DELISH_DAEMON");
+
+/// delishd's version with its build, as its hello and `--version` give it: `0.20.0+<daemon>`
+pub fn daemon_version() -> String {
+    format!("{VERSION}+{DAEMON}")
+}
+
+/// the release a delishd version names, its build left off
+pub fn release(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(r, _)| r)
+}
+
+/// the build a delishd version names; one from before builds were named is its release
+pub fn daemon(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(_, d)| d)
+}
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
 pub const ALPN: &[u8] = b"delish/10";
@@ -215,7 +232,7 @@ impl Msg {
     pub fn hello() -> Msg {
         Msg::Hello {
             protocol: PROTOCOL,
-            version: VERSION.into(),
+            version: daemon_version(),
         }
     }
 
@@ -259,7 +276,8 @@ pub fn check_hello(m: Option<Msg>) -> Result<String, String> {
     match m {
         Some(Msg::Hello { protocol, version }) if protocol == PROTOCOL => Ok(version),
         Some(Msg::Hello { protocol, version }) => Err(format!(
-            "delishd is {version} and speaks protocol {protocol}, this delish is {VERSION} and speaks {PROTOCOL}: update delish on every machine, then restart delishd"
+            "delishd is {} and speaks protocol {protocol}, this delish is {VERSION} and speaks {PROTOCOL}: update delish on every machine, then restart delishd",
+            release(&version)
         )),
         Some(_) => Err("delishd did not say hello".into()),
         None => Err("delishd closed the connection before answering".into()),
@@ -340,6 +358,14 @@ mod tests {
         }))
         .unwrap_err();
         assert!(e.contains("0.8.0") && e.contains(VERSION), "{e}");
-        assert_eq!(check_hello(Some(Msg::hello())).unwrap(), VERSION);
+        assert_eq!(check_hello(Some(Msg::hello())).unwrap(), daemon_version());
+    }
+
+    #[test]
+    fn a_delishd_version_names_its_release_and_its_build() {
+        assert_eq!(release("0.20.0+0123abcd"), "0.20.0");
+        assert_eq!(daemon("0.20.0+0123abcd"), "0123abcd");
+        assert_eq!((release("0.19.0"), daemon("0.19.0")), ("0.19.0", "0.19.0"));
+        assert_eq!(daemon(&daemon_version()), DAEMON);
     }
 }
