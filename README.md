@@ -346,7 +346,8 @@ A session's name is unique across the graph.
 1. Opening a name checks the directory: `join gumbo` joins the gumbo already there, and `join gumbo@glass` refuses one
    that is on another host (`gumbo is open on stone`), as `rename` refuses a name in use.
 2. Otherwise it announces a claim, and waits 300 ms for an objection from a host that already has the name or claimed it
-   first (`gumbo was taken on another host at the same moment`).
+   first (`gumbo was taken on another host at the same moment`). A name delish chose itself is dropped for another dish,
+   up to four times; a name you gave fails.
 3. With none, the session starts under the name.
 
 Two hosts can still end up with one name: one opened while the graph was split, both sides unaware. When the halves hear

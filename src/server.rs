@@ -21,6 +21,8 @@ use crate::sock;
 
 /// how long a name is claimed before a session takes it, for a host that has it to object
 const CLAIM_WAIT: Duration = Duration::from_millis(300);
+/// how many dishes an open chooses before it gives up, when other hosts keep claiming the same ones
+const DISH_TRIES: u32 = 4;
 /// how long another host has to answer a request
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(30);
@@ -645,30 +647,38 @@ impl Server {
         }
     }
 
-    /// a new session here, its name claimed across the graph first
+    /// a new session here, its name claimed across the graph first. A dish chosen here that another host claimed at
+    /// the same moment is given up for another; a name given is not
     fn open_here(&self, name: Option<String>, spawn: Spawn) -> Result<Arc<Shared>, String> {
         if let Some(n) = &name {
             crate::names::valid(n)?;
         }
-        let claim: msg::Sid = rand_sid();
-        // a dish is chosen and claimed under one lock, so two opens at once never choose the same one
-        let name = {
-            let mut dir = self.dir.lock().unwrap();
-            let name = name.unwrap_or_else(|| dir.dish(unix_millis()));
-            if let Err(host) = dir.claim(&name, claim, unix_secs(), Instant::now()) {
-                drop(dir);
-                return Err(format!("{name} is open on {}", self.name_of(&host)));
+        let mut tries = 0;
+        let (name, claim) = loop {
+            tries += 1;
+            let claim: msg::Sid = rand_sid();
+            // a dish is chosen and claimed under one lock, so two opens at once here never choose the same one
+            let chosen = {
+                let mut dir = self.dir.lock().unwrap();
+                let chosen = name.clone().unwrap_or_else(|| dir.dish(rand_seed()));
+                if let Err(host) = dir.claim(&chosen, claim, unix_secs(), Instant::now()) {
+                    drop(dir);
+                    return Err(format!("{chosen} is open on {}", self.name_of(&host)));
+                }
+                chosen
+            };
+            self.announce_now();
+            thread::sleep(CLAIM_WAIT);
+            if !self.lost.lock().unwrap().remove(&claim) {
+                break (chosen, claim);
             }
-            name
-        };
-        self.announce_now();
-        thread::sleep(CLAIM_WAIT);
-        if self.lost.lock().unwrap().remove(&claim) {
             self.dir.lock().unwrap().settle(&claim);
-            return Err(format!(
-                "{name} was taken on another host at the same moment"
-            ));
-        }
+            if name.is_some() || tries == DISH_TRIES {
+                return Err(format!(
+                    "{chosen} was taken on another host at the same moment"
+                ));
+            }
+        };
         let what = format!("{} in {}", command(&spawn), spawn.cwd);
         let opened = self.hub.open(name.clone(), spawn);
         self.dir.lock().unwrap().settle(&claim);
@@ -1335,6 +1345,10 @@ impl Policy for Server {
 }
 
 static SELF: OnceLock<Arc<Server>> = OnceLock::new();
+
+fn rand_seed() -> u64 {
+    u64::from_le_bytes(rand_sid()[..8].try_into().expect("8 of 16 bytes"))
+}
 
 fn rand_sid() -> msg::Sid {
     let k = SecretKey::generate();

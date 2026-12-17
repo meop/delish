@@ -311,6 +311,41 @@ fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
 }
 
 #[test]
+fn sessions_opened_unnamed_on_several_hosts_at_once_all_open() {
+    let g = Graph::new("dishes", &["a", "b", "c"]);
+    for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
+        g.trust_both(x, y);
+    }
+    until("every host linked directly to every other", 15, || {
+        [
+            ("a", "b"),
+            ("b", "c"),
+            ("a", "c"),
+            ("b", "a"),
+            ("c", "b"),
+            ("c", "a"),
+        ]
+        .iter()
+        .all(|(x, y)| direct(&g, x, y))
+    });
+    for _ in 0..5 {
+        let g = &g;
+        let outs: Vec<Output> = std::thread::scope(|s| {
+            let ts: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|n| {
+                    s.spawn(move || g.run(n, &["join", &format!("@{n}"), "--", "true"], Some(b"")))
+                })
+                .collect();
+            ts.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for o in &outs {
+            assert!(o.status.success(), "{}", text(o));
+        }
+    }
+}
+
+#[test]
 fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
     let g = Graph::new("rename", &["a", "b", "c"]);
     for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
