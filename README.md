@@ -489,7 +489,8 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   access (`delishd` finding and reaching the other hosts), and once per app it controls (Automation, e.g. UTM).
   Installed by gitbin, each version's `delishd` is a program of its own to macOS, in a folder of its version, so macOS
   asks again for Local Network access after every upgrade. Until it is allowed, the new `delishd` reaches no other host;
-  once allowed, its links come up without a restart.
+  once allowed, it reaches the hosts it dials by address without a restart. A host it finds only by mDNS may wait for a
+  restart of `delishd`.
 
 ## Starting the server in the session
 
