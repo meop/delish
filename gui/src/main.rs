@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod link;
+mod log;
 mod terminal;
 
 use std::time::Duration;
@@ -11,6 +12,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
 
 use link::Target;
+use log::log;
 use terminal::TerminalView;
 
 /// a session as the list shows it
@@ -25,7 +27,10 @@ struct Workspace {
     listed: Vec<Listed>,
     hosts: Vec<String>,
     panes: Vec<Entity<TerminalView>>,
+    /// why the last join failed
     said: Option<String>,
+    /// why the sessions cannot be listed, until they can
+    unlisted: Option<String>,
 }
 
 impl Workspace {
@@ -45,43 +50,47 @@ impl Workspace {
             hosts: Vec::new(),
             panes: Vec::new(),
             said: None,
+            unlisted: None,
         }
     }
 
     fn listed(&mut self, got: std::io::Result<link::Graph>, cx: &mut Context<Self>) {
-        match got {
-            Ok(link::Graph {
-                entries,
-                names,
-                here,
-            }) => {
-                let host_of = |k: &delish::msg::Key| {
-                    names
-                        .iter()
-                        .find(|(n, _)| n == k)
-                        .map_or_else(|| here.clone(), |(_, s)| s.clone())
-                };
-                let mut l: Vec<Listed> = entries
+        let why = got.as_ref().err().map(|e| format!("no delishd here: {e}"));
+        if why != self.unlisted {
+            log(why.as_deref().unwrap_or("delishd lists the sessions again"));
+            self.unlisted = why;
+        }
+        if let Ok(link::Graph {
+            entries,
+            names,
+            here,
+        }) = got
+        {
+            let host_of = |k: &delish::msg::Key| {
+                names
                     .iter()
-                    .filter(|e| !e.pipes)
-                    .map(|e| Listed {
-                        name: e.name.clone(),
-                        host: host_of(&e.host),
-                        command: e.command.clone(),
-                    })
-                    .collect();
-                l.sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
-                // a host the listing names but `hosts` does not, by a part of its key, still has its sessions shown
-                let mut hosts: Vec<String> =
-                    delish::keys::hosts().into_iter().map(|h| h.name).collect();
-                hosts.extend(l.iter().map(|s| s.host.clone()));
-                hosts.push(here);
-                hosts.sort();
-                hosts.dedup();
-                self.listed = l;
-                self.hosts = hosts;
-            }
-            Err(e) => self.said = Some(format!("no delishd here: {e}")),
+                    .find(|(n, _)| n == k)
+                    .map_or_else(|| here.clone(), |(_, s)| s.clone())
+            };
+            let mut l: Vec<Listed> = entries
+                .iter()
+                .filter(|e| !e.pipes)
+                .map(|e| Listed {
+                    name: e.name.clone(),
+                    host: host_of(&e.host),
+                    command: e.command.clone(),
+                })
+                .collect();
+            l.sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
+            // a host the listing names but `hosts` does not, by a part of its key, still has its sessions shown
+            let mut hosts: Vec<String> =
+                delish::keys::hosts().into_iter().map(|h| h.name).collect();
+            hosts.extend(l.iter().map(|s| s.host.clone()));
+            hosts.push(here);
+            hosts.sort();
+            hosts.dedup();
+            self.listed = l;
+            self.hosts = hosts;
         }
         cx.notify();
     }
@@ -123,7 +132,10 @@ impl Workspace {
     fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.panes.len() {
             let pane = self.panes.remove(i);
-            pane.update(cx, |p, _| p.leave());
+            pane.update(cx, |p, _| {
+                log(&format!("{}@{}: pane closed", p.name, p.host));
+                p.leave()
+            });
             cx.notify();
         }
     }
@@ -195,7 +207,7 @@ impl Render for Workspace {
                 );
             }
         }
-        if let Some(said) = &self.said {
+        for said in self.unlisted.iter().chain(&self.said) {
             list = list.child(div().mt_4().text_color(rgb(0xcc6666)).child(said.clone()));
         }
         let panes = if self.panes.is_empty() {
@@ -255,16 +267,12 @@ impl Render for Workspace {
 }
 
 /// `[name][@host]...`, each joined in a pane; `-- command...` after the last opens it running the command, its words
-/// joined with spaces as `delish join` joins them
-fn targets(args: Vec<String>) -> Vec<Target> {
+/// joined with spaces as `delish join` joins them. Names and hosts are held to what `delish` holds them to
+fn targets(args: Vec<String>) -> Result<Vec<Target>, String> {
     let mut out = Vec::new();
     let mut words = args.into_iter().peekable();
     while let Some(arg) = words.next() {
-        let (name, host) = match arg.split_once('@') {
-            Some((n, h)) => (n.to_string(), Some(h.to_string())),
-            None => (arg.clone(), None),
-        };
-        let name = (!name.is_empty()).then_some(name);
+        let delish::cli::Target { name, host } = delish::cli::target(&arg)?;
         if words.peek().is_some_and(|w| w == "--") {
             words.next();
             let command = words.by_ref().collect::<Vec<_>>().join(" ");
@@ -280,10 +288,11 @@ fn targets(args: Vec<String>) -> Vec<Target> {
             None => Target::New { host },
         });
     }
-    out
+    Ok(out)
 }
 
 fn main() {
+    log::start();
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
@@ -300,8 +309,12 @@ fn main() {
             |window, cx| {
                 cx.new(|cx| {
                     let mut w = Workspace::new(cx);
-                    for target in targets(std::env::args().skip(1).collect()) {
-                        w.join(target, window, cx);
+                    match targets(std::env::args().skip(1).collect()) {
+                        Ok(all) => all.into_iter().for_each(|t| w.join(t, window, cx)),
+                        Err(why) => {
+                            log(&format!("the command line: {why}"));
+                            w.said = Some(why);
+                        }
                     }
                     w
                 })
@@ -310,4 +323,59 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Target, targets};
+
+    fn shown(args: &[&str]) -> Vec<String> {
+        targets(args.iter().map(|a| a.to_string()).collect())
+            .unwrap()
+            .into_iter()
+            .map(|t| match t {
+                Target::Name { name, host } => format!("name {name} {host:?}"),
+                Target::New { host } => format!("new {host:?}"),
+                Target::Run {
+                    name,
+                    host,
+                    command,
+                } => format!("run {name:?} {host:?} {command}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_and_hosts_are_each_a_pane() {
+        assert_eq!(
+            shown(&["gumbo", "@felt", "okra@glass"]),
+            [
+                "name gumbo None",
+                "new Some(\"felt\")",
+                "name okra Some(\"glass\")"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_or_host_delish_would_refuse_is_refused_with_its_reason() {
+        for bad in ["@", "-x", "a@b@c", "gumbo@"] {
+            let why = targets(vec![bad.into()]).err();
+            assert!(why.is_some_and(|w| w.contains("is not a")), "{bad:?} taken");
+        }
+    }
+
+    #[test]
+    fn a_command_after_the_last_opening_is_run_there_its_words_joined() {
+        assert_eq!(
+            shown(&["gumbo", "@felt", "--", "make", "-j", "4"]),
+            ["name gumbo None", "run None Some(\"felt\") make -j 4"]
+        );
+        assert_eq!(shown(&["b@m", "--"]), ["run Some(\"b\") Some(\"m\") "]);
+    }
+
+    #[test]
+    fn no_arguments_open_nothing() {
+        assert!(shown(&[]).is_empty());
+    }
 }

@@ -14,11 +14,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::link::{Heard, Joined, Link};
+use crate::log::log;
 
 /// what the grid is told to put on the clipboard (OSC 52), as the hub copies a selection. Its answers to queries are
 /// dropped: the hub answers the program's own, and a frame asks nothing
 #[derive(Clone, Default)]
 struct Replies(Arc<Mutex<Vec<String>>>);
+
+impl Replies {
+    /// the latest copy since the last asked, the others it replaced dropped
+    fn last_copied(&self) -> Option<String> {
+        self.0.lock().unwrap().drain(..).next_back()
+    }
+}
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
@@ -115,8 +123,13 @@ impl TerminalView {
         match h {
             Heard::Output(data) => {
                 self.parser.advance(&mut self.term, &data);
-                let copied = self.replies.0.lock().unwrap().pop();
-                if let Some(text) = copied {
+                if let Some(text) = self.replies.last_copied() {
+                    log(&format!(
+                        "{}@{}: {} characters copied to the clipboard",
+                        self.name,
+                        self.host,
+                        text.chars().count()
+                    ));
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
@@ -152,8 +165,17 @@ impl TerminalView {
             k.modifiers.control && k.modifiers.shift && k.key == "v"
         };
         if paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                self.paste(&text);
+            match cx.read_from_clipboard().and_then(|c| c.text()) {
+                Some(text) => {
+                    log(&format!(
+                        "{}@{}: {} characters pasted",
+                        self.name,
+                        self.host,
+                        text.chars().count()
+                    ));
+                    self.paste(&text);
+                }
+                None => log(&format!("{}@{}: no text to paste", self.name, self.host)),
             }
             return;
         }
@@ -728,8 +750,39 @@ impl Element for TerminalElement {
 
 #[cfg(test)]
 mod tests {
-    use super::encode;
+    use super::{Replies, dims, encode};
+    use alacritty_terminal::event::{Event, EventListener};
+    use alacritty_terminal::term::{Config, Osc52, Term};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use delish::msg::Size;
     use gpui_kit::{Keystroke, Modifiers};
+
+    #[test]
+    fn of_many_copies_in_one_output_the_last_is_taken_and_none_kept() {
+        let r = Replies::default();
+        for t in ["one", "two", "three"] {
+            r.send_event(Event::ClipboardStore(
+                alacritty_terminal::term::ClipboardType::Clipboard,
+                t.into(),
+            ));
+        }
+        r.send_event(Event::Bell);
+        assert_eq!(r.last_copied().as_deref(), Some("three"));
+        assert_eq!(r.last_copied(), None);
+    }
+
+    #[test]
+    fn a_copy_made_by_the_output_reaches_the_replies() {
+        let r = Replies::default();
+        let config = Config {
+            osc52: Osc52::OnlyCopy,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &dims(Size { rows: 4, cols: 10 }), r.clone());
+        let mut p: Processor<StdSyncHandler> = Processor::new();
+        p.advance(&mut term, b"x\x1b]52;c;aGVsbG8=\x07y");
+        assert_eq!(r.last_copied().as_deref(), Some("hello"));
+    }
 
     fn key(key: &str, typed: Option<&str>, m: Modifiers) -> Keystroke {
         Keystroke {

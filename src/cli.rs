@@ -536,7 +536,7 @@ fn names(what: &str, args: &[String]) -> Result<Vec<String>, String> {
     args.iter().map(|a| name_word(a)).collect()
 }
 
-fn target(s: &str) -> Result<Target, String> {
+pub fn target(s: &str) -> Result<Target, String> {
     match s.split_once('@') {
         None => Ok(Target {
             name: Some(name_word(s)?),

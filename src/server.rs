@@ -142,7 +142,7 @@ pub fn log(msg: &str) {
 
 /// a line on the log, whole: one write, and one thread at a time between the rotation and it. What a client named
 /// is in it, so its control characters are dropped: no line is two, and none is written by a name
-fn log_to(path: &std::path::Path, msg: &str) {
+pub fn log_to(path: &std::path::Path, msg: &str) {
     static ONE: Mutex<()> = Mutex::new(());
     let msg: String = msg.chars().filter(|c| !c.is_control()).collect();
     let line = format!("{} {msg}\n", unix_secs());

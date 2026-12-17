@@ -560,6 +560,12 @@ beside a host for a new login shell there, `×` on a pane to leave its session r
 when a host drops off the network for a while, says so and picks its session up again where it was. Paste is
 Ctrl+Shift+V (Cmd+V on macOS). On Linux it needs Wayland or X11 and Vulkan.
 
+It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
+the window that wrote it: each pane's join and why one failed, a lost stream and the output it was at, each new reason a
+try to pick it up again failed, how many tries it took and how much input was sent again, leaving, and each session's
+end and why. Copies and pastes are logged by their size. Names and hosts are on it; commands, typed input and copied
+text are not.
+
 ## Cross-compile
 
 Add the target with `rustup target add <target>` then build:
