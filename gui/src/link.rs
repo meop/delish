@@ -51,8 +51,10 @@ pub struct Joined {
 }
 
 /// what the pane and its reading thread share: the stream, swapped for a new one on a resume, the input kept for a
-/// resend, the size a resume asks for, and whether the pane has left
+/// resend, the size a resume asks for, and whether the pane has left. `order` keeps the pane's messages behind a
+/// resend; the reading thread's acknowledgements take only `stream`, so they go on while a resend waits on the session
 struct Shared {
+    order: Mutex<()>,
     stream: Mutex<Stream>,
     out: Mutex<Outgoing>,
     size: Mutex<Size>,
@@ -88,6 +90,7 @@ impl Link {
 
     /// a write to a lost stream fails, and what it held is resent from what is kept
     fn send(&self, m: &Msg) {
+        let _order = self.shared.order.lock().unwrap();
         let _ = msg::write(&mut *self.shared.stream.lock().unwrap(), m);
     }
 }
@@ -166,6 +169,7 @@ pub fn join(target: Target, size: Size) -> Result<Joined, String> {
     };
     let reader = stream.try_clone().map_err(|e| e.to_string())?;
     let shared = Arc::new(Shared {
+        order: Mutex::new(()),
         stream: Mutex::new(stream),
         out: Mutex::new(Outgoing::starting_at(input)),
         size: Mutex::new(size),
@@ -278,14 +282,38 @@ impl Session {
                 return Err("the pane is gone".into());
             }
             match self.dial(inc) {
-                Ok(Some((stream, input))) => {
-                    let reader = stream.try_clone().map_err(|e| e.to_string())?;
-                    let mut held = self.shared.stream.lock().unwrap();
-                    *held = stream;
-                    for m in self.shared.out.lock().unwrap().resend(input) {
-                        let _ = msg::write(&mut *held, &m);
+                Ok(Some((mut stream, input))) => {
+                    let reader = match stream.try_clone() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = msg::write(&mut stream, &Msg::DetachMe);
+                            return Err(e.to_string());
+                        }
+                    };
+                    // the pane's messages wait until the resend is out; it goes from a thread of its own, as the
+                    // session may not read it until its output is read here
+                    let order = self.shared.clone();
+                    let (swapped, on_new) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _order = order.order.lock().unwrap();
+                        *order.stream.lock().unwrap() = stream;
+                        let _ = swapped.send(());
+                        let resend = order.out.lock().unwrap().resend(input);
+                        for m in resend {
+                            if msg::write(&mut *order.stream.lock().unwrap(), &m).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = on_new.recv();
+                    // a pane that left while this resume was dialing leaves the session it got back; one that leaves
+                    // from now on sends its own leave on the new stream
+                    if self.shared.left.load(Ordering::SeqCst) {
+                        let _order = self.shared.order.lock().unwrap();
+                        let _ =
+                            msg::write(&mut *self.shared.stream.lock().unwrap(), &Msg::DetachMe);
+                        return Err("left".into());
                     }
-                    drop(held);
                     inc.resumed();
                     return Ok(reader);
                 }
@@ -413,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_stream_is_picked_up_where_it_was_with_the_input_the_session_lacks() {
+    fn a_lost_stream_is_picked_up_where_it_was_unless_the_pane_left() {
         let dir = std::env::temp_dir().join(format!("delish-gui-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -484,7 +512,34 @@ mod tests {
             }
         }
         server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(heard, ["one", "down", "back", "two", "ended: ended with 0"]);
+
+        // a pane that leaves while its stream is lost ends there, and its session is not joined again
+        let listener = UnixListener::bind(dir.join("s2.sock")).unwrap();
+        // SAFETY: as above
+        unsafe { std::env::set_var("DELISH_SOCKET", dir.join("s2.sock")) };
+        let server = std::thread::spawn(move || {
+            let (mut a, _) = listener.accept().unwrap();
+            hello(&mut a);
+            let _ = msg::read(&mut a).unwrap();
+            attached(&mut a, 0);
+            drop(a);
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(listener.accept().is_err(), "no resume after the pane left");
+        });
+        let j = join(
+            Target::Name {
+                name: "gumbo".into(),
+                host: None,
+            },
+            Size { rows: 24, cols: 80 },
+        )
+        .unwrap();
+        assert!(matches!(j.heard.recv_blocking(), Ok(Heard::Down)));
+        j.link.leave();
+        assert!(matches!(j.heard.recv_blocking(), Ok(Heard::Ended(why)) if why == "left"));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
