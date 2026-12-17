@@ -487,9 +487,9 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   `; exit $LASTEXITCODE` to pass the code through a Windows host.
 - On macOS, `delishd` runs in the Aqua session, where privacy permissions apply to it: macOS asks once for Local Network
   access (`delishd` finding and reaching the other hosts), and once per app it controls (Automation, e.g. UTM).
-  Installed by ghpm, the permission belongs to the shim, which stays the same file across delish upgrades. A shim
-  stamped again from a newer wedge (`ghpm sync --reinstall`) is a new program to macOS, so it asks again, and the answer
-  reaches a `delishd` started after it: restart it once you have allowed it. Until then it cannot reach another host.
+  Installed by gitbin, each version's `delishd` is a program of its own to macOS, in a folder of its version, so macOS
+  asks again for Local Network access after every upgrade. Until it is allowed, the new `delishd` reaches no other host;
+  once allowed, its links come up without a restart.
 
 ## Starting the server in the session
 
