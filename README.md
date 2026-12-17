@@ -558,7 +558,8 @@ cargo run -p delish-gui --release -- [name][@host]... [-- command...]
 A command after `--` is for the last session named, opened running it. Click a session to join it in a new pane, `+`
 beside a host for a new login shell there, `×` on a pane to leave its session running. A pane whose stream is lost, as
 when a host drops off the network for a while, says so and picks its session up again where it was. Paste is
-Ctrl+Shift+V (Cmd+V on macOS). On Linux it needs Wayland or X11 and Vulkan.
+Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME (Japanese, Chinese, Korean,
+dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
 the window that wrote it: each pane's join and why one failed, a lost stream and the output it was at, each new reason a

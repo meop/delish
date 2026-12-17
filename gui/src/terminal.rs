@@ -1,6 +1,7 @@
 //! A terminal in a pane: an alacritty_terminal grid fed by a delish session, drawn cell by cell, its keys sent the way a
 //! terminal with the kitty keyboard (flags 1 and 4) sends them, which delish's hub makes fit each program.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -55,6 +56,46 @@ pub struct TerminalView {
     held: Option<u8>,
     /// the wheel's turn not yet a whole notch
     scrolled: f32,
+    /// what an input method is composing, shown at the cursor until it is committed, and its selection in UTF-16
+    marked: Option<Marked>,
+}
+
+struct Marked {
+    text: String,
+    selected: Range<usize>,
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// the part of `s` a UTF-16 range covers, its ends moved onto characters
+fn utf16_slice(s: &str, r: &Range<usize>) -> (String, Range<usize>) {
+    let (mut at, mut out, mut start, mut end) = (0, String::new(), None, 0);
+    for c in s.chars() {
+        let next = at + c.len_utf16();
+        if next > r.start
+            && at < r.end.max(r.start + 1)
+            && (at < r.end || r.is_empty() && at == r.start)
+        {
+            start.get_or_insert(at);
+            if at < r.end {
+                out.push(c);
+                end = next;
+            }
+        }
+        at = next;
+    }
+    let start = start.unwrap_or(at.min(r.start));
+    (out, start..end.max(start))
+}
+
+/// a key that types text, which comes to the pane's input handler instead, so an input method may compose it first
+fn is_text(k: &Keystroke) -> bool {
+    k.modifiers.is_subset_of(&Modifiers::shift())
+        && k.key_char
+            .as_deref()
+            .is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -110,6 +151,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             cell: Size2::default(),
             origin: Point::default(),
+            marked: None,
             held: None,
             scrolled: 0.,
         }
@@ -177,6 +219,9 @@ impl TerminalView {
                 }
                 None => log(&format!("{}@{}: no text to paste", self.name, self.host)),
             }
+            return;
+        }
+        if is_text(k) {
             return;
         }
         let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
@@ -361,6 +406,109 @@ pub fn encode(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     )
 }
 
+/// typed text and an input method's composing: what is committed goes to the session as typed, what is composed is
+/// only shown. The terminal has no text of its own to offer an input method, only the cursor's place
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let m = self.marked.as_ref()?;
+        let (text, r) = utf16_slice(&m.text, &range);
+        *adjusted = Some(r);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let range = self.marked.as_ref().map_or(0..0, |m| m.selected.clone());
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| 0..utf16_len(&m.text))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.paste(&text);
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.marked.take().is_some() {
+            cx.notify();
+        }
+        if !text.is_empty() {
+            self.link.input(text.as_bytes());
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = utf16_len(text);
+        self.marked = (!text.is_empty()).then(|| Marked {
+            text: text.to_string(),
+            selected: selected.unwrap_or(end..end),
+        });
+        cx.notify();
+    }
+
+    /// the cursor's cell, where an input method puts its candidates
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let at = self.term.grid().cursor.point;
+        let origin = element.origin
+            + point(
+                self.cell.w * at.column.0 as f32,
+                self.cell.h * at.line.0 as f32,
+            );
+        Some(Bounds::new(origin, size(self.cell.w, self.cell.h)))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -368,8 +516,26 @@ impl Focusable for TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        let composing = self.marked.as_ref().map(|m| {
+            let at = self.term.grid().cursor.point;
+            let (x, y) = (
+                self.cell.w * at.column.0 as f32,
+                self.cell.h * at.line.0 as f32,
+            );
+            div()
+                .absolute()
+                .left(x)
+                .top(y)
+                .h(self.cell.h)
+                .bg(rgb(0x373b41))
+                .text_color(rgb(0xf0c674))
+                .font(mono(window))
+                .text_size(px(FONT_SIZE))
+                .underline()
+                .child(m.text.clone())
+        });
         div()
             .size_full()
             .bg(rgb(0x1d1f21))
@@ -412,6 +578,7 @@ impl Render for TerminalView {
             }))
             .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement { view })
+            .children(composing)
             .when(self.down && self.ended.is_none(), |d| {
                 d.child(
                     div()
@@ -722,10 +889,15 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (w, h) = {
+        let (w, h, focus) = {
             let v = self.view.read(cx);
-            (v.cell.w, v.cell.h)
+            (v.cell.w, v.cell.h, v.focus.clone())
         };
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for row in painted.iter_mut() {
                 for f in row.fills.drain(..) {
@@ -756,6 +928,61 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use delish::msg::Size;
     use gpui_kit::{Keystroke, Modifiers};
+
+    #[test]
+    fn typed_text_goes_to_the_input_method_and_keys_that_are_not_text_do_not() {
+        use super::is_text;
+        let shift = Modifiers::shift();
+        assert!(is_text(&key("a", Some("a"), Modifiers::default())));
+        assert!(is_text(&key("a", Some("A"), shift)));
+        assert!(is_text(&key("space", Some(" "), Modifiers::default())));
+        assert!(is_text(&key("e", Some("é"), Modifiers::default())));
+        assert!(
+            !is_text(&key("a", Some("a"), CTRL)),
+            "ctrl keys are the terminal's"
+        );
+        assert!(
+            !is_text(&key(
+                "a",
+                Some("a"),
+                Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            )),
+            "alt keys are the terminal's"
+        );
+        assert!(!is_text(&key("enter", Some("\n"), Modifiers::default())));
+        assert!(!is_text(&key("tab", Some("\t"), shift)));
+        assert!(!is_text(&key("up", None, Modifiers::default())));
+        assert!(!is_text(&key(
+            "escape",
+            Some("\u{1b}"),
+            Modifiers::default()
+        )));
+    }
+
+    #[test]
+    fn composed_text_is_sliced_by_utf16_onto_whole_characters() {
+        use super::utf16_slice;
+        let s = "aé😀b";
+        assert_eq!(super::utf16_len(s), 5);
+        assert_eq!(utf16_slice(s, &(0..5)), (s.to_string(), 0..5));
+        assert_eq!(utf16_slice(s, &(1..2)), ("é".to_string(), 1..2));
+        assert_eq!(utf16_slice(s, &(2..4)), ("😀".to_string(), 2..4));
+        assert_eq!(
+            utf16_slice(s, &(3..4)),
+            ("😀".to_string(), 2..4),
+            "half a pair takes the whole"
+        );
+        assert_eq!(utf16_slice(s, &(5..5)), (String::new(), 5..5));
+        assert_eq!(utf16_slice(s, &(2..2)), (String::new(), 2..2));
+        assert_eq!(
+            utf16_slice(s, &(9..12)),
+            (String::new(), 5..5),
+            "past the end"
+        );
+    }
 
     #[test]
     fn of_many_copies_in_one_output_the_last_is_taken_and_none_kept() {
