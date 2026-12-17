@@ -242,12 +242,9 @@ pub fn serve() -> io::Result<()> {
         std::process::id(),
         keys::show(&me)
     ));
+    // logs whether sessions get scopes of their own
     #[cfg(target_os = "linux")]
-    log(if crate::pty::scopes() {
-        "each session starts in a systemd scope of its own, under delish.slice"
-    } else {
-        "no user systemd makes scopes here: sessions share delishd's cgroup"
-    });
+    crate::pty::scopes();
     {
         let s = server.clone();
         hub.on_change(Box::new(move || s.announce_soon()));

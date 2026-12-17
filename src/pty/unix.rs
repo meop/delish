@@ -151,55 +151,131 @@ fn openpty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-/// whether the user's systemd starts scopes for this process: probed once, as `delishd` may run without one
+/// the systemd-run arguments that start a scope here, and when they were found; none where the user's manager makes
+/// none. A none, or a scope that failed to start, is checked again later: the manager may be back
+#[cfg(target_os = "linux")]
+static SCOPES: Mutex<Option<(Option<Vec<String>>, Instant)>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+const RECHECK: Duration = Duration::from_secs(300);
+
+/// a scope's start that says, on fd 3, that the command is in the scope, then execs it in place
+#[cfg(target_os = "linux")]
+const IN_SCOPE: &str = "printf x >&3 && exec \"$@\" 3>&-";
+
+/// whether sessions start in scopes of their own here
 #[cfg(target_os = "linux")]
 pub fn scopes() -> bool {
-    static ABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ABLE.get_or_init(|| {
-        let mut probe = Command::new(SYSTEMD_RUN);
-        probe
-            .args(SCOPE)
-            .arg("true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        starting(|| probe.status()).is_ok_and(|s| s.success())
-    })
+    scope_args().is_some()
 }
 
 #[cfg(target_os = "linux")]
-const SYSTEMD_RUN: &str = "systemd-run";
-/// a scope of its own under `delish.slice`, removed once it ends however it ended; the command as given, as
-/// systemd-run would otherwise expand `$` in it
-#[cfg(target_os = "linux")]
-const SCOPE: [&str; 7] = [
-    "--user",
-    "--scope",
-    "--quiet",
-    "--collect",
-    "--slice=delish",
-    "--expand-environment=no",
-    "--",
-];
+fn scope_args() -> Option<Vec<String>> {
+    let mut known = SCOPES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((args, at)) = &*known
+        && (args.is_some() || at.elapsed() < RECHECK)
+    {
+        return args.clone();
+    }
+    let was = known.as_ref().map(|(a, _)| a.is_some());
+    let (args, why) = match probe() {
+        Ok(args) => (Some(args), None),
+        Err(why) => (None, Some(why)),
+    };
+    if was != Some(args.is_some()) {
+        crate::server::log(&match &why {
+            None => {
+                "each session starts in a systemd scope of its own, under delish.slice".to_string()
+            }
+            Some(why) => format!("sessions share delishd's cgroup, as no scope can be made: {why}"),
+        });
+    }
+    *known = Some((args.clone(), Instant::now()));
+    args
+}
 
-/// whether the session's PATH finds the program: one not found is not wrapped, so it fails as it would alone
+/// a scope after one failed to start: checked again before the next session
+#[cfg(target_os = "linux")]
+fn scope_failed(why: &str) {
+    crate::server::log(&format!(
+        "a session's scope failed to start, so it shares delishd's cgroup: {why}"
+    ));
+    *SCOPES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// a scope of its own under `delish.slice`, removed once it ends however it ended. From systemd 254 systemd-run
+/// expands `$` in the command unless told not to; before, it has no such option
+#[cfg(target_os = "linux")]
+fn scope_flags(version: u32) -> Vec<String> {
+    let mut args = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice=delish",
+    ]
+    .map(String::from)
+    .to_vec();
+    if version >= 254 {
+        args.push("--expand-environment=no".into());
+    }
+    args
+}
+
+/// systemd's version from `systemd-run --version`: `systemd 262 (262.2-1-arch)`
+#[cfg(target_os = "linux")]
+fn systemd_version(said: &str) -> Option<u32> {
+    said.lines()
+        .next()?
+        .strip_prefix("systemd ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn probe() -> Result<Vec<String>, String> {
+    let run = |args: &[String]| {
+        let mut c = Command::new("systemd-run");
+        c.args(args).stdin(Stdio::null());
+        starting(|| c.output()).map_err(|e| format!("no systemd-run: {e}"))
+    };
+    let said = run(&["--version".into()])?;
+    let version = systemd_version(&String::from_utf8_lossy(&said.stdout))
+        .ok_or("systemd-run --version named no version")?;
+    let args = scope_flags(version);
+    let tried = run(&[args.clone(), vec!["--".into(), "true".into()]].concat())?;
+    if tried.status.success() {
+        Ok(args)
+    } else {
+        Err(String::from_utf8_lossy(&tried.stderr).trim().to_string())
+    }
+}
+
+/// whether the session's PATH finds the program, executable: one that is not is not wrapped, so it fails as it would
+/// alone, as an error at its start rather than an exit code
 #[cfg(target_os = "linux")]
 fn found(program: &str, path: Option<&str>) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     if program.contains('/') {
-        return Path::new(program).is_file();
+        return runnable(Path::new(program));
     }
     path.unwrap_or_default()
         .split(':')
         .filter(|d| !d.is_empty())
-        .any(|d| Path::new(d).join(program).is_file())
+        .any(|d| runnable(&Path::new(d).join(program)))
 }
 
-/// the argv to start: on linux, through systemd-run into a scope of its own when it can be, so memory pressure that
-/// kills a session's cgroup kills that session alone. systemd-run's scope execs the command in place: the pid, its
-/// session and its terminal are the command's
-fn argv(s: &Spawn, scoped: bool) -> Vec<String> {
+/// the argv to start, and whether it goes into a scope: on linux, through systemd-run into a scope of its own when it
+/// can be, so memory pressure that kills a session's cgroup kills that session alone. The scope's start execs the
+/// command in place: the pid, its session and its terminal are the command's
+fn argv(s: &Spawn, scope: Option<&[String]>) -> (Vec<String>, bool) {
     #[cfg(target_os = "linux")]
-    if scoped {
+    if let Some(flags) = scope {
         let path = s
             .env
             .iter()
@@ -208,18 +284,44 @@ fn argv(s: &Spawn, scoped: bool) -> Vec<String> {
             .map(|(_, v)| v.clone())
             .or_else(|| std::env::var("PATH").ok());
         if found(&s.argv[0], path.as_deref()) {
-            let mut out = vec![SYSTEMD_RUN.to_string()];
-            out.extend(SCOPE.map(String::from));
+            let mut out = vec!["systemd-run".to_string()];
+            out.extend(flags.iter().cloned());
+            out.extend(["--", "/bin/sh", "-c", IN_SCOPE, "sh"].map(String::from));
             out.extend(s.argv.iter().cloned());
-            return out;
+            return (out, true);
         }
     }
-    let _ = scoped;
-    s.argv.clone()
+    let _ = scope;
+    (s.argv.clone(), false)
+}
+
+/// the command in a scope of its own where one can be made, else as it is
+pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
+    #[cfg(target_os = "linux")]
+    if let Some(flags) = scope_args() {
+        match start(s, Some(&flags))? {
+            Started::Yes(r) => return Ok(r),
+            Started::NoScope(why) => scope_failed(&why),
+        }
+    }
+    match start(s, None)? {
+        Started::Yes(r) => Ok(r),
+        Started::NoScope(why) => Err(io::Error::other(why)),
+    }
+}
+
+/// how long a scope may take to start before the command starts without one
+#[cfg(target_os = "linux")]
+const SCOPE_WITHIN: Duration = Duration::from_secs(10);
+
+enum Started {
+    Yes((Vec<Reader>, Writer, Control)),
+    /// the scope failed to start, and why: nothing of the command ran
+    NoScope(String),
 }
 
 /// a pty for the streams the client has a terminal for, and none when it has none; a pipe for each of the others
-pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
+fn start(s: &Spawn, scope: Option<&[String]>) -> io::Result<Started> {
     let ttys = [s.stdin_tty, s.stdout_tty, s.stderr_tty];
     let pty = if ttys.contains(&true) {
         Some(openpty(s.size).map_err(|e| io::Error::new(e.kind(), format!("no pty for it: {e}")))?)
@@ -227,11 +329,10 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
         None
     };
 
-    #[cfg(target_os = "linux")]
-    let scoped = scopes();
-    #[cfg(not(target_os = "linux"))]
-    let scoped = false;
-    let argv = argv(s, scoped);
+    let (argv, scoped) = argv(s, scope);
+    // the scope's start says on this pipe that the command is in it; no word means it failed
+    let status = if scoped { Some(pipe()?) } else { None };
+    let status_fd = status.as_ref().map(|(_, w)| w.as_raw_fd());
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     let cwd = if !s.cwd.is_empty() && Path::new(&s.cwd).is_dir() {
@@ -296,13 +397,44 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
             {
                 return Err(io::Error::last_os_error());
             }
+            // dup2 clears close-on-exec on its copy, but on none when the fd is 3 already
+            if let Some(fd) = status_fd {
+                let r = if fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(fd, 3)
+                };
+                if r < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             Ok(())
         });
     }
-    let child = starting(|| cmd.spawn())?;
+    let mut child = starting(|| cmd.spawn())?;
     // the slave's copies go with the command: once the child's are gone too, a read of the master ends
     drop(cmd);
     let master = pty.map(|(master, _slave)| File::from(master));
+    #[cfg(target_os = "linux")]
+    if let Some((read, write)) = status {
+        drop(write);
+        if !in_scope(read) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let said = master
+                .as_ref()
+                .or(err_pipe.as_ref())
+                .map(said_already)
+                .unwrap_or_default();
+            return Ok(Started::NoScope(if said.is_empty() {
+                "systemd-run said nothing".into()
+            } else {
+                said
+            }));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = status;
 
     let stop = Arc::new(AtomicBool::new(false));
     let reader = |file, stderr| Reader {
@@ -324,7 +456,7 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     let pid = child.id() as i32;
     let done = Arc::new(AtomicBool::new(false));
     LIVE.lock().unwrap().push((pid, done.clone()));
-    Ok((
+    Ok(Started::Yes((
         readers,
         writer,
         Control {
@@ -334,7 +466,44 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
             done,
             stop,
         },
-    ))
+    )))
+}
+
+/// whether the scope's start said the command is in it, within `SCOPE_WITHIN`
+#[cfg(target_os = "linux")]
+fn in_scope(read: std::io::PipeReader) -> bool {
+    let mut fd = libc::pollfd {
+        fd: read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let within = SCOPE_WITHIN.as_millis() as i32;
+    if unsafe { libc::poll(&mut fd, 1, within) } <= 0 {
+        return false;
+    }
+    let mut byte = [0u8];
+    matches!((&read).read(&mut byte), Ok(1))
+}
+
+/// what a command that ended at its start wrote, for the log: one line of what is there to read now
+#[cfg(target_os = "linux")]
+fn said_already(f: &File) -> String {
+    let mut fd = libc::pollfd {
+        fd: f.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut fd, 1, 100) } <= 0 {
+        return String::new();
+    }
+    let mut buf = [0u8; 512];
+    let n = (&*f).read(&mut buf).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 impl Read for Reader {
@@ -481,65 +650,94 @@ mod tests {
     }
 
     #[test]
-    fn a_program_is_found_by_its_path_or_the_sessions_path() {
+    fn a_program_is_found_by_its_path_or_the_sessions_path_when_it_can_run() {
         assert!(found("/bin/sh", None));
         assert!(!found("/no/such/program", None));
+        assert!(!found("/etc/hostname", None), "a file that cannot run");
+        assert!(!found("/bin", None), "a directory");
         assert!(found("sh", Some("/nowhere::/bin")));
         assert!(!found("sh", Some("/nowhere")));
         assert!(!found("sh", None));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_session_is_wrapped_in_a_scope_only_when_scopes_can_be_made_and_its_program_is_there() {
+    fn systemd_before_254_is_not_told_to_leave_dollars_alone_as_it_cannot_be() {
+        assert_eq!(
+            systemd_version("systemd 262 (262.2-1-arch)\n+PAM +AUDIT"),
+            Some(262)
+        );
+        assert_eq!(systemd_version("systemd 252 (252.33-1~deb12u1)"), Some(252));
+        assert_eq!(systemd_version("something else"), None);
+        assert!(scope_flags(254).contains(&"--expand-environment=no".to_string()));
+        assert!(!scope_flags(253).iter().any(|a| a.starts_with("--expand")));
+        assert!(scope_flags(249).contains(&"--slice=delish".to_string()));
+    }
+
+    #[test]
+    fn a_session_is_wrapped_only_with_a_scope_to_go_in_and_a_program_that_runs() {
         let s = on_pipes(
             &["sh", "-c", "x"],
             &[("PATH", "/nowhere"), ("PATH", "/bin")],
         );
-        assert_eq!(argv(&s, false), ["sh", "-c", "x"]);
-        let wrapped = argv(&s, true);
-        assert_eq!(wrapped[0], "systemd-run");
-        assert_eq!(&wrapped[1..8], SCOPE);
         assert_eq!(
-            &wrapped[8..],
-            ["sh", "-c", "x"],
+            argv(&s, None),
+            (vec!["sh".into(), "-c".into(), "x".into()], false)
+        );
+        let flags = scope_flags(262);
+        let (wrapped, scoped) = argv(&s, Some(&flags));
+        assert!(scoped);
+        assert_eq!(wrapped[0], "systemd-run");
+        assert_eq!(&wrapped[1..=flags.len()], &flags[..]);
+        assert_eq!(
+            &wrapped[flags.len() + 1..],
+            ["--", "/bin/sh", "-c", IN_SCOPE, "sh", "sh", "-c", "x"],
             "the session's last PATH is the one it gets"
         );
         let missing = on_pipes(&["no-such-program"], &[]);
-        assert_eq!(
-            argv(&missing, true),
-            ["no-such-program"],
+        assert!(
+            !argv(&missing, Some(&flags)).1,
             "a program not there fails as it would alone"
         );
     }
 
-    #[cfg(target_os = "linux")]
+    /// what a session on pipes writes to stdout, and its exit code
+    fn ran(started: Started) -> (String, i32) {
+        let Started::Yes((readers, _w, control)) = started else {
+            panic!("it did not start");
+        };
+        let mut out = String::new();
+        for mut r in readers.into_iter().filter(|r| !r.stderr) {
+            r.read_to_string(&mut out).unwrap();
+        }
+        (out, control.wait().unwrap())
+    }
+
     #[test]
-    fn a_session_runs_in_a_scope_of_its_own_where_systemd_makes_them() {
-        if !scopes() {
+    fn a_session_runs_in_a_scope_of_its_own_as_given_where_systemd_makes_them() {
+        let Some(flags) = scope_args() else {
             eprintln!("no user systemd to make scopes here: nothing to check");
             return;
-        }
-        let read = |s: &Spawn| {
-            let (readers, _w, control) = spawn(s).unwrap();
-            let mut out = String::new();
-            for mut r in readers.into_iter().filter(|r| !r.stderr) {
-                r.read_to_string(&mut out).unwrap();
-            }
-            (out, control.wait().unwrap())
         };
         let cgroup = on_pipes(
-            &["/bin/sh", "-c", "cat /proc/self/cgroup; echo '$$ %n ${X}'"],
+            &[
+                "/bin/sh",
+                "-c",
+                "cat /proc/self/cgroup; echo '$$ %n ${X}'; if (true >&3) 2>/dev/null; then echo 3 open; else echo 3 closed; fi",
+            ],
             &[],
         );
-        let (one, code) = read(&cgroup);
+        let (one, code) = ran(start(&cgroup, Some(&flags)).unwrap());
         assert_eq!(code, 0);
         assert!(one.contains("/delish.slice/run-"), "{one:?}");
         assert!(
-            one.ends_with("\n$$ %n ${X}\n"),
+            one.contains("\n$$ %n ${X}\n"),
             "the command changed: {one:?}"
         );
-        let (two, _) = read(&cgroup);
+        assert!(
+            one.ends_with("\n3 closed\n"),
+            "the scope's status pipe left open in the command: {one:?}"
+        );
+        let (two, _) = ran(start(&cgroup, Some(&flags)).unwrap());
         let unit = |o: &str| o.lines().next().unwrap_or_default().to_string();
         assert_ne!(unit(&one), unit(&two), "each its own scope");
         let missing = on_pipes(&["no-such-program"], &[]);
@@ -547,6 +745,29 @@ mod tests {
             spawn(&missing).err().map(|e| e.kind()),
             Some(io::ErrorKind::NotFound)
         );
+    }
+
+    #[test]
+    fn a_scope_that_fails_to_start_says_why_and_nothing_of_the_command_runs() {
+        let Some(mut flags) = scope_args() else {
+            eprintln!("no user systemd to make scopes here: nothing to check");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("delish-scope-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
+        flags.push("--property=NoSuchProperty=1".into());
+        let touch = on_pipes(&["/bin/touch", mark.to_str().unwrap()], &[]);
+        let Started::NoScope(why) = start(&touch, Some(&flags)).unwrap() else {
+            panic!("it started in a scope that cannot be made");
+        };
+        assert!(why.contains("NoSuchProperty"), "{why:?}");
+        assert!(!mark.exists(), "the command ran though its scope failed");
+        let (_, code) = ran(start(&touch, None).unwrap());
+        assert_eq!(code, 0);
+        assert!(mark.exists(), "without a scope it runs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
