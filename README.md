@@ -459,6 +459,10 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   go both ways until either ends it. Between two `delishd`s the same messages travel on a QUIC stream.
 - The command runs on a pty: `openpty` on Linux and macOS, the console's own ConPTY on Windows. It gets the server's
   environment, which is the desktop session's.
+- On Linux with a systemd user manager, each session starts in a scope of its own under `delish.slice` (`systemd-run
+  --user --scope`, which runs the command in place), so a session that runs the machine out of memory is killed alone:
+  systemd-oomd kills a whole cgroup, which would otherwise be `delishd` and every session. `systemctl --user status
+  delish.slice` shows them. Without one, as in a container, sessions stay in `delishd`'s.
 - A `delishd` that is stopped (`SIGTERM`, as systemd and launchd stop it, `SIGINT` or `SIGHUP`) closes every session it
   serves, so their clients hear so (`ramen was closed by delishd on stone, which stopped`), hangs up every command it
   runs: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give it, then a kill two

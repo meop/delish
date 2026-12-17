@@ -17,6 +17,8 @@ use windows as os;
 
 #[cfg(unix)]
 pub use os::hang_up_all;
+#[cfg(target_os = "linux")]
+pub use os::scopes;
 pub use os::{Control, Reader, Writer};
 
 /// `start`, which starts a process, run where no pty or pipe is half opened: a process started by anything other than

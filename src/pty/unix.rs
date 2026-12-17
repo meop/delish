@@ -151,6 +151,73 @@ fn openpty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+/// whether the user's systemd starts scopes for this process: probed once, as `delishd` may run without one
+#[cfg(target_os = "linux")]
+pub fn scopes() -> bool {
+    static ABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ABLE.get_or_init(|| {
+        let mut probe = Command::new(SYSTEMD_RUN);
+        probe
+            .args(SCOPE)
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        starting(|| probe.status()).is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(target_os = "linux")]
+const SYSTEMD_RUN: &str = "systemd-run";
+/// a scope of its own under `delish.slice`, removed once it ends however it ended; the command as given, as
+/// systemd-run would otherwise expand `$` in it
+#[cfg(target_os = "linux")]
+const SCOPE: [&str; 7] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "--slice=delish",
+    "--expand-environment=no",
+    "--",
+];
+
+/// whether the session's PATH finds the program: one not found is not wrapped, so it fails as it would alone
+#[cfg(target_os = "linux")]
+fn found(program: &str, path: Option<&str>) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    path.unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .any(|d| Path::new(d).join(program).is_file())
+}
+
+/// the argv to start: on linux, through systemd-run into a scope of its own when it can be, so memory pressure that
+/// kills a session's cgroup kills that session alone. systemd-run's scope execs the command in place: the pid, its
+/// session and its terminal are the command's
+fn argv(s: &Spawn, scoped: bool) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if scoped {
+        let path = s
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("PATH").ok());
+        if found(&s.argv[0], path.as_deref()) {
+            let mut out = vec![SYSTEMD_RUN.to_string()];
+            out.extend(SCOPE.map(String::from));
+            out.extend(s.argv.iter().cloned());
+            return out;
+        }
+    }
+    let _ = scoped;
+    s.argv.clone()
+}
+
 /// a pty for the streams the client has a terminal for, and none when it has none; a pipe for each of the others
 pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     let ttys = [s.stdin_tty, s.stdout_tty, s.stderr_tty];
@@ -160,8 +227,13 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
         None
     };
 
-    let mut cmd = Command::new(&s.argv[0]);
-    cmd.args(&s.argv[1..]);
+    #[cfg(target_os = "linux")]
+    let scoped = scopes();
+    #[cfg(not(target_os = "linux"))]
+    let scoped = false;
+    let argv = argv(s, scoped);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
     let cwd = if !s.cwd.is_empty() && Path::new(&s.cwd).is_dir() {
         s.cwd.clone().into()
     } else {
@@ -391,6 +463,91 @@ impl Control {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    fn on_pipes(argv: &[&str], env: &[(&str, &str)]) -> Spawn {
+        Spawn {
+            size: Size { rows: 24, cols: 80 },
+            login: false,
+            stdin_tty: false,
+            stdout_tty: false,
+            stderr_tty: false,
+            cwd: "/".into(),
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_program_is_found_by_its_path_or_the_sessions_path() {
+        assert!(found("/bin/sh", None));
+        assert!(!found("/no/such/program", None));
+        assert!(found("sh", Some("/nowhere::/bin")));
+        assert!(!found("sh", Some("/nowhere")));
+        assert!(!found("sh", None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_is_wrapped_in_a_scope_only_when_scopes_can_be_made_and_its_program_is_there() {
+        let s = on_pipes(
+            &["sh", "-c", "x"],
+            &[("PATH", "/nowhere"), ("PATH", "/bin")],
+        );
+        assert_eq!(argv(&s, false), ["sh", "-c", "x"]);
+        let wrapped = argv(&s, true);
+        assert_eq!(wrapped[0], "systemd-run");
+        assert_eq!(&wrapped[1..8], SCOPE);
+        assert_eq!(
+            &wrapped[8..],
+            ["sh", "-c", "x"],
+            "the session's last PATH is the one it gets"
+        );
+        let missing = on_pipes(&["no-such-program"], &[]);
+        assert_eq!(
+            argv(&missing, true),
+            ["no-such-program"],
+            "a program not there fails as it would alone"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_runs_in_a_scope_of_its_own_where_systemd_makes_them() {
+        if !scopes() {
+            eprintln!("no user systemd to make scopes here: nothing to check");
+            return;
+        }
+        let read = |s: &Spawn| {
+            let (readers, _w, control) = spawn(s).unwrap();
+            let mut out = String::new();
+            for mut r in readers.into_iter().filter(|r| !r.stderr) {
+                r.read_to_string(&mut out).unwrap();
+            }
+            (out, control.wait().unwrap())
+        };
+        let cgroup = on_pipes(
+            &["/bin/sh", "-c", "cat /proc/self/cgroup; echo '$$ %n ${X}'"],
+            &[],
+        );
+        let (one, code) = read(&cgroup);
+        assert_eq!(code, 0);
+        assert!(one.contains("/delish.slice/run-"), "{one:?}");
+        assert!(
+            one.ends_with("\n$$ %n ${X}\n"),
+            "the command changed: {one:?}"
+        );
+        let (two, _) = read(&cgroup);
+        let unit = |o: &str| o.lines().next().unwrap_or_default().to_string();
+        assert_ne!(unit(&one), unit(&two), "each its own scope");
+        let missing = on_pipes(&["no-such-program"], &[]);
+        assert_eq!(
+            spawn(&missing).err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+    }
 
     /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
     fn others(pid: i32) -> Vec<String> {
