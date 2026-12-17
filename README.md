@@ -556,8 +556,9 @@ cargo run -p delish-gui --release -- [name][@host]... [-- command...]
 ```
 
 A command after `--` is for the last session named, opened running it. Click a session to join it in a new pane, `+`
-beside a host for a new login shell there, `×` on a pane to leave its session running. Paste is Ctrl+Shift+V (Cmd+V on
-macOS). On Linux it needs Wayland or X11 and Vulkan.
+beside a host for a new login shell there, `×` on a pane to leave its session running. A pane whose stream is lost, as
+when a host drops off the network for a while, says so and picks its session up again where it was. Paste is
+Ctrl+Shift+V (Cmd+V on macOS). On Linux it needs Wayland or X11 and Vulkan.
 
 ## Cross-compile
 

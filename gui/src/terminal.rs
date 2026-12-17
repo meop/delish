@@ -9,7 +9,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
-use delish::msg::{Msg, Size};
+use delish::msg::Size;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -37,6 +37,8 @@ pub struct TerminalView {
     link: Link,
     size: Size,
     pub ended: Option<String>,
+    /// the stream is lost and being picked up again
+    down: bool,
     focus: FocusHandle,
     /// the cell's size, and the grid's place, as last painted
     cell: Size2,
@@ -96,6 +98,7 @@ impl TerminalView {
             link: joined.link,
             size,
             ended: None,
+            down: false,
             focus: cx.focus_handle(),
             cell: Size2::default(),
             origin: Point::default(),
@@ -117,7 +120,12 @@ impl TerminalView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            Heard::Ended(why) => self.ended = Some(why),
+            Heard::Down => self.down = true,
+            Heard::Back => self.down = false,
+            Heard::Ended(why) => {
+                self.down = false;
+                self.ended = Some(why);
+            }
         }
         cx.notify();
     }
@@ -128,12 +136,12 @@ impl TerminalView {
         if size != self.size && size.rows >= MIN.rows && size.cols >= MIN.cols {
             self.size = size;
             self.term.resize(dims(size));
-            self.link.send(&Msg::Resize(size));
+            self.link.resize(size);
         }
     }
 
     pub fn leave(&mut self) {
-        self.link.send(&Msg::DetachMe);
+        self.link.leave();
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,7 +227,7 @@ impl TerminalView {
         }
         let end = if pressed { 'M' } else { 'm' };
         let data = format!("\x1b[<{b};{col};{row}{end}").into_bytes();
-        self.link.send(&Msg::Mouse { data });
+        self.link.mouse(data);
     }
 }
 
@@ -382,6 +390,22 @@ impl Render for TerminalView {
             }))
             .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement { view })
+            .when(self.down && self.ended.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .p_2()
+                        .bg(rgb(0x5f4a20))
+                        .text_color(white())
+                        .child(format!(
+                            "{}: lost the stream, picking it up again",
+                            self.name
+                        )),
+                )
+            })
             .when_some(self.ended.clone(), |d, why| {
                 d.child(
                     div()
