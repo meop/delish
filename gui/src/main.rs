@@ -1,4 +1,5 @@
 //! delish's GUI: every session in the graph in a list, and the ones joined here in panes side by side.
+#![windows_subsystem = "windows"]
 
 mod link;
 mod terminal;
