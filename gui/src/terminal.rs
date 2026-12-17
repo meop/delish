@@ -238,7 +238,7 @@ fn mods(m: &Modifiers) -> u8 {
 }
 
 /// a key as a terminal with the kitty keyboard's flags 1 and 4 sends it; arrows, Home and End as SS3 in the
-/// program's application cursor mode. On macOS a key with Cmd is the app's
+/// program's application cursor mode. On macOS a key with Cmd is the GUI's
 pub fn encode(k: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     if cfg!(target_os = "macos") && k.modifiers.platform {
         return None;

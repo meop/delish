@@ -1,4 +1,4 @@
-//! delish's app: every session in the graph in a list, and the ones joined here in panes side by side.
+//! delish's GUI: every session in the graph in a list, and the ones joined here in panes side by side.
 
 mod link;
 mod terminal;

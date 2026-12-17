@@ -543,14 +543,14 @@ cargo build --release
 Produces `target/release/delish` and `target/release/delishd`. `delishd` is about 6 MB (5.6 MB built), as iroh, QUIC,
 rustls with ring and tokio are in it; `delish` talks only to its own `delishd` over the socket and is about 0.5 MB.
 
-### The app
+### The GUI
 
-`app/` is delish's app, in its first trial: a window with every host and its sessions on the left, and the sessions
-joined in panes side by side. It is a client like `delish`, to this machine's `delishd`, so it needs nothing new on any
-host. Not released yet; build and run it with
+`gui/` is delish-gui, a window with every host and its sessions on the left, and the sessions joined in panes side by
+side. It is a client like `delish`, to this machine's `delishd`, so it needs nothing new on any host. Not released yet;
+build and run it with
 
 ```sh
-cargo run -p delish-app --release -- [name][@host]... [-- command...]
+cargo run -p delish-gui --release -- [name][@host]... [-- command...]
 ```
 
 A command after `--` is for the last session named, opened running it. Click a session to join it in a new pane, `+`
