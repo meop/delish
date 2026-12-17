@@ -270,7 +270,7 @@ fn joining(target: Target, size: Size) -> Result<Joined, String> {
             ..
         }) => (sid, key, name, host, input),
         Some(Msg::Error(why) | Msg::Lost { why }) => return Err(why),
-        other => return Err(format!("delishd answered with {other:?}")),
+        other => return Err(format!("delishd answered with {}", said(Ok(other)))),
     };
     let reader = stream.try_clone().map_err(|e| e.to_string())?;
     let who = format!("{name}@{host}");
@@ -503,11 +503,15 @@ impl Session {
     }
 }
 
-/// an answer that was not the one waited for, as the log shows it
+/// an answer that was not the one waited for, as the log shows it: by its kind, never what it carries
 fn said(m: io::Result<Option<Msg>>) -> String {
     match m {
         Ok(Some(Msg::Lost { why })) => format!("lost: {why}"),
-        Ok(Some(m)) => format!("{m:?}").chars().take(80).collect(),
+        Ok(Some(m)) => {
+            let shown = format!("{m:?}");
+            let kind = shown.split([' ', '(', '{']).next().unwrap_or_default();
+            format!("a {kind}")
+        }
         Ok(None) => "the stream closed".into(),
         Err(e) => e.to_string(),
     }
@@ -571,8 +575,13 @@ mod shown {
             said(Ok(Some(Msg::Lost { why: "gone".into() }))),
             "lost: gone"
         );
-        let long = said(Ok(Some(Msg::Error("x".repeat(200)))));
-        assert_eq!(long.chars().count(), 80);
+        let output = Msg::Output {
+            offset: 0,
+            stderr: false,
+            data: b"secret".to_vec(),
+        };
+        assert_eq!(said(Ok(Some(output))), "a Output");
+        assert_eq!(said(Ok(Some(Msg::DetachMe))), "a DetachMe");
     }
 }
 
