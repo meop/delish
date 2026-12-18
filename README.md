@@ -557,25 +557,31 @@ rustls with ring and tokio are in it; `delish` talks only to its own `delishd` o
 
 ### The GUI
 
-`gui/` is delish-gui, a window with every host and its sessions on the left, and the sessions joined in panes side by
-side. It is a client like `delish`, to this machine's `delishd`, so it needs nothing new on any host. Not released yet;
-build and run it with
+`gui/` is delish-gui, a window that is one layout: its panes, splits and tabs, each pane a session, kept by a host's
+`delishd` so another window, on any machine, can open the same layout. On the left are the layouts on every host and
+every host with its sessions. It is a client like `delish`, to this machine's `delishd`. Not released yet; build and run
+it with
 
 ```sh
-cargo run -p delish-gui --release -- [name][@host]... [-- command...]
+cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [-- command...]
 ```
 
-A command after `--` is for the last session named, opened running it. Click a session to join it in a new pane, `+`
-beside a host for a new login shell there, `×` on a pane to leave its session running. A pane whose stream is lost, as
-when a host drops off the network for a while, says so and picks its session up again where it was. Paste is
-Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME (Japanese, Chinese, Korean,
-dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+With no `--layout` the window opens this machine's layout that no window has, the one left last, else a new one. Each
+session named is put in it beside the others; a command after `--` is for the last session named, opened running it.
+Click a session to put it beside the focused pane, `+` beside a host for a new login shell there, a layout to open it
+instead, and `+` beside layouts for a new one. On a pane, `⇥` and `⇩` open a shell on its host beside it or under it,
+`+` in a tab with it, and `×` takes the pane out, its session left running. Drag the line between panes to share their
+room. A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view,
+cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the
+network for a while, says so and picks its session up again where it was. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text
+is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor,
+underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
-the window that wrote it: each pane's join and why one failed, a lost stream and the output it was at, each new reason a
-try to pick it up again failed, how many tries it took and how much input was sent again, leaving, and each session's
-end and why. Copies and pastes are logged by their size. Names and hosts are on it; commands, typed input and copied
-text are not.
+the window that wrote it: each layout opened, lost, back or closed, each pane's join and why one failed, a lost stream
+and the output it was at, each new reason a try to pick it up again failed, how many tries it took and how much input
+was sent again, leaving, and each session's end and why. Copies and pastes are logged by their size. Names and hosts are
+on it; commands, typed input and copied text are not.
 
 ## Cross-compile
 

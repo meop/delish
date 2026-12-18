@@ -60,6 +60,8 @@ pub struct TerminalView {
     marked: Option<Marked>,
     /// the cursor cell an input method was last told of
     ime_at: Option<(i32, usize)>,
+    /// the session wrote while the pane was hidden
+    pub stirred: bool,
 }
 
 struct Marked {
@@ -162,6 +164,7 @@ impl TerminalView {
             origin: Point::default(),
             marked: None,
             ime_at: None,
+            stirred: false,
             held: None,
             scrolled: 0.,
         }
@@ -191,8 +194,17 @@ impl TerminalView {
                 self.down = false;
                 self.ended = Some(why);
             }
+            Heard::Activity => self.stirred = true,
         }
         cx.notify();
+    }
+
+    /// the pane hidden, in a tab not shown, or shown again, which clears what it stirred
+    pub fn hide(&mut self, hidden: bool) {
+        if !hidden {
+            self.stirred = false;
+        }
+        self.link.hide(hidden);
     }
 
     /// the session sized to the pane, unless the pane is too small to be anyone's terminal: the session is as small as

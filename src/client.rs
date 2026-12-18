@@ -809,6 +809,8 @@ pub enum Step {
     Lost,
     /// the client ends with this code
     Done(i32),
+    /// output came while the client was hidden
+    Activity,
 }
 
 /// the session's messages as they arrive: the output this client has, so that a resume gets what it lacks and a
@@ -878,6 +880,7 @@ impl Incoming {
                 vec![Step::Tell(say)]
             }
             Msg::Lost { .. } => vec![Step::Lost],
+            Msg::Activity => vec![Step::Activity],
             Msg::Error(why) => vec![Step::Say(format!("delish: {why}")), Step::Done(255)],
             _ => vec![],
         }
@@ -1429,6 +1432,8 @@ impl Live {
                     Ok(())
                 }
                 Step::Done(code) => return Some(code),
+                // the CLI never hides its session
+                Step::Activity => Ok(()),
             };
             if let Err(e) = wrote {
                 return Some(self.die(e));

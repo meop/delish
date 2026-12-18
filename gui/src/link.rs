@@ -26,6 +26,8 @@ pub enum Heard {
     Back,
     /// the session is gone from this pane, and why
     Ended(String),
+    /// output came while the pane was hidden
+    Activity,
 }
 
 /// what a pane joins: a session by name, or a new login shell on a host
@@ -42,6 +44,12 @@ pub enum Target {
         name: Option<String>,
         host: Option<String>,
         command: String,
+    },
+    /// a layout's pane: its session by sid on its host, its name for show
+    Sid {
+        sid: Sid,
+        host: Key,
+        label: String,
     },
 }
 
@@ -62,6 +70,7 @@ impl Target {
                 at(host),
                 command.len()
             ),
+            Target::Sid { sid, label, .. } => format!("{label}, session {}", short(sid)),
         }
     }
 }
@@ -69,6 +78,8 @@ impl Target {
 pub struct Joined {
     pub name: String,
     pub host: String,
+    pub sid: Sid,
+    pub key: Key,
     pub link: Link,
     pub heard: smol::channel::Receiver<Heard>,
 }
@@ -93,6 +104,7 @@ enum Out {
 pub struct Link {
     out: std::sync::mpsc::Sender<Out>,
     size: Arc<Mutex<Size>>,
+    hidden: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -103,6 +115,13 @@ impl Link {
     pub fn resize(&self, size: Size) {
         *self.size.lock().unwrap() = size;
         let _ = self.out.send(Out::Msg(Box::new(Msg::Resize(size))));
+    }
+
+    /// the pane hidden, a tab not shown, or shown again; a resumed stream is told again
+    pub fn hide(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::SeqCst) != hidden {
+            let _ = self.out.send(Out::Msg(Box::new(Msg::Hidden(hidden))));
+        }
     }
 
     pub fn mouse(&self, data: Vec<u8>) {
@@ -123,6 +142,7 @@ fn write(
     input: u64,
     size: Arc<Mutex<Size>>,
     left: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Out>,
 ) {
     let mut out = Outgoing::starting_at(input);
@@ -185,6 +205,9 @@ fn write(
                     }
                 }
                 send(&mut stream, &Msg::Resize(size), &mut failed);
+                if hidden.load(Ordering::SeqCst) {
+                    send(&mut stream, &Msg::Hidden(true), &mut failed);
+                }
             }
         }
     }
@@ -257,6 +280,16 @@ fn joining(target: Target, size: Size) -> Result<Joined, String> {
             spawn: spawn(size, vec![command]),
             client,
         },
+        Target::Sid { sid, host, label } => Msg::Attach {
+            name: label,
+            host: None,
+            size,
+            create: None,
+            exclusive: false,
+            resume: None,
+            client,
+            sid: Some((sid, host)),
+        },
     };
     let mut stream = sock::connect().map_err(|e| format!("no delishd here: {e}"))?;
     msg::check_hello(msg::read(&mut stream).map_err(|e| e.to_string())?)?;
@@ -282,10 +315,11 @@ fn joining(target: Target, size: Size) -> Result<Joined, String> {
     ));
     let size = Arc::new(Mutex::new(size));
     let left = Arc::new(AtomicBool::new(false));
+    let hidden = Arc::new(AtomicBool::new(false));
     let (out, queue) = std::sync::mpsc::channel();
     {
-        let (who, size, left) = (who.clone(), size.clone(), left.clone());
-        std::thread::spawn(move || write(who, stream, input, size, left, queue));
+        let (who, size, left, hidden) = (who.clone(), size.clone(), left.clone(), hidden.clone());
+        std::thread::spawn(move || write(who, stream, input, size, left, hidden, queue));
     }
     let (tx, heard) = smol::channel::unbounded();
     let session = Session {
@@ -303,7 +337,9 @@ fn joining(target: Target, size: Size) -> Result<Joined, String> {
     Ok(Joined {
         name,
         host,
-        link: Link { out, size },
+        sid,
+        key,
+        link: Link { out, size, hidden },
         heard,
     })
 }
@@ -399,6 +435,9 @@ impl Session {
                         said.push(s)
                     }
                     Step::Lost => return Gone::Lost,
+                    Step::Activity => {
+                        let _ = self.tx.send_blocking(Heard::Activity);
+                    }
                     Step::Done(code) => end = Some(format!("ended with {code}")),
                     Step::Acked(input) => {
                         let _ = self.out.send(Out::Acked(input));
@@ -526,6 +565,7 @@ pub struct Graph {
     pub names: Vec<(msg::Key, String)>,
     /// the answering host's own name
     pub here: String,
+    pub layouts: Vec<msg::LayoutEntry>,
 }
 
 pub fn list() -> io::Result<Graph> {
@@ -537,11 +577,13 @@ pub fn list() -> io::Result<Graph> {
             entries,
             names,
             here,
+            layouts,
             ..
         }) => Ok(Graph {
             entries,
             names,
             here,
+            layouts,
         }),
         other => Err(io::Error::other(format!("delishd answered with {other:?}"))),
     }
@@ -718,6 +760,7 @@ mod tests {
                 Heard::Output(d) => String::from_utf8(d).unwrap(),
                 Heard::Down => "down".into(),
                 Heard::Back => "back".into(),
+                Heard::Activity => "activity".into(),
                 Heard::Ended(why) => format!("ended: {why}"),
             });
             if heard.last().is_some_and(|l| l.starts_with("ended")) {
