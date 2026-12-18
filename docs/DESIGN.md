@@ -94,9 +94,11 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
   nushell marks itself), never from the user's dotfiles, so a terminal's own shell integration is never doubled.
 - **Each session in a cgroup of its own** on Linux: started through `systemd-run --user --scope` under `delish.slice`
   when the user's manager makes scopes, so systemd-oomd, which kills a whole cgroup, kills the one session that ran the
-  machine out of memory, not `delishd` and every other session. The scope's start confirms itself on fd 3 before execing
-  the command in place; a scope that does not start leaves the session in `delishd`'s cgroup, and is checked again
-  later. A program that cannot run is not wrapped, so it still fails at its start.
+  machine out of memory, not `delishd` and every other session. The scope's start confirms itself on fd 3, then execs
+  the command in place only on delishd's go-ahead on fd 4, so a scope given up on never runs the command before it
+  starts again without one: a command runs at most once. A scope that fails leaves the session in `delishd`'s cgroup and
+  scopes off for five minutes; one only slow leaves out just its own session. A program that cannot run is not wrapped,
+  so it still fails at its start.
 - **A command is never killed once waited on**: its pid may be another process's.
 
 ## Resume
