@@ -160,8 +160,8 @@ dropped so nothing a client names can forge a line.
   Tauri with xterm.js (WebKitGTK slow on Linux) and libghostty-vt (young bindings) were the alternatives. Crates to
   publish once the seams show: the wire messages, the client's session logic, the gpui terminal view (MIT; Zed's is
   GPL).
-- **Release** (decided 2026-12-16): `delish-gui` ships in delish's own release archive, one version for all three
-  binaries. Not yet released.
+- **Not released** (decided 2026-12-18): CI and the release archives are `delish` and `delishd`'s alone. While it is
+  being built and tested, `delish-gui` is built natively on each host from the branch and installed there.
 
 ## Limits
 
