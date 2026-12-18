@@ -47,13 +47,10 @@ requirement.
 
 ## Publishing
 
-To cut a release: bump `version` in `Cargo.toml` and push to `main`.
-
-The CI pipeline (`.github/workflows/pipeline.yaml`) runs: Version check (skips the release steps if `v<version>` already
-exists), Validate (`cargo fmt --check`, `dprint check` and clippy, on Linux), and for every release target a Target job
-on a runner of its own platform and architecture (macOS arm64, Linux x86_64 and arm64 on musl, Windows x86_64 and
-arm64): clippy, test, and, for a release, build and package. Then Publish, which signs `SHA256SUMS`, creates a
-GPG-signed tag `v<version>` and publishes the archives to a public GitHub release.
+Releases follow the `git` skill: the version bump goes in the commit with the change, CI tags and publishes a version
+that has no tag yet, a stable version from `main` and a pre-release version only from its `rc-<version>` branch. Here
+the version is `version` in `Cargo.toml`, and a release is signed archives of `delish` and `delishd` for macOS arm64,
+Linux x86_64 and arm64 (musl), and Windows x86_64 and arm64, each built and tested on a runner of its own.
 
 ## Where things are
 
