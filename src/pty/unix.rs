@@ -174,11 +174,11 @@ const RECHECK: Duration = Duration::from_secs(300);
 #[cfg(target_os = "linux")]
 const PROBE_WITHIN: Duration = Duration::from_secs(5);
 
-/// a scope's start that says, on fd 3, that the command is in it, then execs it in place
+/// a scope's start that says, on fd 3, that the command is in it, and execs it in place only once told to go on fd 4
 #[cfg(target_os = "linux")]
-const IN_SCOPE: &str = "printf x >&3 && exec \"$@\" 3>&-";
+const IN_SCOPE: &str = "printf x >&3 && read -r go <&4 && exec \"$@\" 3>&- 4<&-";
 
-/// whether sessions start in scopes of their own here, checked now: as the server starts, before any request
+/// whether sessions start in scopes of their own here, checked now
 #[cfg(target_os = "linux")]
 pub fn scopes() -> bool {
     let (args, why) = match probe() {
@@ -209,11 +209,7 @@ pub fn scopes() -> bool {
 #[cfg(target_os = "linux")]
 fn scope_args() -> Option<Vec<String>> {
     let mut known = SCOPES.lock().unwrap_or_else(PoisonError::into_inner);
-    let stale = match &*known {
-        None => true,
-        Some(k) => k.args.is_none() && !k.checking && k.at.elapsed() >= RECHECK,
-    };
-    if stale {
+    if stale(&known) {
         let args = known.as_ref().and_then(|k| k.args.clone());
         *known = Some(Known {
             args,
@@ -223,6 +219,15 @@ fn scope_args() -> Option<Vec<String>> {
         std::thread::spawn(scopes);
     }
     known.as_ref().and_then(|k| k.args.clone())
+}
+
+/// whether scopes are to be checked again: never yet, or none found a while ago and no check under way
+#[cfg(target_os = "linux")]
+fn stale(known: &Option<Known>) -> bool {
+    match known {
+        None => true,
+        Some(k) => k.args.is_none() && !k.checking && k.at.elapsed() >= RECHECK,
+    }
 }
 
 /// no scopes for the sessions after, until checked again
@@ -352,25 +357,30 @@ pub fn spawn(s: &Spawn) -> io::Result<(Vec<Reader>, Writer, Control)> {
     if let Some(flags) = scope_args() {
         match start(s, Some(&flags))? {
             Started::Yes(r) => return Ok(r),
-            Started::NoScope(why) => scope_failed(&why),
+            Started::NoScope { why, slow: false } => scope_failed(&why),
+            Started::NoScope { why, slow: true } => crate::server::log(&format!(
+                "a session's scope was slow to start, so it shares delishd's cgroup: {why}"
+            )),
         }
     }
     match start(s, None)? {
         Started::Yes(r) => Ok(r),
-        Started::NoScope(why) => Err(io::Error::other(why)),
+        Started::NoScope { why, .. } => Err(io::Error::other(why)),
     }
 }
 
-/// how long a scope may take to start before the command starts without one: a session is opened with the hub's
-/// sessions held, so not long
+/// how long a scope may take to start before the command starts without one
 #[cfg(target_os = "linux")]
 const SCOPE_WITHIN: Duration = Duration::from_secs(2);
 
 enum Started {
     Yes((Vec<Reader>, Writer, Control)),
-    /// the scope failed to start, and why: nothing of the command ran
+    /// the scope failed to start, or was slow to, and why: nothing of the command ran
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    NoScope(String),
+    NoScope {
+        why: String,
+        slow: bool,
+    },
 }
 
 /// a pty for the streams the client has a terminal for, and none when it has none; a pipe for each of the others
@@ -388,9 +398,15 @@ fn start(s: &Spawn, scope: Option<&[String]>) -> io::Result<Started> {
         crate::sock::home()
     };
     let (argv, scoped) = argv(s, scope, &cwd);
-    // the scope's start says on this pipe that the command is in it; no word means it failed
-    let status = if scoped { Some(pipe()?) } else { None };
-    let status_fd = status.as_ref().map(|(_, w)| w.as_raw_fd());
+    // the scope's start says on one pipe that the command is in it, and waits on the other to exec it
+    let status = if scoped {
+        Some((pipe()?, pipe()?))
+    } else {
+        None
+    };
+    let fds = status
+        .as_ref()
+        .map(|((_, said), (go, _))| (said.as_raw_fd(), go.as_raw_fd()));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     cmd.current_dir(&cwd);
@@ -450,16 +466,15 @@ fn start(s: &Spawn, scope: Option<&[String]>) -> io::Result<Started> {
             {
                 return Err(io::Error::last_os_error());
             }
-            // dup2 clears close-on-exec on its copy, but on none when the fd is 3 already
-            if let Some(fd) = status_fd {
-                let r = if fd == 3 {
-                    libc::fcntl(3, libc::F_SETFD, 0)
-                } else {
-                    libc::dup2(fd, 3)
-                };
-                if r < 0 {
+            // copied above 4 first, so neither is overwritten by the other's dup2 whatever fds they had
+            if let Some((said, go)) = fds {
+                let said = libc::fcntl(said, libc::F_DUPFD, 10);
+                let go = libc::fcntl(go, libc::F_DUPFD, 10);
+                if said < 0 || go < 0 || libc::dup2(said, 3) < 0 || libc::dup2(go, 4) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                libc::close(said);
+                libc::close(go);
             }
             Ok(())
         });
@@ -470,21 +485,30 @@ fn start(s: &Spawn, scope: Option<&[String]>) -> io::Result<Started> {
     drop(cmd);
     let master = pty.map(|(master, _slave)| File::from(master));
     #[cfg(target_os = "linux")]
-    if let Some((read, write)) = status {
-        drop(write);
-        if !in_scope(read) {
+    if let Some(((read, said), (go_read, mut go))) = status {
+        drop((said, go_read));
+        let word = in_scope(read);
+        if word == Word::Said && go.write_all(b"\n").is_ok() {
+            drop(go);
+        } else {
+            drop(go);
             let _ = child.kill();
             let _ = child.wait();
-            let said = master
-                .as_ref()
-                .or(err_pipe.as_ref())
-                .map(said_already)
-                .unwrap_or_default();
-            return Ok(Started::NoScope(if said.is_empty() {
-                "systemd-run said nothing".into()
+            let stderr = if s.stderr_tty {
+                master.as_ref()
             } else {
-                said
-            }));
+                err_pipe.as_ref()
+            };
+            let said = stderr.map(said_already).unwrap_or_default();
+            let why = match word {
+                Word::Late => format!("no word within {}s", SCOPE_WITHIN.as_secs()),
+                _ if said.is_empty() => "systemd-run said nothing".into(),
+                _ => said,
+            };
+            return Ok(Started::NoScope {
+                why,
+                slow: word == Word::Late,
+            });
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -523,20 +547,42 @@ fn start(s: &Spawn, scope: Option<&[String]>) -> io::Result<Started> {
     )))
 }
 
-/// whether the scope's start said the command is in it, within `SCOPE_WITHIN`
 #[cfg(target_os = "linux")]
-fn in_scope(read: std::io::PipeReader) -> bool {
+#[derive(Debug, PartialEq)]
+enum Word {
+    /// the command is in its scope
+    Said,
+    /// the scope's start ended without saying so
+    Ended,
+    /// nothing within `SCOPE_WITHIN`
+    Late,
+}
+
+/// what the scope's start said within `SCOPE_WITHIN`
+#[cfg(target_os = "linux")]
+fn in_scope(read: std::io::PipeReader) -> Word {
     let mut fd = libc::pollfd {
         fd: read.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    let within = SCOPE_WITHIN.as_millis() as i32;
-    if unsafe { libc::poll(&mut fd, 1, within) } <= 0 {
-        return false;
+    let until = Instant::now() + SCOPE_WITHIN;
+    loop {
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+        match unsafe { libc::poll(&mut fd, 1, left) } {
+            0 => return Word::Late,
+            n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {
+                continue;
+            }
+            n if n < 0 => return Word::Ended,
+            _ => break,
+        }
     }
     let mut byte = [0u8];
-    matches!((&read).read(&mut byte), Ok(1))
+    match (&read).read(&mut byte) {
+        Ok(1) => Word::Said,
+        _ => Word::Ended,
+    }
 }
 
 /// what a command that ended at its start wrote, for the log: one line of what is there to read now
@@ -725,13 +771,19 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_that_failed_is_not_tried_again_nor_checked_until_later() {
-        scope_failed("a test");
-        assert_eq!(scope_args(), None);
-        let known = SCOPES.lock().unwrap();
-        let k = known.as_ref().unwrap();
-        assert!(!k.checking, "checked again at once");
-        assert!(k.at.elapsed() < RECHECK);
+    fn a_scope_that_failed_is_not_checked_again_until_later_nor_twice_at_once() {
+        let known = |args: Option<Vec<String>>, ago: Duration, checking| {
+            Some(Known {
+                args,
+                at: Instant::now() - ago,
+                checking,
+            })
+        };
+        assert!(stale(&None), "never checked");
+        assert!(!stale(&known(None, Duration::ZERO, false)), "just failed");
+        assert!(stale(&known(None, RECHECK, false)));
+        assert!(!stale(&known(None, RECHECK, true)), "a check under way");
+        assert!(!stale(&known(Some(vec![]), RECHECK, false)), "found");
     }
 
     #[test]
@@ -797,7 +849,7 @@ mod tests {
             &[
                 "/bin/sh",
                 "-c",
-                "cat /proc/self/cgroup; echo '$$ %n ${X}'; if (true >&3) 2>/dev/null; then echo 3 open; else echo 3 closed; fi",
+                "cat /proc/self/cgroup; echo '$$ %n ${X}'; for fd in 3 4; do if (true >&$fd) 2>/dev/null; then echo $fd open; else echo $fd closed; fi; done",
             ],
             &[],
         );
@@ -809,8 +861,8 @@ mod tests {
             "the command changed: {one:?}"
         );
         assert!(
-            one.ends_with("\n3 closed\n"),
-            "the scope's status pipe left open in the command: {one:?}"
+            one.ends_with("\n3 closed\n4 closed\n"),
+            "the scope's pipes left open in the command: {one:?}"
         );
         let (two, _) = ran(start(&cgroup, Some(&flags)).unwrap());
         let unit = |o: &str| o.lines().next().unwrap_or_default().to_string();
@@ -834,7 +886,7 @@ mod tests {
         let mark = dir.join("ran");
         flags.push("--property=NoSuchProperty=1".into());
         let touch = on_pipes(&["/bin/touch", mark.to_str().unwrap()], &[]);
-        let Started::NoScope(why) = start(&touch, Some(&flags)).unwrap() else {
+        let Started::NoScope { why, slow: false } = start(&touch, Some(&flags)).unwrap() else {
             panic!("it started in a scope that cannot be made");
         };
         assert!(why.contains("NoSuchProperty"), "{why:?}");

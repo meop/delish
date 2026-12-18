@@ -463,7 +463,8 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   --user --scope`, which runs the command in place), so a session that runs the machine out of memory is killed alone:
   systemd-oomd kills a whole cgroup, which would otherwise be `delishd` and every session. `systemctl --user status
   delish.slice` shows them. Without one, as in a container, sessions stay in `delishd`'s; a scope that fails to start
-  leaves its session there too, and the log says why. delishd checks again before the next session.
+  leaves its session there too, and the log says why. After a scope fails, sessions start without one for five minutes,
+  then delishd checks again in the background. A scope that is only slow to start leaves just its own session out.
 - A `delishd` that is stopped (`SIGTERM`, as systemd and launchd stop it, `SIGINT` or `SIGHUP`) closes every session it
   serves, so their clients hear so (`ramen was closed by delishd on stone, which stopped`), hangs up every command it
   runs: the hangup a closed terminal gives, to a command on pipes too, which has no terminal to give it, then a kill two
