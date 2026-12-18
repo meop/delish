@@ -143,8 +143,10 @@ dropped so nothing a client names can forge a line.
   a resize during a reconnect is not lost.
 - **A pane is a client** with its own id; leaving a pane leaves its session running.
 - **Keys:** typed text goes through the system's input method (gpui's input handler), so an IME composes it at the
-  cursor and what it commits is sent; other keys are sent as a kitty keyboard terminal sends them, for the hub to fit to
-  each program. On macOS keys with Cmd are the app's.
+  cursor and what it commits is sent. A held key repeats its text itself, not through the input method, as a terminal
+  must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys
+  are sent as a kitty keyboard terminal sends them, for the hub to fit to each program. On macOS keys with Cmd are the
+  app's.
 - **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
   the hub's, the pane's grid only mirrors it.
 - **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.
