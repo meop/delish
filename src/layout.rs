@@ -46,7 +46,7 @@ pub struct Node {
 }
 
 impl Node {
-    fn children(&self) -> &[Node] {
+    pub fn children(&self) -> &[Node] {
         match &self.kind {
             Kind::Pane(_) => &[],
             Kind::Split { parts, .. } => parts,

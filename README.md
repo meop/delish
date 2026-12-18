@@ -579,6 +579,15 @@ network for a while, says so and picks its session up again where it was. Paste 
 is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor,
 underlined, and what it commits is sent.
 
+| Keys (Cmd on macOS) | Do                                                  |
+| ------------------- | --------------------------------------------------- |
+| Ctrl+Shift+E        | a shell on the focused pane's host, beside it       |
+| Ctrl+Shift+O        | the same, under it                                  |
+| Ctrl+Shift+T        | the same, in a tab with it                          |
+| Ctrl+Shift+W        | take the focused pane out, its session left running |
+| Ctrl+Shift+[ and ]  | show the tab before or after                        |
+| Ctrl+Shift+arrows   | focus the pane before or after                      |
+
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
 the window that wrote it: each layout opened, lost, back or closed, each pane's join and why one failed, a lost stream
 and the output it was at, each new reason a try to pick it up again failed, how many tries it took and how much input

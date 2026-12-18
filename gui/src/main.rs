@@ -515,6 +515,45 @@ impl Workspace {
         self.add(Target::New { host: Some(host) }, place, window, cx);
     }
 
+    fn shortcut(&mut self, s: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.view.as_ref().and_then(|v| v.root.clone());
+        match s {
+            Shortcut::Place(place) => match self.focused {
+                Some(f) if self.panes.contains_key(&f) => self.beside(f, place, window, cx),
+                _ => self.add(Target::New { host: None }, place, window, cx),
+            },
+            Shortcut::Remove => {
+                if let Some(node) = self.focused {
+                    self.edit(Edit::Remove { node });
+                }
+            }
+            Shortcut::Tab(step) => {
+                if let Some((tabs, index)) =
+                    root.as_ref().and_then(|r| tab_step(r, self.focused?, step))
+                {
+                    self.edit(Edit::Show { tabs, index });
+                }
+            }
+            Shortcut::Focus(step) => {
+                if let Some(id) = root
+                    .as_ref()
+                    .and_then(|r| focus_step(r, self.focused, step))
+                {
+                    self.focus(id, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn focus(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused = Some(id);
+        if let Some(p) = self.panes.get(&id) {
+            let handle = p.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+        }
+    }
+
     fn dragging(&mut self, d: SplitDrag, at: f32, cx: &mut Context<Self>) {
         let Some(shares) = self.shares(d.split) else {
             return;
@@ -863,6 +902,13 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .bg(rgb(0x1d1f21))
+            .capture_key_down(cx.listener(|w, e: &KeyDownEvent, window, cx| {
+                if let Some(s) = shortcut(&e.keystroke, cfg!(target_os = "macos")) {
+                    w.shortcut(s, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(body))
     }
@@ -946,6 +992,88 @@ fn placed(place: Place, at: Option<NodeId>, leaf: Leaf) -> Edit {
             after: true,
             leaf,
         },
+    }
+}
+
+/// what a shortcut does: a new shell beside the focused pane, that pane taken out, the tab beside the shown one in the
+/// focused pane's group shown, or the pane beside it focused
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    Place(Place),
+    Remove,
+    Tab(isize),
+    Focus(isize),
+}
+
+/// Ctrl+Shift with a key, Cmd on macOS: E a pane across, O one down, T a tab, W the pane out, [ and ] the tab before
+/// and after, the arrows the pane before and after
+fn shortcut(k: &Keystroke, mac: bool) -> Option<Shortcut> {
+    let m = &k.modifiers;
+    let primary = if mac {
+        m.platform && !m.control
+    } else {
+        m.control && m.shift && !m.platform
+    };
+    if !primary || m.alt {
+        return None;
+    }
+    Some(match k.key.as_str() {
+        "e" => Shortcut::Place(Place::Across),
+        "o" => Shortcut::Place(Place::Down),
+        "t" => Shortcut::Place(Place::Tab),
+        "w" => Shortcut::Remove,
+        "[" | "{" => Shortcut::Tab(-1),
+        "]" | "}" => Shortcut::Tab(1),
+        "left" | "up" => Shortcut::Focus(-1),
+        "right" | "down" => Shortcut::Focus(1),
+        _ => return None,
+    })
+}
+
+/// the tab group nearest above `at`, and the index of its tab `step` from the shown one, round
+fn tab_step(root: &Node, at: NodeId, step: isize) -> Option<(NodeId, u32)> {
+    fn go(n: &Node, at: NodeId, step: isize) -> Result<Option<(NodeId, u32)>, ()> {
+        if n.id == at {
+            return Err(());
+        }
+        for c in n.children() {
+            match go(c, at, step) {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(()) => {
+                    return match &n.kind {
+                        Kind::Tabs { active, tabs } => {
+                            let len = tabs.len() as isize;
+                            Ok(Some((
+                                n.id,
+                                (*active as isize + step).rem_euclid(len) as u32,
+                            )))
+                        }
+                        _ => Err(()),
+                    };
+                }
+            }
+        }
+        Ok(None)
+    }
+    go(root, at, step).ok().flatten()
+}
+
+/// the pane shown `step` from the focused one, in the tree's order, round; the first with none focused
+fn focus_step(root: &Node, focused: Option<NodeId>, step: isize) -> Option<NodeId> {
+    let hidden = hidden_leaves(root);
+    let shown: Vec<NodeId> = root
+        .leaves()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !hidden.contains(id))
+        .collect();
+    let len = shown.len() as isize;
+    match focused.and_then(|f| shown.iter().position(|&id| id == f)) {
+        Some(i) => shown
+            .get((i as isize + step).rem_euclid(len) as usize)
+            .copied(),
+        None => shown.first().copied(),
     }
 }
 
@@ -1113,11 +1241,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Kind, Leaf, ListedLayout, Node, Place, Target, Want, asked, default_layout, dragged,
-        hidden_leaves, listed_layouts, placed, placed_sid,
+        Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, asked,
+        default_layout, dragged, focus_step, hidden_leaves, listed_layouts, placed, placed_sid,
+        shortcut, tab_step,
     };
     use delish::layout::{Edit, Tree, WHOLE};
     use delish::msg::LayoutEntry;
+    use gpui_kit::{Keystroke, Modifiers};
 
     fn shown(args: &[&str]) -> Vec<String> {
         asked(args.iter().map(|a| a.to_string()).collect())
@@ -1297,5 +1427,102 @@ mod tests {
         t.apply(Edit::Show { tabs, index: 0 }).unwrap();
         let hidden = hidden_leaves(t.root.as_ref().unwrap());
         assert_eq!(hidden, [ids[1], ids[2]].into_iter().collect());
+    }
+
+    fn keyed(key: &str, m: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers: m,
+            key: key.into(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_ctrl_shift_and_a_key_or_cmd_and_a_key_on_macos() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            shortcut(&keyed("e", ctrl_shift), false),
+            Some(Shortcut::Place(Place::Across))
+        );
+        assert_eq!(
+            shortcut(&keyed("t", cmd), true),
+            Some(Shortcut::Place(Place::Tab))
+        );
+        assert_eq!(
+            shortcut(&keyed("}", cmd_shift), true),
+            Some(Shortcut::Tab(1))
+        );
+        assert_eq!(
+            shortcut(&keyed("left", ctrl_shift), false),
+            Some(Shortcut::Focus(-1))
+        );
+        assert_eq!(
+            shortcut(&keyed("e", cmd), false),
+            None,
+            "Cmd is not Linux's"
+        );
+        assert_eq!(
+            shortcut(&keyed("e", ctrl_shift), true),
+            None,
+            "Ctrl is the program's on macOS"
+        );
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            shortcut(&keyed("w", ctrl), false),
+            None,
+            "Ctrl+W is the shell's"
+        );
+        assert_eq!(
+            shortcut(&keyed("v", ctrl_shift), false),
+            None,
+            "paste is the pane's"
+        );
+    }
+
+    #[test]
+    fn tab_and_focus_steps_go_round_and_skip_what_is_hidden() {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
+        t.apply(placed(Place::Tab, Some(s1), leaf(3))).unwrap();
+        let tabs = t.root.as_ref().unwrap().id;
+        t.apply(placed(Place::Across, Some(tabs), leaf(4))).unwrap();
+        let root = t.root.clone().unwrap();
+        let ids: Vec<_> = root.leaves().iter().map(|(id, _)| *id).collect();
+        let Some(Kind::Tabs { active, .. }) = root.find(tabs).map(|n| &n.kind) else {
+            panic!("{root:?}")
+        };
+        let active = *active as u32;
+        assert_eq!(
+            tab_step(&root, ids[active as usize], 1),
+            Some((tabs, (active + 1) % 3))
+        );
+        assert_eq!(tab_step(&root, ids[0], -1), Some((tabs, (active + 2) % 3)));
+        assert_eq!(tab_step(&root, ids[3], 1), None, "not in a tab group");
+        let shown = ids[active as usize];
+        assert_eq!(focus_step(&root, Some(shown), 1), Some(ids[3]));
+        assert_eq!(
+            focus_step(&root, Some(ids[3]), 1),
+            Some(shown),
+            "round, past the hidden"
+        );
+        assert_eq!(focus_step(&root, None, 1), Some(shown));
     }
 }
