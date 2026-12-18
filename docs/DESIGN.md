@@ -1,0 +1,203 @@
+# delish: design
+
+What the code cannot say: what delish is for, the rules it keeps, why it is built the way it is, what was tried and
+dropped, and where it is going. What delish does, as a user sees it, is in the [README](../README.md); this file links
+there rather than repeating it.
+
+## What it is
+
+A private graph of the user's own machines. Every machine runs one `delishd` in its logged-in desktop session; clients
+(`delish`, the CLI, and `delish-gui`) talk only to their own machine's `delishd`, which reaches the session wherever it
+is. A session is a command on a pty, or on pipes, that outlives its clients.
+
+Its roles, decided 2026-12-16: delish is a session system (join, leave, close, persistence, reconnect, the graph) with
+no panes or tabs. Layout belongs to a client app, the GUI, which holds panes and tabs, each pane a delish session. The
+CLI stays one session in one terminal, with the pane over it.
+
+## Principles
+
+- **Beside ssh, not on it.** `delishd`s reach each other over their own QUIC port with their own keys, and never run
+  another program to get there. No relay, discovery service or anyone else's server. An ssh login is its own session,
+  without the desktop's environment, which is why delish runs inside the desktop session instead
+  ([README](../README.md)).
+- **Trust is one list.** `hosts`, as WireGuard's peers, works both ways: a connection from a key not in it is closed as
+  soon as its key is proved, a request from one is refused, and a host forwards only between keys it knows. Two machines
+  work together only when each lists the other.
+- **Never hang.** Whatever cannot work (no server, an unknown host, a refused key) refuses at once with why; a request
+  to another host times out after 15 seconds.
+- **One process holds every session.** A thread per connection, a pty and one child per session, never a fork of the
+  server. Its exit ends them all; a helper process per session was judged not worth it. Nothing is written to disk but
+  the log.
+- **Threads and blocking I/O.** An async runtime exists only in `delishd`'s network (tokio, because iroh is async); the
+  rest reaches it through blocking calls and `Read`/`Write` streams. The clients are all threads.
+- **The command is never a shell line.** It travels in the open request and runs through the host's login shell only, so
+  nothing in between can reinterpret it.
+- **Few dependencies.** iroh (pinned exactly: its custom-transport API is unstable; ring, no relays), mDNS, postcard and
+  serde, tokio with only the features used, alacritty_terminal for a session's screen, ratatui's core and widgets for
+  the pane, and the OS crates. Anything new has to earn its place.
+
+## Processes and their parts
+
+- **`delishd`**: the socket for its own clients, the requests (open, attach, resume, close, leave, rename, list, route,
+  ping), the hub of sessions, the network, the log. It refuses to start elevated, as root, or in Windows' session 0.
+- **The hub** keeps each session: its command, a 4 MB log of output by offset, an alacritty_terminal screen, and its
+  clients. Each client's terminal is drawn from the screen (frames of the rows that changed), so a client joining late
+  sees the screen, not a replay. A session on pipes has no screen: its output is never redrawn, only kept until its
+  client acknowledges it, and the command is read no further while the log is full of what nobody has. A pipes client
+  that goes without a word leaves its session waiting 600 s for it to come back.
+- **The network** (`net.rs`, its own tokio runtime): one iroh endpoint, a QUIC connection to each host, announcements as
+  unidirectional streams, requests as bidirectional ones, routing through hops as datagrams.
+- **`delish`**: each command one request to its own `delishd`; an attached session's terminal, with the pane drawn over
+  it.
+- **`delish-gui`**: a client like the CLI with a window: hosts and their sessions listed, sessions joined in panes. See
+  [The GUI](#the-gui).
+
+## The wire
+
+One format everywhere: each message a u32 LE length and a postcard `Msg`, on the socket between a client and its
+`delishd` and on a QUIC stream between `delishd`s. The server speaks first (`Hello`, with the protocol and version) on a
+socket; on a QUIC stream the opener writes its request first, because a stream reaches the other end with its first
+bytes, and `Hello` comes back after.
+
+`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/10`), so `delishd`s on different
+protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11 is
+the layout store.
+
+## The graph
+
+How hosts are found, connected and routed is in the README ([The graph](../README.md#the-graph)). The design behind it:
+
+- **Two ways to find hosts, for two kinds of node.** mDNS finds hosts on the same network; an address on a `hosts` line
+  makes that host an anchor, so a node off the network (a laptop over a VPN) reaches one host and, through announcements
+  and routes, every other. An anchor is not a fallback: a node on the home network gives none.
+- **Announcements are signed** by their origin, so a hop cannot forge another host's sessions or neighbors.
+- **Routing** sends datagrams through at most 8 hops, cut into pieces where a hop's datagrams are smaller and put back
+  together only at the far end.
+- **Names are graph-wide claims.** A session's name is claimed across the graph; when a split graph heals, the older
+  session keeps the name and the other is renamed. Unnamed sessions get a dish name free across the graph. This is to
+  change: see [Where it is going](#where-it-is-going).
+
+## Sessions
+
+- **Input belongs to the program that asked.** What delish takes for itself (Shift+PageUp and PageDown, the wheel,
+  selecting) is decided in the hub, where the program's state is known, never in a client: a program that asked for the
+  mouse or the alternate screen gets the input. So delish nests inside delish, zellij, tmux or nvim at any depth. The
+  client only separates mouse reports from keys.
+- **The session's emulator answers the program.** What the program asks its terminal is answered by the session's own
+  screen and never passed to a client; what it tells its terminal (title, bell, clipboard, hyperlinks, cursor shape) is
+  passed to every client. A pty session's command gets `TERM=xterm-256color` and `COLORTERM=truecolor`, whatever the
+  client has.
+- **Selection, scrollback and copy are the hub's.** A client forwards SGR mouse reports; the hub selects, scrolls and
+  copies with OSC 52, which the client puts on its clipboard. Every client gets them without code of its own.
+- **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it.
+- **Prompt marks** come from delish's own hooks in the shells it starts (zsh through `ZDOTDIR`, pwsh after the profile;
+  nushell marks itself), never from the user's dotfiles, so a terminal's own shell integration is never doubled.
+- **Each session in a cgroup of its own** on Linux: started through `systemd-run --user --scope` under `delish.slice`
+  when the user's manager makes scopes, so systemd-oomd, which kills a whole cgroup, kills the one session that ran the
+  machine out of memory, not `delishd` and every other session. The scope's start confirms itself on fd 3 before execing
+  the command in place; a scope that does not start leaves the session in `delishd`'s cgroup, and is checked again
+  later. A program that cannot run is not wrapped, so it still fails at its start.
+- **A command is never killed once waited on**: its pid may be another process's.
+
+## Resume
+
+A client's stream to a session can be lost under it (a host asleep, a network change) while the session runs on. The
+client keeps the output offset it has and the input it sent; on a new stream it resumes under the same client id, from
+its output offset, and the session says how much input it has, so the client resends only the rest. Output is
+acknowledged as it arrives; on pipes, where output is never redrawn, what is not acknowledged is kept for a resend. The
+CLI and the GUI share this logic (`client::Incoming` and `client::Outgoing`). The user's view is in the README
+([Resume](../README.md#resume)).
+
+## Upgrades
+
+`delishd` keeps running across an upgrade of its binary: it notices the new one (the path it started from, asked every
+five minutes) and logs it once. A release restarts it only when `delishd` itself changed: `build.rs` hashes what it is
+built from into a build id (`msg::DAEMON`), leaving out the client's own sources, and `delish status` exits 0 for the
+same id. A module `delishd` starts to use must leave the client's list, which `tests/daemon_build.rs` enforces.
+
+On macOS each upgrade is a new binary path, so the Local Network prompt comes back after every one; dialed hosts come
+back without a restart once it is allowed.
+
+## Logs
+
+Logs are for finding out quickly why something went wrong, and never grow past two megabytes: a log past one megabyte
+starts again with the last one kept as `.log.1`. Lines are written whole, one write each, with control characters
+dropped so nothing a client names can forge a line.
+
+- `delishd.log` says who did what: each acting request with who asked (the process chain that ran `delish`), where it
+  was passed on to, what was opened, each client attaching, leaving or losing its stream, each session's end with its
+  exit code, link changes, whether sessions get scopes. What only reads is not logged. A program is named, never its
+  arguments.
+- `delish-gui.log` is the GUI's: each pane's join and why one failed, a lost stream and each new reason a try to pick it
+  up failed, how many tries and how much input was resent, leaving, each end, panics. Each line carries the window's
+  pid. Commands, typed input and copied text are never on it, only their sizes.
+- What a new feature changes (layouts included) is logged on the side that decides it.
+
+## The GUI
+
+- **Never waits on a host.** Every join runs on a background thread; each pane has a reading thread, which feeds the
+  window through a channel, and a writing thread, which the window queues to. A resumed stream is handed to the writing
+  thread, which sends the input the session lacks and the pane's current size before anything newer, so order holds and
+  a resize during a reconnect is not lost.
+- **A pane is a client** with its own id; leaving a pane leaves its session running.
+- **Keys:** typed text goes through the system's input method (gpui's input handler), so an IME composes it at the
+  cursor and what it commits is sent; other keys are sent as a kitty keyboard terminal sends them, for the hub to fit to
+  each program. On macOS keys with Cmd are the app's.
+- **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
+  the hub's, the pane's grid only mirrors it.
+- **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.
+  Tauri with xterm.js (WebKitGTK slow on Linux) and libghostty-vt (young bindings) were the alternatives. Crates to
+  publish once the seams show: the wire messages, the client's session logic, the gpui terminal view (MIT; Zed's is
+  GPL).
+- **Release** (decided 2026-12-16): `delish-gui` ships in delish's own release archive, one version for all three
+  binaries. Not yet released.
+
+## Limits
+
+- Windows code is checked by CI only: `ring` compiles C, which cannot target Windows from Linux without Microsoft's SDK.
+- macOS has no per-process-tree memory cap and no cgroups: sessions there share `delishd`'s fate.
+- A `delishd` killed outright says nothing; its clients wait to resume.
+- The terminal a CLI client runs in must have the kitty keyboard protocol.
+
+## Dropped
+
+- **Tabs in the TUI client** (built, dropped 2026-12-16): it put delish in zellij's and tmux's category, and terminals'
+  keys and splits fought it. Layout moved to the GUI.
+- **Notifications for sessions nobody is attached to**: nobody attached means nobody watching; notifications reach
+  attached clients only.
+- **Size reports in the input stream (mode 2048)**: Windows Terminal lacks it, and delish gets size changes another way.
+- **Shell marks from dotfiles**: they doubled the marks terminals inject themselves; delish's own hooks replaced them.
+- **Separate open/attach/detach verbs**: one set, join, leave and close, in the CLI and the pane alike.
+
+## Where it is going
+
+### Layouts kept by delishd (protocol 11, decided 2026-12-16)
+
+- A layout is like a session: it lives on one host's `delishd`, its owner, chosen as a session's host is, and apps join
+  it from anywhere. Ids are unique; a name is a label unique on its host only, so `work@stone` and `work@metal` are two
+  layouts. The owner applies edits in order and pushes them to every app joined: owned, not synced, so no tree merging.
+  With its host out of reach, apps keep their last copy and its sessions keep working (they are on their own hosts);
+  edits are refused until it is back. A layout can move to another host, as a rename.
+- Fork: a copy of a layout, or part of one, under a new id and owner, following the original no more. Its leaves are the
+  same sessions, not copies.
+- Every node is named (a split group, a tab group, a pane), and a path joins part of the tree: `join work/left@stone`.
+  An app sees changes inside what it joined only.
+- The same verbs: join, leave, close. Nothing closes by default: closing the app's window leaves, and the layout stays.
+  Closing a node does not end its sessions; a session's end takes its node out of every layout.
+- Session streams never go through the layout's host: the owner carries only the tree.
+- `list` gains a `layouts` column for sessions and a table of layouts; the CLI can list, remove and rename layouts, and
+  making and changing them is the app's.
+- From the start: leaves hold a session's sid and host key, the name only for show; a node goes only when the session's
+  host says it ended, never because the owner cannot see it; a pane hidden in the app tells the hub, which stops its
+  frames until it is shown; announcements carry layout names and owners only, and an app asks for a tree when it joins.
+- Later, if far hosts feel slow: apply edits at once and correct, rather than waiting a round trip to the owner.
+
+### Sessions by id, names per host (after layouts)
+
+A session's name unique on its host only, as a layout's: the graph-wide claims and the renames after a split heals go. A
+bare `join gumbo` that finds two lists them to choose by host. A name left out is still a dish free across the graph.
+
+### Not started
+
+- Theme change reports (mode 2031), so programs follow the desktop's light or dark theme.
+- Images (kitty graphics, sixel) through the session's screen: large, and wants a real use first.
