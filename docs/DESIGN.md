@@ -161,8 +161,7 @@ dropped so nothing a client names can forge a line.
   publish once the seams show: the wire messages, the client's session logic, the gpui terminal view (MIT; Zed's is
   GPL).
 - **Release** (decided 2026-12-16): `delish-gui` ships in delish's own release archive, one version for all three
-  binaries, built and tested on each OS's runner; on Linux for glibc, as gpui needs the system's libraries, while
-  `delish` and `delishd` stay musl.
+  binaries. Not yet released.
 
 ## Limits
 

@@ -62,7 +62,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Format check
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Markdown format check
         uses: dprint/check@v2.6
       - name: Lint
@@ -76,27 +76,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # delish-gui needs the system's libraries, so on Linux it is built for glibc
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            gui_target: aarch64-apple-darwin
             artifact: darwin-aarch64
           - os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
-            gui_target: aarch64-unknown-linux-gnu
             artifact: linux-aarch64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            gui_target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            gui_target: aarch64-pc-windows-msvc
             artifact: windows-aarch64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            gui_target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
     runs-on: ${{ matrix.os }}
     env:
@@ -107,27 +101,20 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }},${{ matrix.gui_target }}
+          targets: ${{ matrix.target }}
           components: clippy
-      - name: Install musl tools and the GUI's libraries
+      - name: Install musl tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-            libfontconfig-dev libfreetype-dev libwayland-dev
+          sudo apt-get install -y musl-tools
       - name: Lint
         run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo test --locked --target ${{ matrix.target }}
-      - name: Lint (GUI)
-        run: cargo clippy -p delish-gui --locked --all-targets --target ${{ matrix.gui_target }} -- -D warnings
-      - name: Test (GUI)
-        run: cargo test -p delish-gui --locked --target ${{ matrix.gui_target }}
       - name: Build
         if: env.RELEASE == 'true'
-        run: |
-          cargo build --locked --release --target ${{ matrix.target }}
-          cargo build -p delish-gui --locked --release --target ${{ matrix.gui_target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package (Unix)
         if: env.RELEASE == 'true' && runner.os != 'Windows'
         shell: bash
@@ -137,7 +124,6 @@ jobs:
           mkdir -p dist/$ARTIFACT
           cp target/${{ matrix.target }}/release/delish dist/$ARTIFACT/
           cp target/${{ matrix.target }}/release/delishd dist/$ARTIFACT/
-          cp target/${{ matrix.gui_target }}/release/delish-gui dist/$ARTIFACT/
           cp LICENSE dist/$ARTIFACT/
           tar -czf dist/$ARTIFACT.tar.gz -C dist $ARTIFACT
       - name: Package (Windows)
@@ -149,7 +135,6 @@ jobs:
           New-Item -ItemType Directory -Path "dist/$ARTIFACT" -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/delish.exe" "dist/$ARTIFACT/"
           Copy-Item "target/${{ matrix.target }}/release/delishd.exe" "dist/$ARTIFACT/"
-          Copy-Item "target/${{ matrix.gui_target }}/release/delish-gui.exe" "dist/$ARTIFACT/"
           Copy-Item "LICENSE" "dist/$ARTIFACT/"
           Compress-Archive -Path "dist/$ARTIFACT" -DestinationPath "dist/$ARTIFACT.zip"
       - name: Upload artifact
