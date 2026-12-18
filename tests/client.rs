@@ -476,6 +476,7 @@ fn list_prints_the_table_and_json_prints_an_array() {
                 unreachable,
                 here: "stone".into(),
                 names: vec![],
+                layouts: vec![],
             };
             msg::write(c, &m).unwrap();
         })
@@ -495,7 +496,7 @@ fn list_prints_the_table_and_json_prints_an_array() {
     let json = text(&out.stdout);
     assert!(json.starts_with("[{\"name\":\"ramen\",\"host\":"), "{json}");
     assert!(
-        json.ends_with("\"clients\":1,\"pipes\":false}]\n"),
+        json.ends_with("\"clients\":1,\"pipes\":false,\"layouts\":[]}]\n"),
         "{json}"
     );
     assert_eq!(

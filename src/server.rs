@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::directory::{Announcement, Directory, Effect};
 use crate::hub::{Hub, Shared};
 use crate::keys;
+use crate::layouts::{Known, Layouts};
 use crate::msg::{self, Entry, Key, Msg, Resume, Size, Spawn};
 use crate::net::{Net, Policy, Stream};
 use crate::sock;
@@ -199,6 +200,7 @@ pub struct Server {
     secret: SecretKey,
     hub: Arc<Hub>,
     dir: Mutex<Directory>,
+    layouts: Layouts,
     /// the latest signed announcement from each host, this one's included, with its seq
     signed: Mutex<HashMap<Key, (u64, Vec<u8>)>>,
     /// claims of this host's that another host won
@@ -217,9 +219,11 @@ pub fn serve() -> io::Result<()> {
     let secret = keys::mine()?;
     let me = *secret.public().as_bytes();
     let hub = Hub::new(me);
+    let name = keys::name().unwrap_or_else(this_name);
     let server = Arc::new(Server {
         me,
-        name: keys::name().unwrap_or_else(this_name),
+        layouts: Layouts::new(me, name.clone()),
+        name,
         secret: secret.clone(),
         hub: hub.clone(),
         dir: Mutex::new(Directory::new(me).starting_at(unix_millis())),
@@ -392,6 +396,10 @@ impl Server {
             | Msg::Detach { .. }
             | Msg::Rename { .. }
             | Msg::CloseEvery { .. }
+            | Msg::LayoutJoin { .. }
+            | Msg::LayoutNew { .. }
+            | Msg::LayoutClose { .. }
+            | Msg::LayoutRename { .. }
                 if !self.trusted(who) =>
             {
                 refuse(
@@ -441,7 +449,31 @@ impl Server {
                 exclusive,
                 resume,
                 client,
+                sid,
             } => {
+                if let Some((sid, key)) = sid {
+                    if let Who::Local = who
+                        && key != self.me
+                    {
+                        let m = Msg::Attach {
+                            name,
+                            host: None,
+                            size,
+                            create: None,
+                            exclusive,
+                            resume: None,
+                            client,
+                            sid: Some((sid, key)),
+                        };
+                        return self.pass_on(key, m, false, r, w);
+                    }
+                    return match self.hub.by_sid(&sid) {
+                        Some(shared) => {
+                            self.attached(who, &from, shared, client, size, None, exclusive, r, w)
+                        }
+                        None => refuse(&mut w, format!("{name} is no longer on {}", self.name)),
+                    };
+                }
                 if let (Who::Local, Some(back)) = (who, resume)
                     && back.host != self.me
                 {
@@ -453,6 +485,7 @@ impl Server {
                         exclusive,
                         resume,
                         client,
+                        sid: None,
                     };
                     return self.pass_on(back.host, m, true, r, w);
                 }
@@ -467,6 +500,7 @@ impl Server {
                                 exclusive,
                                 resume,
                                 client,
+                                sid: None,
                             };
                             return self.pass_on(e.host, m, false, r, w);
                         }
@@ -565,6 +599,7 @@ impl Server {
                         unreachable,
                         here: self.name.clone(),
                         names,
+                        layouts: self.layout_entries(),
                     },
                 )
             }
@@ -611,6 +646,64 @@ impl Server {
                     Err(e) => Msg::Error(e),
                 };
                 msg::write(&mut w, &answer)
+            }
+            Msg::LayoutJoin { name, host, path } => {
+                let owner = match who {
+                    Who::Local => match self.layout_host(&name, host.as_deref()) {
+                        Ok(k) => k,
+                        Err(e) => return refuse(&mut w, e),
+                    },
+                    Who::Remote(_) => self.me,
+                };
+                if owner != self.me {
+                    let m = Msg::LayoutJoin {
+                        name,
+                        host: None,
+                        path,
+                    };
+                    return self.pass_on(owner, m, false, r, w);
+                }
+                match self.layouts.by_name(&name) {
+                    Some(lid) => self.serve_layout(lid, &path, &from, r, w),
+                    None => refuse(
+                        &mut w,
+                        format!("no layout is named {name} on {}", self.name),
+                    ),
+                }
+            }
+            Msg::LayoutNew { name, host, root } => {
+                let owner = match who {
+                    Who::Local => match self.host_key(host.as_deref()) {
+                        Ok(k) => k,
+                        Err(e) => return refuse(&mut w, e),
+                    },
+                    Who::Remote(_) => self.me,
+                };
+                if owner != self.me {
+                    let m = Msg::LayoutNew {
+                        name,
+                        host: None,
+                        root,
+                    };
+                    return self.pass_on(owner, m, false, r, w);
+                }
+                let name = name.unwrap_or_else(|| self.layout_dish());
+                match self.layouts.create(rand_sid(), &name, root, unix_secs()) {
+                    Ok((lid, name)) => {
+                        log(&format!("layout {name} made for {from}"));
+                        self.announce_soon();
+                        self.serve_layout(lid, &[], &from, r, w)
+                    }
+                    Err(e) => refuse(&mut w, e),
+                }
+            }
+            Msg::LayoutClose { name, host } => {
+                let done = self.layout_change(who, &name, host.as_deref(), None);
+                msg::write(&mut w, &done)
+            }
+            Msg::LayoutRename { name, host, to } => {
+                let done = self.layout_change(who, &name, host.as_deref(), Some(to));
+                msg::write(&mut w, &done)
             }
             other => refuse(
                 &mut w,
@@ -760,6 +853,7 @@ impl Server {
                 Ok(Some(Msg::Eof)) => control.eof(),
                 Ok(Some(Msg::OutputAck { output })) => control.ack(output),
                 Ok(Some(Msg::Mouse { data })) => control.mouse(&data),
+                Ok(Some(Msg::Hidden(hidden))) => control.hide(hidden),
                 Ok(Some(Msg::DetachMe)) => {
                     log(&format!("{}: {from} detached", shared.name()));
                     leave.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1115,6 +1209,173 @@ impl Server {
         Msg::Routed { hops }
     }
 
+    /// every layout in the graph, this host's as they are now
+    fn layout_entries(&self) -> Vec<msg::LayoutEntry> {
+        let mut all = self.dir.lock().unwrap().layouts();
+        all.retain(|l| l.host != self.me);
+        all.extend(self.layouts.entries());
+        all.sort_by(|a, b| (&a.name, a.host).cmp(&(&b.name, b.host)));
+        all
+    }
+
+    /// the host that owns the layout `name`: the one named, or the only one with it
+    fn layout_host(&self, name: &str, host: Option<&str>) -> Result<Key, String> {
+        if host.is_some() {
+            return self.host_key(host);
+        }
+        let mut found: Vec<Key> = self
+            .layout_entries()
+            .into_iter()
+            .filter(|l| l.name == name)
+            .map(|l| l.host)
+            .collect();
+        found.dedup();
+        match found.as_slice() {
+            [] => Err(format!(
+                "no layout is named {name} (delish list shows them)"
+            )),
+            [one] => Ok(*one),
+            many => Err(format!(
+                "{name} is a layout on {}: say which, as {name}@<host>",
+                many.iter()
+                    .map(|k| self.name_of(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// a dish's name no layout here has
+    fn layout_dish(&self) -> String {
+        let taken = self.layouts.names();
+        let start = (rand_seed() % crate::names::DISHES.len() as u64) as usize;
+        crate::names::DISHES
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(crate::names::DISHES.len())
+            .find(|d| !taken.iter().any(|t| t == *d))
+            .unwrap_or(&crate::names::DISHES[start])
+            .to_string()
+    }
+
+    /// a layout closed (or renamed `to`), here or on its host
+    fn layout_change(&self, who: Who, name: &str, host: Option<&str>, to: Option<String>) -> Msg {
+        let owner = match who {
+            Who::Local => match self.layout_host(name, host) {
+                Ok(k) => k,
+                Err(e) => return Msg::Error(e),
+            },
+            Who::Remote(_) => self.me,
+        };
+        if owner != self.me {
+            let m = match to {
+                Some(to) => Msg::LayoutRename {
+                    name: name.to_string(),
+                    host: None,
+                    to,
+                },
+                None => Msg::LayoutClose {
+                    name: name.to_string(),
+                    host: None,
+                },
+            };
+            return self.ask(&owner, m).unwrap_or_else(Msg::Error);
+        }
+        let by = self.by(who);
+        let done = match &to {
+            Some(to) => self
+                .layouts
+                .rename(name, to)
+                .map(|()| format!("layout {name} is now {to}")),
+            None => self
+                .layouts
+                .close(name, &by)
+                .map(|()| format!("closed layout {name}")),
+        };
+        match done {
+            Ok(line) => {
+                log(&format!("{line}, for {by}"));
+                self.announce_soon();
+                Msg::Done {
+                    lines: vec![line],
+                    ok: true,
+                }
+            }
+            Err(e) => Msg::Error(e),
+        }
+    }
+
+    /// an app joined to a layout here: its view now and on every change, its edits applied, until either ends it
+    fn serve_layout<R: Read + Send + 'static, W: Write + Send + 'static>(
+        &self,
+        lid: crate::layout::Lid,
+        path: &[String],
+        from: &str,
+        mut r: R,
+        mut w: W,
+    ) -> io::Result<()> {
+        let joined = match self.layouts.join(&lid, path) {
+            Ok(j) => j,
+            Err(e) => return msg::write(&mut w, &Msg::Error(e)),
+        };
+        msg::write(&mut w, &joined.first)?;
+        self.announce_soon();
+        let rx = joined.rx;
+        let writer = thread::spawn(move || {
+            for m in rx {
+                let end = matches!(m, Msg::Closed { .. });
+                if msg::write(&mut w, &m).is_err() || end {
+                    break;
+                }
+            }
+        });
+        while let Ok(Some(m)) = msg::read(&mut r) {
+            match m {
+                Msg::LayoutEdit(e) => {
+                    self.layouts.edit(&lid, joined.app, e);
+                    self.announce_soon();
+                }
+                Msg::DetachMe => break,
+                other => {
+                    let kind = format!("{other:?}");
+                    let kind = kind.split([' ', '(', '{']).next().unwrap_or_default();
+                    log(&format!("{from} sent a layout {kind}: not taken"));
+                }
+            }
+        }
+        self.layouts.leave(&lid, joined.app, unix_secs());
+        self.announce_soon();
+        let _ = writer.join();
+        Ok(())
+    }
+
+    /// panes taken out of this host's layouts whose sessions ended, as their hosts say
+    fn prune_layouts(&self) {
+        let gone = {
+            let dir = self.dir.lock().unwrap();
+            self.layouts.prune(|sid, host| {
+                if host == &self.me {
+                    return match self.hub.by_sid(sid) {
+                        Some(_) => Known::There,
+                        None => Known::Ended,
+                    };
+                }
+                match dir.sessions_of(host) {
+                    Some(listed) if listed.iter().any(|e| &e.sid == sid) => Known::There,
+                    Some(_) => Known::Ended,
+                    None => Known::Unknown,
+                }
+            })
+        };
+        if gone > 0 {
+            log(&format!(
+                "{gone} pane(s) of ended sessions taken out of layouts"
+            ));
+            self.announce_soon();
+        }
+    }
+
     fn announce_soon(&self) {
         *self.wake.0.lock().unwrap() = true;
         self.wake.1.notify_one();
@@ -1125,12 +1386,14 @@ impl Server {
         // one at a time, from numbering to sending: one numbered later is never kept or sent before an earlier one
         let _one = self.announcing.lock().unwrap();
         let neighbors = self.net.get().map(|n| n.neighbors()).unwrap_or_default();
-        let (a, effects) =
-            self.dir
-                .lock()
-                .unwrap()
-                .mine(self.hub.entries(), neighbors, Instant::now());
+        let layouts = self.layouts.entries();
+        let (a, effects) = {
+            let mut dir = self.dir.lock().unwrap();
+            dir.set_layouts(layouts);
+            dir.mine(self.hub.entries(), neighbors, Instant::now())
+        };
         self.effects(effects);
+        self.prune_layouts();
         let body = postcard::to_allocvec(&a).expect("an announcement serializes");
         let sig = self.secret.sign(&body).to_bytes().to_vec();
         let bytes = postcard::to_allocvec(&Signed { body, sig }).expect("serializes");
@@ -1329,6 +1592,7 @@ impl Policy for Server {
         if let Some(net) = self.net.get() {
             net.flood(&bytes, Some(&from));
         }
+        self.prune_layouts();
         self.reroute();
     }
 
@@ -1494,6 +1758,7 @@ mod tests {
             exclusive: true,
             resume: None,
             client: [0; 16],
+            sid: None,
         };
         assert_eq!(
             super::summary(&attach).as_deref(),

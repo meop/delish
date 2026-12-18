@@ -9,7 +9,9 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 10;
+use crate::layout::{Edit, Lid, Node};
+
+pub const PROTOCOL: u32 = 11;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// what delishd is built from, by build.rs: two releases with the same one have the same delishd
 pub const DAEMON: &str = env!("DELISH_DAEMON");
@@ -30,7 +32,7 @@ pub fn daemon(version: &str) -> &str {
 }
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/10";
+pub const ALPN: &[u8] = b"delish/11";
 
 const MAX_MESSAGE: u32 = 16 << 20;
 
@@ -85,6 +87,22 @@ pub struct Entry {
     pub pipes: bool,
 }
 
+/// a layout as the directory lists it
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutEntry {
+    pub lid: Lid,
+    pub name: String,
+    /// its owner
+    pub host: Key,
+    /// the apps joined to it
+    pub apps: u32,
+    pub tabs: u32,
+    /// its panes' sessions, in order, one for each pane
+    pub sids: Vec<Sid>,
+    /// unix seconds, when an app last left it or it was made
+    pub used: u64,
+}
+
 /// where a client that lost its stream picks its session up again
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resume {
@@ -122,6 +140,8 @@ pub enum Msg {
         exclusive: bool,
         resume: Option<Resume>,
         client: Cid,
+        /// the session by its sid on its host, as a layout's pane holds it, in place of its name
+        sid: Option<(Sid, Key)>,
     },
     List,
     Close {
@@ -148,6 +168,30 @@ pub enum Msg {
     Ping {
         host: String,
     },
+    /// the layout `name` (on `host` when given), or the part of it `path` names, joined: its tree now and on every
+    /// change, until either side ends it
+    LayoutJoin {
+        name: String,
+        host: Option<String>,
+        path: Vec<String>,
+    },
+    /// a new layout named `name` (a dish's when none) on `host` (this machine when none), holding `root` (a fork's)
+    /// or nothing, joined
+    LayoutNew {
+        name: Option<String>,
+        host: Option<String>,
+        root: Option<Node>,
+    },
+    LayoutClose {
+        name: String,
+        host: Option<String>,
+    },
+    /// the layout `name` (on `host` when given) called `to`, unique on its host
+    LayoutRename {
+        name: String,
+        host: Option<String>,
+        to: String,
+    },
 
     // answers to requests
     Error(String),
@@ -158,6 +202,7 @@ pub enum Msg {
         here: String,
         /// each entry's host, by key, as the answering host names it
         names: Vec<(Key, String)>,
+        layouts: Vec<LayoutEntry>,
     },
     /// what a close or detach did, one line each, and whether everything named was found
     Done {
@@ -205,10 +250,31 @@ pub enum Msg {
     Renamed {
         name: String,
     },
+    /// output came while the client's pane was hidden: once, until it is hidden again
+    Activity,
     /// the client's own `delishd` lost the stream to the session's host: resume
     Lost {
         why: String,
     },
+
+    // a layout, owner to app
+    /// the layout joined, or the part of it, as it is now: the first answer to a join, and every change after
+    Layout {
+        lid: Lid,
+        name: String,
+        host: String,
+        key: Key,
+        /// how many changes it has had
+        version: u64,
+        root: Option<Node>,
+    },
+    /// an edit of this app's that could not be made, and why
+    Unedited {
+        why: String,
+    },
+
+    // a layout, app to owner
+    LayoutEdit(Edit),
 
     // a session, client to server
     Input {
@@ -220,6 +286,8 @@ pub enum Msg {
     OutputAck {
         output: u64,
     },
+    /// the client's pane hidden (a tab not shown) or shown again
+    Hidden(bool),
     /// mouse events from this client's terminal, as it reports them (SGR)
     Mouse {
         data: Vec<u8>,

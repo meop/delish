@@ -31,7 +31,7 @@ restarted. A release that changes only the client leaves `delishd` as it was, an
 stays the same across such releases. `delish --version` prints the client's.
 
 A client and its server speak a numbered protocol, and the server says its own and its version first: a pair that do not
-match stops at once and says which side to update, rather than misreading each other. This version is protocol 10.
+match stops at once and says which side to update, rather than misreading each other. This version is protocol 11.
 
 ## Commands
 
@@ -41,12 +41,16 @@ delish join [name][@host]                # a name is joined wherever it is, else
        -- <command...>                   #   a new session running it, by the login shell; a name in use refused
        -s, --solo                        #   detach every other client first, so the size is this one's
 delish <host> [command...]               # `join @host -- [command...]`, as ssh reads
-delish list [@host...] [--json]          # every session: name, host, command, cwd, age, clients
+delish list [sessions|layouts] [@host...] [--json]
+                                         # every session (name, host, command, cwd, age, clients, layouts)
+                                         #   and every layout (host, apps joined, tab groups, panes, sessions)
 delish leave name...                     # every client leaves it; it keeps running
 delish rename name[@host] new-name       # a new name, refused when a session on any host has it
+delish rename --layout name[@host] new   # a layout's, unique on its host
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
+delish close --layout name[@host]...     # a layout gone; its sessions keep running
 
 delish run [--] <cmd> [args...]          # this machine, argv as given, no shell
 delish status | --version

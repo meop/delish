@@ -11,6 +11,8 @@ pub mod hub;
 pub mod keyboard;
 pub mod keys;
 pub mod lan;
+pub mod layout;
+pub mod layouts;
 pub mod manage;
 pub mod menu;
 pub mod msg;

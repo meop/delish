@@ -202,6 +202,9 @@ struct ClientState {
     pointer: crate::draw::Pointer,
     /// its own id, which its input is counted under
     cid: Cid,
+    /// it is not shown: it gets no frames, only word of the first output since it was hidden
+    hidden: bool,
+    stirred: bool,
 }
 
 struct State {
@@ -493,6 +496,8 @@ impl Shared {
             dirty: false,
             pointer: crate::draw::Pointer::default(),
             cid,
+            hidden: false,
+            stirred: false,
         });
         let title = s.screen.as_ref().and_then(|screen| screen.title());
         let progress = s.screen.as_ref().and_then(|screen| screen.progress());
@@ -877,6 +882,17 @@ impl Shared {
         }
     }
 
+    fn hide(&self, id: u64, hidden: bool) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(c) = s.clients.iter_mut().find(|c| c.id == id) {
+            if c.hidden && !hidden {
+                c.redraw = true;
+            }
+            (c.hidden, c.stirred) = (hidden, false);
+            self.cv.notify_all();
+        }
+    }
+
     /// a client's view `lines` further back into the scrollback (fewer, toward the live screen, when negative)
     fn scroll(&self, id: u64, lines: i32) {
         let mut s = self.state.lock().unwrap();
@@ -1032,6 +1048,11 @@ impl Waker {
         self.shared.set_size(self.id, size);
     }
 
+    /// the client's pane hidden or shown again: hidden, it gets no frames; shown, it is drawn whole
+    pub fn hide(&self, hidden: bool) {
+        self.shared.hide(self.id, hidden);
+    }
+
     pub fn eof(&self) {
         if let Some(session) = self.shared.session.get() {
             session.eof();
@@ -1098,6 +1119,21 @@ impl Client {
                     &mut clients[i],
                     *end,
                 );
+                if c.hidden {
+                    if settled {
+                        let code = exit.unwrap_or(255);
+                        return Some(self.finish(s, Msg::Exit { code }));
+                    }
+                    if c.next < end {
+                        c.next = end;
+                        if !c.stirred {
+                            c.stirred = true;
+                            return Some(Msg::Activity);
+                        }
+                    }
+                    s = sh.cv.wait(s).unwrap();
+                    continue;
+                }
                 if c.frame.is_some() && c.next >= end && !c.dirty && !c.redraw {
                     if settled {
                         let code = exit.unwrap_or(255);
@@ -1175,6 +1211,10 @@ impl Client {
         if let Some(session) = self.shared.session.get() {
             session.eof();
         }
+    }
+
+    pub fn hide(&self, hidden: bool) {
+        self.shared.hide(self.id, hidden);
     }
 
     /// the client has this much output; a session on pipes may drop it from its log, and run on
@@ -2121,6 +2161,32 @@ mod tests {
         assert!(
             matches!(&m, Some(Msg::Redraw { data, .. }) if data.starts_with(b"\x1b[m\x1b[H\x1b[2J")),
             "{m:?}"
+        );
+        s.close("test");
+    }
+
+    #[test]
+    fn a_hidden_client_hears_of_output_once_and_is_drawn_whole_when_shown() {
+        let h = hub();
+        let s = h
+            .open(
+                "a".into(),
+                gated("printf hello; read x; printf there; read y"),
+            )
+            .unwrap();
+        let mut a = attach(&s);
+        ready(&mut a);
+        a.hide(true);
+        a.input(0, b"\n");
+        assert_eq!(a.next(), Some(Msg::Activity));
+        a.input(1, b"\n");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        a.hide(false);
+        let m = a.next();
+        assert!(
+            matches!(&m, Some(Msg::Redraw { data, .. })
+                if data.starts_with(b"\x1b[m\x1b[H\x1b[2J") && data.windows(5).any(|w| w == b"there")),
+            "word once, then the screen whole with what came meanwhile: {m:?}"
         );
         s.close("test");
     }

@@ -59,9 +59,9 @@ One format everywhere: each message a u32 LE length and a postcard `Msg`, on the
 socket; on a QUIC stream the opener writes its request first, because a stream reaches the other end with its first
 bytes, and `Hello` comes back after.
 
-`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/10`), so `delishd`s on different
-protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11 is
-the layout store.
+`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/11`), so `delishd`s on different
+protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11
+brought the layout store, attaching a session by its sid, and hidden panes.
 
 ## The graph
 
@@ -173,28 +173,41 @@ dropped so nothing a client names can forge a line.
 - **Shell marks from dotfiles**: they doubled the marks terminals inject themselves; delish's own hooks replaced them.
 - **Separate open/attach/detach verbs**: one set, join, leave and close, in the CLI and the pane alike.
 
+## Layouts
+
+A layout is the GUI's panes and tabs: a tree of splits (across or down, each part a share of 1000), tab groups and
+panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in protocol 11.
+
+- **Owned, not synced.** A layout lives on one host's `delishd`, its owner, chosen as a session's host is, and apps join
+  it from anywhere (`LayoutJoin`, passed on to the owner as a session's attach is). The owner applies each app's
+  `LayoutEdit` in the order it comes and sends the tree to every app joined (`layouts.rs`), so there is no tree merging.
+  An edit about a node that is gone does nothing, and only its app hears why (`Unedited`).
+- **Names.** Ids are random and never change; a name is a label unique on its host only, so `work@stone` and
+  `work@metal` are two layouts, and a name taken gets `-2`. Every node is named, unique among its siblings: a pane takes
+  its session's name, and a group made by a split takes the name of the node it split, so a path to it still reaches
+  both. A path joins part of the tree (`LayoutJoin`'s `path`); that app sees that part only, and is let go when it is
+  taken out.
+- **Leaves hold a session's sid and host key**, the name for show only, so a renamed session keeps its panes. An app
+  attaches a pane by sid (`Attach`'s `sid`), routed to the session's host: session streams never go through the layout's
+  owner, which carries only the tree.
+- **A pane goes only when its session's host says the session ended**: its own hub for its own sessions, another host's
+  announcement for the rest, and only after that host has once listed the session, since one just opened may not be
+  listed yet. A host out of reach says nothing, so its panes stay.
+- **Nothing closes by default.** An app leaving leaves the layout as it is, for anyone to join. `close --layout` removes
+  it and tells every app joined; its sessions keep running, as closing a pane does.
+- **A fork** is a new layout seeded with a copy of another's nodes (`LayoutNew`'s `root`), ids made anew, following the
+  original no more. A move to another host is a fork and a close.
+- **Hidden panes.** A pane in a tab not shown says so (`Hidden`); its hub sends it no frames, only one `Activity` on the
+  first output since, and draws it whole when it is shown again.
+- **Listed** in announcements (name, owner, apps joined, tab groups, the panes' sids), so `delish list` shows each
+  session's layouts and a table of layouts on every host. Layouts live in `delishd`'s memory, as sessions do: a stopped
+  `delishd` takes its layouts with it.
+
 ## Where it is going
 
-### Layouts kept by delishd (protocol 11, decided 2026-12-16)
+### Layouts, later
 
-- A layout is like a session: it lives on one host's `delishd`, its owner, chosen as a session's host is, and apps join
-  it from anywhere. Ids are unique; a name is a label unique on its host only, so `work@stone` and `work@metal` are two
-  layouts. The owner applies edits in order and pushes them to every app joined: owned, not synced, so no tree merging.
-  With its host out of reach, apps keep their last copy and its sessions keep working (they are on their own hosts);
-  edits are refused until it is back. A layout can move to another host, as a rename.
-- Fork: a copy of a layout, or part of one, under a new id and owner, following the original no more. Its leaves are the
-  same sessions, not copies.
-- Every node is named (a split group, a tab group, a pane), and a path joins part of the tree: `join work/left@stone`.
-  An app sees changes inside what it joined only.
-- The same verbs: join, leave, close. Nothing closes by default: closing the app's window leaves, and the layout stays.
-  Closing a node does not end its sessions; a session's end takes its node out of every layout.
-- Session streams never go through the layout's host: the owner carries only the tree.
-- `list` gains a `layouts` column for sessions and a table of layouts; the CLI can list, remove and rename layouts, and
-  making and changing them is the app's.
-- From the start: leaves hold a session's sid and host key, the name only for show; a node goes only when the session's
-  host says it ended, never because the owner cannot see it; a pane hidden in the app tells the hub, which stops its
-  frames until it is shown; announcements carry layout names and owners only, and an app asks for a tree when it joins.
-- Later, if far hosts feel slow: apply edits at once and correct, rather than waiting a round trip to the owner.
+- If far hosts feel slow: apply edits at once and correct, rather than waiting a round trip to the owner.
 
 ### Sessions by id, names per host (after layouts)
 

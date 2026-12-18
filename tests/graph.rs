@@ -851,3 +851,136 @@ fn hosts_known_only_through_another_go_direct_and_again_after_either_is_killed_a
         );
     }
 }
+
+/// an app's connection to a host's delishd, speaking to it as the GUI does
+struct App(std::os::unix::net::UnixStream);
+
+impl App {
+    fn on(g: &Graph, n: &str, first: &delish::msg::Msg) -> App {
+        let s = std::os::unix::net::UnixStream::connect(g.home(n).join("s.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut app = App(s);
+        delish::msg::check_hello(app.next()).unwrap();
+        app.send(first);
+        app
+    }
+
+    fn send(&mut self, m: &delish::msg::Msg) {
+        delish::msg::write(&mut self.0, m).unwrap();
+    }
+
+    fn next(&mut self) -> Option<delish::msg::Msg> {
+        delish::msg::read(&mut self.0).unwrap()
+    }
+
+    /// the panes' labels of the next message, a view
+    fn view(&mut self) -> Vec<String> {
+        match self.next() {
+            Some(delish::msg::Msg::Layout { root, .. }) => root.map_or_else(Vec::new, |r| {
+                r.leaves().iter().map(|(_, l)| l.label.clone()).collect()
+            }),
+            other => panic!("not a layout: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_layout_lives_on_its_host_is_joined_from_anywhere_and_loses_a_pane_when_its_session_ends() {
+    use delish::layout::{Edit, Leaf};
+    use delish::msg::Msg;
+    let g = Graph::new("layouts", &["a", "b"]);
+    g.trust_both("a", "b");
+    let home = g.home("a");
+    let _gumbo = Kill(
+        Command::new(bin("delish"))
+            .args(["join", "gumbo@b", "--", "sleep 60"])
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut gumbo = None;
+    until("gumbo listed on a", 15, || {
+        let mut ask = App::on(&g, "a", &Msg::List);
+        if let Some(Msg::Sessions { entries, .. }) = ask.next() {
+            gumbo = entries.into_iter().find(|e| e.name == "gumbo");
+        }
+        gumbo.is_some()
+    });
+    let gumbo = gumbo.unwrap();
+
+    let mut from_a = App::on(
+        &g,
+        "a",
+        &Msg::LayoutNew {
+            name: Some("work".into()),
+            host: Some("b".into()),
+            root: None,
+        },
+    );
+    match from_a.next() {
+        Some(Msg::Layout {
+            name, host, root, ..
+        }) => assert_eq!((name.as_str(), host.as_str(), root), ("work", "b", None)),
+        other => panic!("{other:?}"),
+    }
+    from_a.send(&Msg::LayoutEdit(Edit::Split {
+        at: None,
+        across: true,
+        after: true,
+        leaf: Leaf {
+            sid: gumbo.sid,
+            host: gumbo.host,
+            label: "gumbo".into(),
+        },
+    }));
+    assert_eq!(from_a.view(), ["gumbo"]);
+    from_a.send(&Msg::LayoutEdit(Edit::Remove { node: 999 }));
+    assert!(
+        matches!(from_a.next(), Some(Msg::Unedited { .. })),
+        "an edit about no node is refused to its app"
+    );
+
+    let mut from_b = App::on(
+        &g,
+        "b",
+        &Msg::LayoutJoin {
+            name: "work".into(),
+            host: None,
+            path: vec![],
+        },
+    );
+    assert_eq!(from_b.view(), ["gumbo"]);
+    until("the layout and its session listed on a", 15, || {
+        let l = g.list("a");
+        l.lines()
+            .any(|l| l.starts_with("gumbo") && l.ends_with("work@b"))
+            && l.lines()
+                .any(|l| l.starts_with("work ") && l.contains(" b "))
+    });
+    let renamed = g.delish("a", &["rename", "--layout", "work", "home"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    assert_eq!(from_a.view(), ["gumbo"], "a rename is a change too");
+    assert_eq!(from_b.view(), ["gumbo"]);
+
+    let closed = g.delish("a", &["close", "gumbo"]);
+    assert!(closed.status.success(), "{}", text(&closed));
+    assert_eq!(
+        from_a.view(),
+        Vec::<String>::new(),
+        "the ended session's pane goes"
+    );
+    assert_eq!(from_b.view(), Vec::<String>::new());
+
+    let gone = g.delish("a", &["close", "--layout", "home@b"]);
+    assert!(gone.status.success(), "{}", text(&gone));
+    for app in [&mut from_a, &mut from_b] {
+        assert!(matches!(app.next(), Some(Msg::Closed { .. })));
+    }
+    until("no layout listed", 15, || {
+        g.delish("a", &["list", "layouts"]).stdout == b"no layouts\n"
+    });
+}

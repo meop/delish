@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::msg::{Entry, Key, Sid};
+use crate::msg::{Entry, Key, LayoutEntry, Sid};
 use crate::names::DISHES;
 
 /// the most hops a route may have
@@ -21,6 +21,7 @@ pub struct Announcement {
     pub neighbors: Vec<(Key, u32)>,
     pub sessions: Vec<Entry>,
     pub claims: Vec<Claim>,
+    pub layouts: Vec<LayoutEntry>,
 }
 
 /// a name a host is about to give a session
@@ -47,6 +48,7 @@ struct Remote {
     neighbors: Vec<(Key, u32)>,
     sessions: Vec<Entry>,
     claims: Vec<Claim>,
+    layouts: Vec<LayoutEntry>,
     heard: Instant,
 }
 
@@ -57,6 +59,7 @@ pub struct Directory {
     sessions: Vec<Entry>,
     neighbors: Vec<(Key, u32)>,
     pending: Vec<Claim>,
+    layouts: Vec<LayoutEntry>,
     remotes: BTreeMap<Key, Remote>,
 }
 
@@ -68,6 +71,7 @@ impl Directory {
             sessions: Vec::new(),
             neighbors: Vec::new(),
             pending: Vec::new(),
+            layouts: Vec::new(),
             remotes: BTreeMap::new(),
         }
     }
@@ -86,6 +90,8 @@ impl Directory {
         }
         let mut sessions = a.sessions;
         sessions.retain(|e| e.host == a.origin);
+        let mut layouts = a.layouts;
+        layouts.retain(|l| l.host == a.origin);
         self.remotes.insert(
             a.origin,
             Remote {
@@ -93,6 +99,7 @@ impl Directory {
                 neighbors: a.neighbors,
                 sessions,
                 claims: a.claims,
+                layouts,
                 heard: now,
             },
         );
@@ -117,6 +124,7 @@ impl Directory {
             neighbors: self.neighbors.clone(),
             sessions: self.sessions.clone(),
             claims: self.pending.clone(),
+            layouts: self.layouts.clone(),
         };
         (a, effects)
     }
@@ -138,6 +146,27 @@ impl Directory {
     /// forget a host known to be gone
     pub fn forget(&mut self, host: &Key) {
         self.remotes.remove(host);
+    }
+
+    /// this host's layouts, for its next announcement
+    pub fn set_layouts(&mut self, layouts: Vec<LayoutEntry>) {
+        self.layouts = layouts;
+    }
+
+    /// every other host's layouts
+    pub fn layouts(&self) -> Vec<LayoutEntry> {
+        self.remotes
+            .values()
+            .flat_map(|r| r.layouts.clone())
+            .collect()
+    }
+
+    /// the sessions a host listed last, if it is heard from
+    pub fn sessions_of(&self, host: &Key) -> Option<&[Entry]> {
+        if host == &self.me {
+            return Some(&self.sessions);
+        }
+        self.remotes.get(host).map(|r| r.sessions.as_slice())
     }
 
     /// every host's sessions, this one's included
@@ -372,6 +401,7 @@ mod tests {
             neighbors: neighbors.to_vec(),
             sessions,
             claims: Vec::new(),
+            layouts: Vec::new(),
         }
     }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::{self, Command};
 use crate::keyboard::{self, Got};
 use crate::menu::{self, Choice, Item, Menu, Piece};
-use crate::msg::{self, Cid, Entry, Key, Msg, Resume, Sid, Size, Spawn};
+use crate::msg::{self, Cid, Entry, Key, LayoutEntry, Msg, Resume, Sid, Size, Spawn};
 use crate::sock::{self, Stream};
 use crate::term;
 
@@ -77,7 +77,18 @@ pub fn run(command: Command) -> i32 {
             command,
             solo,
         } => open(join_request(target.name, target.host, command, solo)),
-        Command::List { hosts, json } => list(&hosts, json),
+        Command::List { hosts, json, show } => list(&hosts, json, show),
+        Command::LayoutClose { layouts } => layouts
+            .into_iter()
+            .map(|t| {
+                done(Msg::LayoutClose {
+                    name: t.name.unwrap_or_default(),
+                    host: t.host,
+                })
+            })
+            .max()
+            .unwrap_or(0),
+        Command::LayoutRename { name, host, to } => done(Msg::LayoutRename { name, host, to }),
         Command::Close { names } => done(Msg::Close { names }),
         Command::CloseEvery { hosts, detached } => done(Msg::CloseEvery { hosts, detached }),
         Command::Leave { names } => done(Msg::Detach { names }),
@@ -114,6 +125,7 @@ fn join_request(
             exclusive: solo,
             resume: None,
             client: cid(),
+            sid: None,
         },
         name => Msg::Open {
             name,
@@ -483,8 +495,58 @@ pub fn tilde(cwd: &str, home: &str) -> String {
     }
 }
 
-pub fn format_list(entries: &[Entry], unreachable: &[(String, String)], w: &Where) -> String {
+/// the sessions, with the layouts each is in when any is in one
+/// rows as columns two spaces apart, the last not padded
+fn columns(rows: &[Vec<String>]) -> String {
+    let n = rows.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..n.saturating_sub(1))
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0) + 2)
+        .collect();
+    let mut out = String::new();
+    for r in rows {
+        for (cell, width) in r.iter().zip(&widths) {
+            let _ = write!(out, "{cell:<width$}");
+        }
+        out.push_str(&r[n - 1]);
+        out.push('\n');
+    }
+    out
+}
+
+/// the layouts: each one's apps joined, tab groups, panes, and the sessions in them
+pub fn format_layouts(layouts: &[LayoutEntry], w: &Where) -> String {
+    if layouts.is_empty() {
+        return "no layouts\n".into();
+    }
+    let mut rows = vec![
+        ["LAYOUT", "HOST", "APPS", "TABS", "PANES", "SESSIONS"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    for l in layouts {
+        let mut sessions = l.sids.clone();
+        sessions.sort();
+        sessions.dedup();
+        rows.push(vec![
+            l.name.clone(),
+            w.host(&l.host).into(),
+            l.apps.to_string(),
+            l.tabs.to_string(),
+            l.sids.len().to_string(),
+            sessions.len().to_string(),
+        ]);
+    }
+    columns(&rows)
+}
+
+pub fn format_list(
+    entries: &[Entry],
+    in_layouts: &[Vec<String>],
+    unreachable: &[(String, String)],
+    w: &Where,
+) -> String {
     let mut rows = vec![["NAME", "HOST", "COMMAND", "CWD", "AGE", "CLIENTS"].map(String::from)];
+    let with_layouts = in_layouts.iter().any(|l| !l.is_empty());
     for e in entries {
         let command = if e.pipes {
             format!("{} (pipes)", e.command)
@@ -500,22 +562,30 @@ pub fn format_list(entries: &[Entry], unreachable: &[(String, String)], w: &Wher
             e.clients.to_string(),
         ]);
     }
-    let widths: Vec<usize> = (0..5)
-        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0) + 2)
+    let rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut r = r.to_vec();
+            if with_layouts {
+                r.push(match i {
+                    0 => "LAYOUTS".into(),
+                    i => in_layouts
+                        .get(i - 1)
+                        .map(|l| l.join(", "))
+                        .unwrap_or_default(),
+                });
+            }
+            r
+        })
         .collect();
-    let mut out = String::new();
-    for r in &rows {
-        for (cell, width) in r.iter().zip(&widths) {
-            let _ = write!(out, "{cell:<width$}");
-        }
-        out.push_str(&r[5]);
-        out.push('\n');
-    }
+    let mut out = columns(&rows);
+    let first = rows.iter().map(|r| r[0].chars().count()).max().unwrap_or(0) + 2;
     for (host, why) in unreachable {
         let _ = writeln!(
             out,
             "{host:<0$}not reachable: {why}",
-            widths[0].max(host.chars().count() + 2)
+            first.max(host.chars().count() + 2)
         );
     }
     out
@@ -540,35 +610,64 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// one array: each session's name, host, command, cwd as it is there, age in seconds, clients and whether it is on
-/// pipes
-pub fn json(entries: &[Entry], w: &Where) -> String {
+/// one array: each session's name, host, command, cwd as it is there, age in seconds, clients, whether it is on
+/// pipes, and the layouts it is in
+pub fn json(entries: &[Entry], in_layouts: &[Vec<String>], w: &Where) -> String {
     let objects: Vec<String> = entries
         .iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(i, e)| {
+            let layouts: Vec<String> = in_layouts
+                .get(i)
+                .map(|l| l.iter().map(|n| json_string(n)).collect())
+                .unwrap_or_default();
             format!(
-                "{{\"name\":{},\"host\":{},\"command\":{},\"cwd\":{},\"age\":{},\"clients\":{},\"pipes\":{}}}",
+                "{{\"name\":{},\"host\":{},\"command\":{},\"cwd\":{},\"age\":{},\"clients\":{},\"pipes\":{},\"layouts\":[{}]}}",
                 json_string(&e.name),
                 json_string(w.host(&e.host)),
                 json_string(&e.command),
                 json_string(&e.cwd),
                 w.age(e),
                 e.clients,
-                e.pipes
+                e.pipes,
+                layouts.join(",")
             )
         })
         .collect();
     format!("[{}]", objects.join(","))
 }
 
-fn list(hosts: &[String], as_json: bool) -> i32 {
-    let (entries, unreachable, here, names) = match answer(&Msg::List) {
+/// one array: each layout's name, host, apps joined, tab groups, panes and distinct sessions
+pub fn json_layouts(layouts: &[LayoutEntry], w: &Where) -> String {
+    let objects: Vec<String> = layouts
+        .iter()
+        .map(|l| {
+            let mut sessions = l.sids.clone();
+            sessions.sort();
+            sessions.dedup();
+            format!(
+                "{{\"name\":{},\"host\":{},\"apps\":{},\"tabs\":{},\"panes\":{},\"sessions\":{}}}",
+                json_string(&l.name),
+                json_string(w.host(&l.host)),
+                l.apps,
+                l.tabs,
+                l.sids.len(),
+                sessions.len()
+            )
+        })
+        .collect();
+    format!("[{}]", objects.join(","))
+}
+
+fn list(hosts: &[String], as_json: bool, show: cli::Show) -> i32 {
+    let (entries, unreachable, here, names, layouts) = match answer(&Msg::List) {
         Ok(Msg::Sessions {
             entries,
             unreachable,
             here,
             names,
-        }) => (entries, unreachable, here, names),
+            layouts,
+        }) => (entries, unreachable, here, names, layouts),
         Ok(m) => return unexpected(&m),
         Err(code) => return code,
     };
@@ -584,15 +683,38 @@ fn list(hosts: &[String], as_json: bool) -> i32 {
         home: &home,
         now,
     };
+    let in_layouts = |e: &Entry| -> Vec<String> {
+        layouts
+            .iter()
+            .filter(|l| l.sids.contains(&e.sid))
+            .map(|l| format!("{}@{}", l.name, w.host(&l.host)))
+            .collect()
+    };
     let (entries, unreachable) = filter(entries, unreachable, hosts, &w);
+    let named: Vec<Vec<String>> = entries.iter().map(in_layouts).collect();
+    let mut layouts = layouts;
+    layouts.retain(|l| w.wanted(w.host(&l.host), hosts));
     if as_json {
-        println!("{}", json(&entries, &w));
+        match show {
+            cli::Show::Layouts => println!("{}", json_layouts(&layouts, &w)),
+            _ => println!("{}", json(&entries, &named, &w)),
+        }
         for (host, why) in &unreachable {
             eprintln!("delish: {host} not reachable: {why}");
         }
-    } else {
-        print!("{}", format_list(&entries, &unreachable, &w));
+        return 0;
     }
+    let mut out = String::new();
+    if show != cli::Show::Layouts {
+        out.push_str(&format_list(&entries, &named, &unreachable, &w));
+    }
+    if show == cli::Show::Layouts || (show == cli::Show::Both && !layouts.is_empty()) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format_layouts(&layouts, &w));
+    }
+    print!("{out}");
     0
 }
 
@@ -833,7 +955,7 @@ fn listed(l: Listing) -> String {
         home: &home,
         now,
     };
-    format_list(&l.entries, &l.unreachable, &w)
+    format_list(&l.entries, &[], &l.unreachable, &w)
 }
 
 /// a list's answer
@@ -1453,6 +1575,7 @@ impl Live {
                         unreachable,
                         names,
                         here,
+                        ..
                     },
                 )) => Ok(Listing {
                     entries,
@@ -1516,6 +1639,7 @@ impl Live {
                         exclusive: true,
                         resume: None,
                         client: cid(),
+                        sid: None,
                     };
                     self.go(&request, "having the other clients leave…");
                 }
@@ -1529,6 +1653,7 @@ impl Live {
                             exclusive: false,
                             resume: None,
                             client: cid(),
+                            sid: None,
                         };
                         self.go(&request, format!("joining {}…", it.name));
                     }
@@ -1651,6 +1776,7 @@ impl Live {
                 output: self.inc.output(),
             }),
             client: cid(),
+            sid: None,
         };
         if msg::write(&mut s, &request).is_err() {
             return Dial::Again;
@@ -2152,7 +2278,7 @@ mod tests {
     fn the_list_is_a_table_of_name_host_command_cwd_age_and_clients() {
         let k = known();
         let unreachable = vec![("acrylic".to_string(), "no route".to_string())];
-        let got = format_list(&sessions(), &unreachable, &w(&k));
+        let got = format_list(&sessions(), &[], &unreachable, &w(&k));
         let want = "\
 NAME   HOST   COMMAND                CWD         AGE  CLIENTS
 main   stone  zellij attach -c main  ~/code      2h   2
@@ -2167,7 +2293,7 @@ acrylic  not reachable: no route
     #[test]
     fn a_host_not_in_hosts_is_this_machine() {
         let k = known();
-        let list = format_list(&sessions()[3..], &[], &w(&k));
+        let list = format_list(&sessions()[3..], &[], &[], &w(&k));
         assert!(list.lines().nth(1).unwrap().contains("metal"), "{list}");
     }
 
@@ -2175,7 +2301,7 @@ acrylic  not reachable: no route
     fn an_empty_list_is_its_header() {
         let k = known();
         assert_eq!(
-            format_list(&[], &[], &w(&k)),
+            format_list(&[], &[], &[], &w(&k)),
             "NAME  HOST  COMMAND  CWD  AGE  CLIENTS\n"
         );
     }
@@ -2184,7 +2310,7 @@ acrylic  not reachable: no route
     fn a_session_in_the_future_is_new() {
         let k = known();
         let e = entry("a", 1, "x", "/", NOW + 5, 0);
-        assert!(format_list(&[e], &[], &w(&k)).contains("0s"));
+        assert!(format_list(&[e], &[], &[], &w(&k)).contains("0s"));
     }
 
     #[test]
@@ -2216,12 +2342,12 @@ acrylic  not reachable: no route
     #[test]
     fn json_is_one_array_of_objects_with_the_cwd_as_it_is_and_the_age_in_seconds() {
         let k = known();
-        let got = json(&sessions()[1..2], &w(&k));
+        let got = json(&sessions()[1..2], &[], &w(&k));
         assert_eq!(
             got,
-            r#"[{"name":"ramen","host":"stone","command":"zsh -l","cwd":"/home/m","age":600,"clients":0,"pipes":false}]"#
+            r#"[{"name":"ramen","host":"stone","command":"zsh -l","cwd":"/home/m","age":600,"clients":0,"pipes":false,"layouts":[]}]"#
         );
-        assert_eq!(json(&[], &w(&k)), "[]");
+        assert_eq!(json(&[], &[], &w(&k)), "[]");
     }
 
     #[test]
@@ -2232,7 +2358,7 @@ acrylic  not reachable: no route
         );
         let k = known();
         let e = entry("a", 1, "echo \"hi\"", "C:\\x", NOW, 0);
-        let got = json(&[e], &w(&k));
+        let got = json(&[e], &[], &w(&k));
         assert!(got.contains(r#""command":"echo \"hi\"""#), "{got}");
         assert!(got.contains(r#""cwd":"C:\\x""#), "{got}");
     }

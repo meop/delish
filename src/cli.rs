@@ -40,10 +40,13 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "list",
                 aliases: &["l", "li", "ls"],
-                short: "List the sessions on every host",
-                usage: &["list [@host...] [--json]"],
-                long: "",
-                flags: &[("--json", "One JSON object per session")],
+                short: "List the sessions and layouts on every host",
+                usage: &["list [sessions|layouts] [@host...] [--json]"],
+                long: "A layout is a GUI's panes and tabs, kept by the host that owns it.",
+                flags: &[(
+                    "--json",
+                    "One JSON object per session, or per layout with layouts",
+                )],
             },
             Cmd {
                 name: "leave",
@@ -56,10 +59,13 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "rename",
                 aliases: &["rn", "ren", "mv"],
-                short: "Rename a session",
-                usage: &["rename name[@host] new-name"],
-                long: "A name a session on any host has already is refused.",
-                flags: &[],
+                short: "Rename a session, or a layout",
+                usage: &[
+                    "rename name[@host] new-name",
+                    "rename --layout name[@host] new-name",
+                ],
+                long: "A name a session on any host has already is refused; a layout's name is unique on its host.",
+                flags: &[("--layout", "Rename a layout")],
             },
             Cmd {
                 name: "close",
@@ -69,9 +75,11 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                     "close name...",
                     "close --detached [@host...]",
                     "close --all [@host...]",
+                    "close --layout name[@host]...",
                 ],
-                long: "",
+                long: "Closing a layout leaves its sessions running.",
                 flags: &[
+                    ("--layout", "Close layouts"),
                     (
                         "--detached",
                         "Every session with no client, on every host or those given",
@@ -313,6 +321,15 @@ pub enum Command {
     List {
         hosts: Vec<String>,
         json: bool,
+        show: Show,
+    },
+    LayoutClose {
+        layouts: Vec<Target>,
+    },
+    LayoutRename {
+        name: String,
+        host: Option<String>,
+        to: String,
     },
     Route {
         host: String,
@@ -332,6 +349,14 @@ pub enum Command {
         op: String,
         args: Vec<String>,
     },
+}
+
+/// what `list` shows
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    Both,
+    Sessions,
+    Layouts,
 }
 
 /// `args` are the arguments without the program's
@@ -446,6 +471,23 @@ fn shorthand(args: &[String]) -> Result<Command, String> {
 }
 
 fn rename(args: &[String]) -> Result<Command, String> {
+    if let Some(rest) = args.strip_prefix(&["--layout".to_string()]) {
+        let [from, to] = rest else {
+            return Err("rename --layout takes a layout and its new name".into());
+        };
+        let Target {
+            name: Some(name),
+            host,
+        } = target(from)?
+        else {
+            return Err("rename needs the layout's name".into());
+        };
+        return Ok(Command::LayoutRename {
+            name,
+            host,
+            to: name_word(to)?,
+        });
+    }
     let [from, to] = args else {
         return Err("rename takes a session and its new name".into());
     };
@@ -464,6 +506,19 @@ fn rename(args: &[String]) -> Result<Command, String> {
 }
 
 fn close(args: &[String]) -> Result<Command, String> {
+    if let Some(rest) = args.strip_prefix(&["--layout".to_string()]) {
+        if rest.is_empty() {
+            return Err("close --layout needs a layout's name".into());
+        }
+        let layouts = rest
+            .iter()
+            .map(|a| match target(a)? {
+                Target { name: None, .. } => Err(format!("{a:?} names no layout")),
+                t => Ok(t),
+            })
+            .collect::<Result<_, _>>()?;
+        return Ok(Command::LayoutClose { layouts });
+    }
     let (flags, rest): (Vec<&String>, Vec<&String>) = args
         .iter()
         .partition(|a| matches!(a.as_str(), "--detached" | "--all"));
@@ -519,14 +574,17 @@ fn host(args: &[String]) -> Result<Command, String> {
 fn list(args: &[String]) -> Result<Command, String> {
     let mut json = false;
     let mut hosts = Vec::new();
-    for a in args {
+    let mut show = Show::Both;
+    for (i, a) in args.iter().enumerate() {
         match a.strip_prefix('@') {
             _ if a == "--json" => json = true,
+            _ if i == 0 && a == "sessions" => show = Show::Sessions,
+            _ if i == 0 && a == "layouts" => show = Show::Layouts,
             Some(host) => hosts.push(host_word(host)?),
             None => return Err(format!("{a:?} is not a host: hosts are @host")),
         }
     }
-    Ok(Command::List { hosts, json })
+    Ok(Command::List { hosts, json, show })
 }
 
 fn names(what: &str, args: &[String]) -> Result<Vec<String>, String> {
@@ -886,11 +944,55 @@ mod tests {
             let want = Command::List {
                 hosts: strings(&hosts),
                 json,
+                show: Show::Both,
             };
             assert_eq!(ok(line), want, "{line:?}");
             assert_eq!(ok(&line.replacen("list", "ls", 1)), want, "{line:?}");
         }
         assert!(err("list stone").contains("is not a host"));
+        for (line, show) in [
+            ("list sessions", Show::Sessions),
+            ("ls layouts @stone --json", Show::Layouts),
+        ] {
+            assert!(
+                matches!(ok(line), Command::List { show: s, .. } if s == show),
+                "{line}"
+            );
+        }
+        assert!(
+            err("list @stone layouts").contains("is not a host"),
+            "what to list comes first"
+        );
+    }
+
+    #[test]
+    fn a_layout_is_closed_or_renamed_with_layout() {
+        assert_eq!(
+            ok("close --layout work@stone home"),
+            Command::LayoutClose {
+                layouts: vec![
+                    Target {
+                        name: Some("work".into()),
+                        host: Some("stone".into())
+                    },
+                    Target {
+                        name: Some("home".into()),
+                        host: None
+                    },
+                ]
+            }
+        );
+        assert!(err("close --layout").contains("needs a layout"));
+        assert!(err("close --layout @stone").contains("names no layout"));
+        assert_eq!(
+            ok("rename --layout work@stone play"),
+            Command::LayoutRename {
+                name: "work".into(),
+                host: Some("stone".into()),
+                to: "play".into()
+            }
+        );
+        assert!(err("rename --layout work").contains("its new name"));
     }
 
     #[test]

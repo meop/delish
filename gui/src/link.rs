@@ -239,6 +239,7 @@ fn joining(target: Target, size: Size) -> Result<Joined, String> {
             exclusive: false,
             resume: None,
             client,
+            sid: None,
         },
         Target::New { host } => Msg::Open {
             name: None,
@@ -488,6 +489,7 @@ impl Session {
                 output: inc.output(),
             }),
             client: self.client,
+            sid: None,
         };
         if let Err(e) = msg::write(&mut s, &request) {
             return Ok(Err(format!("the resume could not be asked: {e}")));
