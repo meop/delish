@@ -58,6 +58,8 @@ pub struct TerminalView {
     scrolled: f32,
     /// what an input method is composing, shown at the cursor until it is committed, and its selection in UTF-16
     marked: Option<Marked>,
+    /// the cursor cell an input method was last told of
+    ime_at: Option<(i32, usize)>,
 }
 
 struct Marked {
@@ -91,6 +93,13 @@ fn utf16_slice(s: &str, r: &Range<usize>) -> (String, Range<usize>) {
 }
 
 /// a key that types text, which comes to the pane's input handler instead, so an input method may compose it first
+/// the text a held key repeats, unless a composition is under way
+fn repeated(e: &KeyDownEvent, composing: bool) -> Option<&str> {
+    (e.is_held && !composing && is_text(&e.keystroke))
+        .then_some(e.keystroke.key_char.as_deref())
+        .flatten()
+}
+
 fn is_text(k: &Keystroke) -> bool {
     k.modifiers.is_subset_of(&Modifiers::shift())
         && k.key_char
@@ -152,6 +161,7 @@ impl TerminalView {
             cell: Size2::default(),
             origin: Point::default(),
             marked: None,
+            ime_at: None,
             held: None,
             scrolled: 0.,
         }
@@ -222,7 +232,16 @@ impl TerminalView {
             return;
         }
         if is_text(k) {
+            // a held key repeats: macOS would otherwise offer its accents in place of the repeats
+            if let Some(text) = repeated(e, self.marked.is_some()) {
+                self.link.input(text.as_bytes());
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
+        }
+        if self.marked.take().is_some() {
+            cx.notify();
         }
         let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = encode(k, app_cursor) {
@@ -471,9 +490,10 @@ impl EntityInputHandler for TerminalView {
         _: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.invalidate_character_coordinates();
         let end = utf16_len(text);
         self.marked = (!text.is_empty()).then(|| Marked {
             text: text.to_string(),
@@ -518,6 +538,18 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        if self.focus.is_focused(window) {
+            let at = self.term.grid().cursor.point;
+            let at = Some((at.line.0, at.column.0));
+            if self.ime_at != at {
+                self.ime_at = at;
+                window.invalidate_character_coordinates();
+            }
+        } else {
+            // a composition belongs to the focused pane: what the input method commits goes there
+            self.marked = None;
+            self.ime_at = None;
+        }
         let composing = self.marked.as_ref().map(|m| {
             let at = self.term.grid().cursor.point;
             let (x, y) = (
@@ -960,6 +992,29 @@ mod tests {
             Some("\u{1b}"),
             Modifiers::default()
         )));
+    }
+
+    #[test]
+    fn a_held_key_repeats_its_text_unless_composing() {
+        use super::repeated;
+        let held = |k: Keystroke, is_held| gpui_kit::KeyDownEvent {
+            keystroke: k,
+            is_held,
+            prefer_character_input: false,
+        };
+        let x = || key("x", Some("x"), Modifiers::default());
+        assert_eq!(repeated(&held(x(), true), false), Some("x"));
+        assert_eq!(repeated(&held(x(), false), false), None, "not held");
+        assert_eq!(repeated(&held(x(), true), true), None, "composing");
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            repeated(&held(key("x", Some("x"), ctrl), true), false),
+            None,
+            "not text"
+        );
     }
 
     #[test]
