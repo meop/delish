@@ -19,7 +19,7 @@ cargo clippy -p delish-gui --all-targets -- -D warnings
 
 The repo is a workspace: the root package is delish (`delish`, `delishd` and the library), and `gui/` is delish-gui, the
 GUI, a client like the CLI with a window of its own. A command at the root without `-p` or `--workspace` builds delish
-alone, so its CI and releases leave the GUI out. The GUI is not released yet.
+alone; CI lints, tests and releases the GUI with `-p delish-gui`, for glibc on Linux.
 
 Each OS is checked on its own CI runner, where its clippy and its tests run. Locally, clippy and the tests cover this
 machine's target only: `ring` compiles C, which a Windows target cannot do from Linux without Microsoft's SDK, so the

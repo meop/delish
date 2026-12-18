@@ -16,10 +16,11 @@ other.
 
 ## Binaries
 
-| Binary    | Purpose                                                                                             |
-| --------- | --------------------------------------------------------------------------------------------------- |
-| `delishd` | the server: started in the desktop session, serves sessions, each on a pty of its own, to the graph |
-| `delish`  | the client: asks this machine's `delishd`, which reaches the others                                 |
+| Binary       | Purpose                                                                                             |
+| ------------ | --------------------------------------------------------------------------------------------------- |
+| `delishd`    | the server: started in the desktop session, serves sessions, each on a pty of its own, to the graph |
+| `delish`     | the client: asks this machine's `delishd`, which reaches the others                                 |
+| `delish-gui` | a window of the sessions in panes, splits and tabs: a client like `delish` (below)                  |
 
 `delish` never dials anything but its own `delishd`, over a socket, from a desktop terminal or from inside an ssh login.
 `delishd` passes what it asks on to the host that has the session.
@@ -559,8 +560,9 @@ rustls with ring and tokio are in it; `delish` talks only to its own `delishd` o
 
 `gui/` is delish-gui, a window that is one layout: its panes, splits and tabs, each pane a session, kept by a host's
 `delishd` so another window, on any machine, can open the same layout. On the left are the layouts on every host and
-every host with its sessions. It is a client like `delish`, to this machine's `delishd`. Not released yet; build and run
-it with
+every host with its sessions. It is a client like `delish`, to this machine's `delishd`. It is in each release archive
+beside `delish` and `delishd`; on Linux it is built for glibc and needs libxkbcommon, libxcb, fontconfig, Wayland or
+X11, and Vulkan. Build and run it with
 
 ```sh
 cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [-- command...]
@@ -575,7 +577,7 @@ room. A tab with a dot has had output since it was last shown. A layout whose ho
 cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the
 network for a while, says so and picks its session up again where it was. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text
 is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor,
-underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+underlined, and what it commits is sent.
 
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
 the window that wrote it: each layout opened, lost, back or closed, each pane's join and why one failed, a lost stream
