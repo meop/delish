@@ -326,6 +326,15 @@ impl Workspace {
                                 cx.notify();
                                 false
                             }
+                            // its host is back without it, as after its delishd restarted
+                            Err(why) if why.starts_with("no layout is named") => {
+                                let why = format!("{} is gone: {why}", w.title());
+                                log(&why);
+                                w.let_go(cx);
+                                w.said = Some(why);
+                                cx.notify();
+                                false
+                            }
                             Err(why) => {
                                 w.away = Some(why);
                                 cx.notify();
