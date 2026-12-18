@@ -271,6 +271,7 @@ pub enum Msg {
     /// an edit of this app's that could not be made, and why
     Unedited {
         why: String,
+        edit: Edit,
     },
 
     // a layout, app to owner

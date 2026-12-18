@@ -128,6 +128,11 @@ impl Link {
         let _ = self.out.send(Out::Msg(Box::new(Msg::Mouse { data })));
     }
 
+    /// end the session, for every client
+    pub fn close(&self) {
+        let _ = self.out.send(Out::Msg(Box::new(Msg::CloseIt)));
+    }
+
     /// leave the session running; a lost stream is not picked up again after this
     pub fn leave(&self) {
         let _ = self.out.send(Out::Leave);

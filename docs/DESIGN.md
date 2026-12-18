@@ -146,7 +146,9 @@ dropped so nothing a client names can forge a line.
   new one) and draws each view its owner sends, joining a pane for each leaf by sid and leaving panes no leaf has. A
   pane it opens itself is joined first and its edit sent after, so the view adopts it by sid rather than joining twice.
   Edits wait on the owner; a drag shows its shares at once and sends them on drop. A lost owner leaves the last view up,
-  edits refused, and is joined again every 2 s.
+  edits refused, and is joined again every 2 s by name; a layout by that name with another id is not the one lost, and
+  the window lets go. A session this window opened for a refused edit is closed. An app joined to a group that collapses
+  into its last node follows that node.
 - **Keys:** typed text goes through the system's input method (gpui's input handler), so an IME composes it at the
   cursor and what it commits is sent. A held key repeats its text itself, not through the input method, as a terminal
   must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys

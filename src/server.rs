@@ -585,9 +585,12 @@ impl Server {
                 entries.retain(|e| e.host != self.me);
                 entries.extend(self.hub.entries());
                 entries.sort_by(|a, b| (&a.name, a.host, a.sid).cmp(&(&b.name, b.host, b.sid)));
+                let layouts = self.layout_entries();
                 let mut names: Vec<(Key, String)> = entries
                     .iter()
-                    .map(|e| (e.host, self.name_of(&e.host)))
+                    .map(|e| e.host)
+                    .chain(layouts.iter().map(|l| l.host))
+                    .map(|k| (k, self.name_of(&k)))
                     .collect();
                 names.sort();
                 names.dedup();
@@ -599,7 +602,7 @@ impl Server {
                         unreachable,
                         here: self.name.clone(),
                         names,
-                        layouts: self.layout_entries(),
+                        layouts,
                     },
                 )
             }

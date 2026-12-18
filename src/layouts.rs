@@ -165,6 +165,10 @@ impl Layouts {
     /// every app's view sent on; an app whose part is gone is told so and let go
     fn push(&self, lid: &Lid, h: &mut Held) {
         h.version += 1;
+        let moved = h.tree.moved();
+        for a in &mut h.apps {
+            a.at = a.at.map(&moved);
+        }
         let views: Vec<Option<Msg>> = h.apps.iter().map(|a| self.view(lid, h, a.at)).collect();
         let mut keep = Vec::new();
         for (app, view) in std::mem::take(&mut h.apps).into_iter().zip(views) {
@@ -190,11 +194,11 @@ impl Layouts {
         let Some(h) = held.get_mut(lid) else {
             return;
         };
-        match h.tree.apply(edit) {
+        match h.tree.apply(edit.clone()) {
             Ok(()) => self.push(lid, h),
             Err(why) => {
                 if let Some(a) = h.apps.iter().find(|a| a.id == app) {
-                    let _ = a.tx.send(Msg::Unedited { why });
+                    let _ = a.tx.send(Msg::Unedited { why, edit });
                 }
             }
         }
@@ -344,6 +348,42 @@ mod tests {
         ls.rename("work-2", "home").unwrap();
         assert_eq!(ls.by_name("home"), Some([2; 16]));
         assert!(ls.create([3; 16], "a b", None, 1).is_err());
+    }
+
+    #[test]
+    fn an_app_joined_to_a_group_keeps_it_when_the_group_collapses_into_its_last_node() {
+        let ls = Layouts::new([7; 32], "stone".into());
+        let lid = made(&ls, "work");
+        let all = ls.join(&lid, &[]).unwrap();
+        ls.edit(&lid, all.app, split(None, 1));
+        let s1 = root(&all.rx.recv().unwrap()).unwrap().id;
+        ls.edit(
+            &lid,
+            all.app,
+            Edit::Tab {
+                at: Some(s1),
+                leaf: leaf(2),
+            },
+        );
+        let tabs = root(&all.rx.recv().unwrap()).unwrap().id;
+        ls.edit(
+            &lid,
+            all.app,
+            Edit::Split {
+                at: Some(tabs),
+                across: false,
+                after: true,
+                leaf: leaf(3),
+            },
+        );
+        let _ = all.rx.recv().unwrap();
+        let part = ls.join(&lid, &["s1".into()]).unwrap();
+        assert_eq!(labels(&part.first), ["s1", "s2"]);
+        ls.edit(&lid, all.app, Edit::Ended { sid: [1; 16] });
+        assert_eq!(labels(&part.rx.recv().unwrap()), ["s2"]);
+        ls.edit(&lid, all.app, split(None, 4));
+        assert!(matches!(part.rx.recv().unwrap(), Msg::Layout { .. }));
+        assert_eq!(ls.entries()[0].apps, 2);
     }
 
     #[test]

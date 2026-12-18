@@ -141,6 +141,9 @@ pub enum Edit {
 pub struct Tree {
     pub root: Option<Node>,
     next: NodeId,
+    /// groups of one that became their one node, each a group's id and its node's, until taken
+    #[serde(skip)]
+    collapsed: Vec<(NodeId, NodeId)>,
 }
 
 impl Tree {
@@ -192,6 +195,20 @@ impl Tree {
     }
 
     /// the edit applied, or why it cannot be. One about a node that is gone does nothing, and says so
+    /// where a node now is: itself, or the node a group it was collapsed into; the groups collapsed since the last call
+    /// are forgotten
+    pub fn moved(&mut self) -> impl Fn(NodeId) -> NodeId + use<> {
+        let collapsed = std::mem::take(&mut self.collapsed);
+        move |mut id| {
+            for (group, only) in &collapsed {
+                if *group == id {
+                    id = *only;
+                }
+            }
+            id
+        }
+    }
+
     pub fn apply(&mut self, edit: Edit) -> Result<(), String> {
         let full = self.root.as_ref().map_or(0, Node::count) + 2 > MAX_NODES;
         match edit {
@@ -382,6 +399,7 @@ impl Tree {
         };
         // a group of one is that one, under the group's name
         if let Some(only) = only {
+            self.collapsed.push((parent_id, only.id));
             self.replace(parent_id, |_| Node {
                 name: parent_name,
                 ..only

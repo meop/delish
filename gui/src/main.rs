@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
 use delish::msg::{Key, LayoutEntry, Sid, Size};
-use gpui::prelude::FluentBuilder;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use link::Target;
@@ -41,6 +41,14 @@ struct ListedLayout {
     name: String,
     host: String,
     apps: u32,
+}
+
+/// a session joined for a pane whose edit is not yet in a view
+struct Adopted {
+    sid: Sid,
+    pane: Entity<TerminalView>,
+    /// opened for the pane, so closed if its edit is refused
+    made: bool,
 }
 
 /// where a new pane goes beside the focused one
@@ -80,8 +88,8 @@ struct Workspace {
     panes: HashMap<NodeId, Entity<TerminalView>>,
     /// panes whose sessions are being joined
     joining: HashSet<NodeId>,
-    /// sessions this window opened, waiting for their panes to come back in a view
-    adopt: Vec<(Sid, Entity<TerminalView>)>,
+    /// sessions this window joined for a pane, waiting for it to come back in a view
+    adopt: Vec<Adopted>,
     focused: Option<NodeId>,
     /// a split's shares as a drag left them, until the owner's view has them
     dragged: HashMap<NodeId, Vec<u16>>,
@@ -205,11 +213,8 @@ impl Workspace {
         self.away = None;
         self.dragged.clear();
         self.joining.clear();
-        for (_, pane) in self
-            .panes
-            .drain()
-            .chain(self.adopt.drain(..).map(|(_, p)| (0, p)))
-        {
+        let adopted = self.adopt.drain(..).map(|a| a.pane);
+        for pane in self.panes.drain().map(|(_, p)| p).chain(adopted) {
             pane.update(cx, |p, _| p.leave());
         }
         self.focused = None;
@@ -249,10 +254,13 @@ impl Workspace {
                 self.viewed(v, window, cx);
                 false
             }
-            owner::Heard::Unedited(why) => {
-                // a refused edit's pane has no leaf to come back to; one still waiting is joined by its leaf later
-                for (_, pane) in self.adopt.drain(..) {
-                    pane.update(cx, |p, _| p.leave());
+            owner::Heard::Unedited(why, edit) => {
+                if let Some(sid) = placed_sid(&edit)
+                    && let Some(i) = self.adopt.iter().position(|a| a.sid == sid)
+                {
+                    let a = self.adopt.remove(i);
+                    a.pane
+                        .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
                 }
                 self.said = Some(why);
                 false
@@ -298,9 +306,24 @@ impl Workspace {
                             return false;
                         }
                         match got {
-                            Ok((view, held)) => {
+                            Ok((view, held))
+                                if w.view.as_ref().is_some_and(|v| v.lid == view.lid) =>
+                            {
                                 log(&format!("layout {}@{}: back", view.name, view.host));
                                 w.held_layout(view, held, window, cx);
+                                false
+                            }
+                            Ok((view, _)) => {
+                                let why = format!(
+                                    "{} is gone: {}@{} is another layout",
+                                    w.title(),
+                                    view.name,
+                                    view.host
+                                );
+                                log(&why);
+                                w.let_go(cx);
+                                w.said = Some(why);
+                                cx.notify();
                                 false
                             }
                             Err(why) => {
@@ -339,8 +362,9 @@ impl Workspace {
         self.view = Some(view);
         self.dragged.clear();
         let ids: HashSet<NodeId> = leaves.iter().map(|(id, _)| *id).collect();
+        let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
         for id in self.panes.keys().copied().collect::<Vec<_>>() {
-            if !ids.contains(&id) {
+            if sids.get(&id) != Some(&self.panes[&id].read(cx).sid) {
                 let pane = self.panes.remove(&id).expect("listed");
                 pane.update(cx, |p, _| {
                     log(&format!("{}@{}: its pane taken out", p.name, p.host));
@@ -352,8 +376,8 @@ impl Workspace {
             if self.panes.contains_key(&id) || self.joining.contains(&id) {
                 continue;
             }
-            if let Some(i) = self.adopt.iter().position(|(sid, _)| *sid == leaf.sid) {
-                let pane = self.adopt.remove(i).1;
+            if let Some(i) = self.adopt.iter().position(|a| a.sid == leaf.sid) {
+                let pane = self.adopt.remove(i).pane;
                 let focus = pane.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
                 self.focused = Some(id);
@@ -398,6 +422,12 @@ impl Workspace {
                     Ok(joined) if wanted => {
                         let pane = cx.new(|cx| TerminalView::new(joined, size, cx));
                         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+                        let hidden = w
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.root.as_ref())
+                            .is_some_and(|r| hidden_leaves(r).contains(&id));
+                        pane.update(cx, |p, _| p.hide(hidden));
                         w.panes.insert(id, pane);
                     }
                     Ok(joined) => joined.link.leave(),
@@ -432,6 +462,7 @@ impl Workspace {
         }
         let size = Size { rows: 24, cols: 80 };
         let (at, generation) = (self.focused, self.generation);
+        let made = matches!(target, Target::New { .. } | Target::Run { name: None, .. });
         cx.spawn_in(window, async move |this, cx| {
             let got = cx
                 .background_executor()
@@ -447,7 +478,11 @@ impl Workspace {
                         };
                         let pane = cx.new(|cx| TerminalView::new(joined, size, cx));
                         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-                        w.adopt.push((leaf.sid, pane));
+                        w.adopt.push(Adopted {
+                            sid: leaf.sid,
+                            pane,
+                            made,
+                        });
                         w.edit(placed(place, at, leaf));
                         w.said = None;
                     }
@@ -914,6 +949,14 @@ fn placed(place: Place, at: Option<NodeId>, leaf: Leaf) -> Edit {
     }
 }
 
+/// the session an edit would put in a pane
+fn placed_sid(e: &Edit) -> Option<Sid> {
+    match e {
+        Edit::Split { leaf, .. } | Edit::Tab { leaf, .. } => Some(leaf.sid),
+        _ => None,
+    }
+}
+
 /// a split's shares with the divider after `part` moved to `at`, a fraction of the split: the two parts beside it
 /// share their room anew, each keeping at least a little
 fn dragged(shares: &[u16], part: usize, at: f32) -> Vec<u16> {
@@ -1071,7 +1114,7 @@ fn main() {
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Target, Want, asked, default_layout, dragged,
-        hidden_leaves, listed_layouts, placed,
+        hidden_leaves, listed_layouts, placed, placed_sid,
     };
     use delish::layout::{Edit, Tree, WHOLE};
     use delish::msg::LayoutEntry;
@@ -1233,6 +1276,10 @@ mod tests {
             placed(Place::Tab, Some(9), leaf(4)),
             Edit::Tab { at: Some(9), .. }
         ));
+        for place in [Place::Across, Place::Down, Place::Tab] {
+            assert_eq!(placed_sid(&placed(place, None, leaf(5))), Some([5; 16]));
+        }
+        assert_eq!(placed_sid(&Edit::Remove { node: 1 }), None);
     }
 
     #[test]

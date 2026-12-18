@@ -4,7 +4,7 @@
 use std::net::Shutdown;
 use std::sync::mpsc::Sender;
 
-use delish::layout::{Edit, Node};
+use delish::layout::{Edit, Lid, Node};
 use delish::msg::{self, Msg};
 use delish::sock;
 
@@ -41,6 +41,7 @@ impl Want {
 /// the layout as its owner sent it last
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
+    pub lid: Lid,
     pub name: String,
     pub host: String,
     pub root: Option<Node>,
@@ -49,7 +50,8 @@ pub struct View {
 pub enum Heard {
     View(View),
     /// an edit of this window's the owner could not make, and why
-    Unedited(String),
+    /// an edit of this window's refused, and why
+    Unedited(String, Edit),
     /// the layout was closed, by whom
     Closed(String),
     /// the stream to the owner is gone, and why
@@ -88,8 +90,17 @@ fn joining(want: Want) -> Result<(View, Held), String> {
     msg::write(&mut stream, &want.request()).map_err(|e| e.to_string())?;
     let first = match msg::read(&mut stream).map_err(|e| e.to_string())? {
         Some(Msg::Layout {
-            name, host, root, ..
-        }) => View { name, host, root },
+            lid,
+            name,
+            host,
+            root,
+            ..
+        }) => View {
+            lid,
+            name,
+            host,
+            root,
+        },
         Some(Msg::Error(why) | Msg::Lost { why }) => return Err(why),
         Some(other) => return Err(format!("delishd answered with {other:?}")),
         None => return Err("delishd closed the stream".into()),
@@ -105,9 +116,18 @@ fn joining(want: Want) -> Result<(View, Held), String> {
             };
             let h = match m {
                 Msg::Layout {
-                    name, host, root, ..
-                } => Heard::View(View { name, host, root }),
-                Msg::Unedited { why } => Heard::Unedited(why),
+                    lid,
+                    name,
+                    host,
+                    root,
+                    ..
+                } => Heard::View(View {
+                    lid,
+                    name,
+                    host,
+                    root,
+                }),
+                Msg::Unedited { why, edit } => Heard::Unedited(why, edit),
                 Msg::Closed { by } => break Heard::Closed(by),
                 Msg::Lost { why } => break Heard::Lost(why),
                 other => {

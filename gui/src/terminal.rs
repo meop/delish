@@ -10,7 +10,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
-use delish::msg::Size;
+use delish::msg::{Sid, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -38,6 +38,7 @@ impl EventListener for Replies {
 }
 
 pub struct TerminalView {
+    pub sid: Sid,
     pub name: String,
     pub host: String,
     term: Term<Replies>,
@@ -150,6 +151,7 @@ impl TerminalView {
         })
         .detach();
         TerminalView {
+            sid: joined.sid,
             name: joined.name,
             host: joined.host,
             term: Term::new(config, &dims(size), replies.clone()),
@@ -219,6 +221,10 @@ impl TerminalView {
 
     pub fn leave(&mut self) {
         self.link.leave();
+    }
+
+    pub fn close(&mut self) {
+        self.link.close();
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
