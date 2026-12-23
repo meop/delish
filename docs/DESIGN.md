@@ -142,28 +142,44 @@ dropped so nothing a client names can forge a line.
   thread, which sends the input the session lacks and the pane's current size before anything newer, so order holds and
   a resize during a reconnect is not lost.
 - **A pane is a client** with its own id; leaving a pane leaves its session running.
-- **A window is one layout** (`owner.rs`): it joins the layout (named, else this machine's free one left last, else a
-  new one) and draws each view its owner sends, joining a pane for each leaf by sid and leaving panes no leaf has. A
-  pane it opens itself is joined first and its edit sent after, so the view adopts it by sid rather than joining twice.
-  Edits wait on the owner; a drag shows its shares at once and sends them on drop. A lost owner leaves the last view up,
-  edits refused, and is joined again every 2 s by name; a layout by that name with another id, or none by that name,
-  means the one lost is gone, and the window lets go. A session this window opened for a refused edit is closed. An app
-  joined to a group that collapses into its last node follows that node.
+- **A window holds layouts**, each in a tab of its own (`owner.rs`, `Open` in `main.rs`): it joins each layout (named,
+  else this machine's free one left last, else a new one) and draws each view its owner sends, joining a pane for each
+  leaf by sid and leaving panes no leaf has. Each open layout has an id of the window's own, never used again, so an
+  answer for a layout the window has let go finds nothing and is dropped. The layouts not shown keep their panes,
+  hidden, as panes in tabs not shown are, so they do not size their sessions. The same layout opened twice at once is
+  kept once, by its lid. A pane it opens itself is joined first and its edit sent after, so the view adopts it by sid
+  rather than joining twice. Edits wait on the owner; a drag shows its shares at once and sends them on drop. A lost
+  owner leaves the last view up, edits refused, and is joined again every 2 s by name; a layout by that name with
+  another id, or none by that name, means the one lost is gone, and its tab goes. A session this window opened for a
+  refused edit is closed. An app joined to a group that collapses into its last node follows that node.
 - **Keys:** typed text goes through the system's input method (gpui's input handler), so an IME composes it at the
   cursor and what it commits is sent. A held key repeats its text itself, not through the input method, as a terminal
   must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys
   are sent as a kitty keyboard terminal sends them, for the hub to fit to each program. On macOS keys with Cmd are the
   app's.
-- **The list is by view:** this window's layout as it is laid out, the other layouts with their sessions, then each
-  host's sessions. Renames are `delishd`'s `Rename` and `LayoutRename`, a layout's close its `LayoutClose`. A session is
-  closed through a stream to it by sid, its pane's or one joined for the close at the largest size (the session is as
+- **The list is two trees alike:** LAYOUTS, each open layout as its tree and each other one by its sids (the listing has
+  no tree, and joining one to see it would count it as open in a window), then SESSIONS by host. Renames are `delishd`'s
+  `Rename` and `LayoutRename` (a split's or group's, the edit `Rename`), a layout's close its `LayoutClose`. A session
+  is closed through a stream to it by sid, its pane's or one joined for the close at the largest size (the session is as
   small as its smallest client), never by `Close`'s name, which finds this machine's session of that name first.
+- **Words are delish's:** a pane, tab, group or layout is left (`Leave`), its sessions running on; a session is closed
+  (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which.
 - **Drops are edits:** a session or pane dropped on a pane is a `Split` beside it on the side it was dropped near, or a
-  `Tab` in the middle. The tree has no move: a pane moved is added at its new place, and taken from its old one only
-  once a view has its session in one more pane, so a refused add leaves it where it was.
-- **Menus and dialogs** are gpui-component's: the app's menus are the platform's on macOS and drawn in the window on
-  Linux and Windows, from one list of actions. Keys stay the window's own, caught before the pane, so the menus show
-  none.
+  `Tab` in the middle. The tree has no move and no edit adding a subtree: a pane moved is added at its new place, and
+  taken from its old one only once a view has its session in one more pane, so a refused add leaves it where it was. A
+  group dropped puts its first session as a pane would go, and once a view has that pane (the newest on the session, as
+  node ids only grow) the others in tabs after it, last first so they keep their order; from the layout shown, the group
+  is then left where it was. A group dropped on the layouts' tabs is a new layout holding it (`LayoutNew` with a root),
+  as it is; a layout dropped there is opened.
+- **Sizes chosen** (`arrange.rs`): Even is a `Sizes` edit for each split not already even; a pane's width or height is a
+  share of its nearest split across or down, the other parts sharing the rest as they did.
+- **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` above the list holds what has no place to
+  right-click (a new layout, Even, the look), and a right click holds the rest. macOS keeps its own bar, with Quit. Keys
+  stay the window's own, caught before the pane.
+- **The look** (`look.rs`): a theme colors the window, gpui-component's theme and the terminal's sixteen colors alike; a
+  font is one of this machine's families whose `i` and `M` are as wide, found off the main thread once the window is up,
+  as gpui panics on a family it cannot find. The choice, size and the list's width are `key value` lines in
+  `~/.delish/gui`, as delish's other files are lines; a family missing on this machine falls back to the first known.
 - **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
   the hub's, the pane's grid only mirrors it.
 - **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.

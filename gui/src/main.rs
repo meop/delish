@@ -308,12 +308,26 @@ impl Open {
 }
 
 /// a pane or section dragged to a new place, waiting for the owner to put it there
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Moving {
-    sid: Sid,
     from: NodeId,
-    /// the panes on the session when it was dropped
-    panes: usize,
+    /// each session it holds, and the panes the session has once it is in its new place too
+    wants: Vec<(Sid, usize)>,
+}
+
+impl Moving {
+    /// what `from` holds, each session wanted in one more pane than `root` has it in for each of its panes there
+    fn of(from: NodeId, held: &Node, root: Option<&Node>) -> Moving {
+        let count = |sid: Sid, n: &Node| n.leaves().iter().filter(|(_, l)| l.sid == sid).count();
+        let mut wants: Vec<(Sid, usize)> = Vec::new();
+        for (_, l) in held.leaves() {
+            if !wants.iter().any(|(s, _)| *s == l.sid) {
+                let now = root.map_or(0, |r| count(l.sid, r));
+                wants.push((l.sid, now + count(l.sid, held)));
+            }
+        }
+        Moving { from, wants }
+    }
 }
 
 /// what a view means for a pane being moved: taken out of where it was, still waited for, or let be as the place it
@@ -332,8 +346,10 @@ fn moved(m: &Moving, root: Option<&Node>) -> Moved {
     if root.find(m.from).is_none() {
         return Moved::Gone;
     }
-    let panes = root.leaves().iter().filter(|(_, l)| l.sid == m.sid).count();
-    if panes > m.panes {
+    let leaves = root.leaves();
+    let placed =
+        |&(sid, want): &(Sid, usize)| leaves.iter().filter(|(_, l)| l.sid == sid).count() >= want;
+    if m.wants.iter().all(placed) {
         Moved::TakeOut(m.from)
     } else {
         Moved::Wait
@@ -653,7 +669,7 @@ impl Workspace {
                         a.pane
                             .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
                     }
-                    o.moving.retain(|m| m.sid != sid);
+                    o.moving.retain(|m| m.wants.iter().all(|(s, _)| *s != sid));
                     o.following.retain(|f| f.sid != sid);
                 }
                 self.said = Some(why);
@@ -880,10 +896,10 @@ impl Workspace {
 
     /// an edit of the layout shown
     fn edit(&mut self, e: Edit) {
-        if let Some(o) = self.cur()
-            && let Err(why) = o.edit(e)
-        {
-            self.said = Some(why);
+        match self.cur().map(|o| o.edit(e)) {
+            Some(Ok(())) => {}
+            Some(Err(why)) => self.said = Some(why),
+            None => self.said = Some("no layout is open: + above opens one".into()),
         }
     }
 
@@ -953,12 +969,10 @@ impl Workspace {
         };
         let Some(o) = self.cur_mut() else { return };
         let panes = o.on(head.sid);
+        // taken from its place only once every session in it has its new pane
         if let Some(from) = from {
-            o.moving.push(Moving {
-                sid: head.sid,
-                from,
-                panes,
-            });
+            let m = Moving::of(from, node, o.root());
+            o.moving.push(m);
         }
         if !rest.is_empty() {
             o.following.push(Following {
@@ -981,19 +995,17 @@ impl Workspace {
             Carried::Session(leaf) => self.edit(dropped(zone, at, leaf)),
             Carried::Pane { node, .. } if node == at => {}
             Carried::Pane { node, leaf } => {
-                if let Some(o) = self.cur_mut() {
-                    let panes = o.on(leaf.sid);
-                    o.moving.push(Moving {
-                        sid: leaf.sid,
-                        from: node,
-                        panes,
-                    });
+                if let Some(o) = self.cur_mut()
+                    && let Some(held) = o.root().and_then(|r| r.find(node))
+                {
+                    let m = Moving::of(node, held, o.root());
+                    o.moving.push(m);
                 }
                 self.edit(dropped(zone, at, leaf));
             }
             Carried::Section { node, from } => {
-                // never into itself
-                if node.find(at).is_none() {
+                // never into itself; another layout's ids are of another tree
+                if from.is_none() || node.find(at).is_none() {
                     self.put_section(&node, from, |leaf| dropped(zone, at, leaf));
                 }
             }
@@ -1601,11 +1613,12 @@ mod tests {
         t.apply(placed(Place::Across, None, leaf(1))).unwrap();
         t.apply(placed(Place::Across, None, leaf(2))).unwrap();
         let (s1, s2) = (t.leaves()[0].0, t.leaves()[1].0);
-        let m = Moving {
-            sid: [1; 16],
-            from: s1,
-            panes: 1,
-        };
+        let m = Moving::of(
+            s1,
+            t.root.as_ref().unwrap().find(s1).unwrap(),
+            t.root.as_ref(),
+        );
+        assert_eq!(m.wants, [([1; 16], 2)]);
         assert_eq!(
             moved(&m, t.root.as_ref()),
             Moved::Wait,
@@ -1616,6 +1629,29 @@ mod tests {
         t.apply(Edit::Remove { node: s1 }).unwrap();
         assert_eq!(moved(&m, t.root.as_ref()), Moved::Gone);
         assert_eq!(moved(&m, None), Moved::Gone);
+    }
+
+    #[test]
+    fn a_moved_group_leaves_its_place_only_once_every_session_in_it_is_placed_again() {
+        use super::{Moved, Moving, moved};
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
+        let group = t.root.as_ref().unwrap().id;
+        t.apply(placed(Place::Across, Some(group), leaf(3)))
+            .unwrap();
+        let s3 = t.leaves()[2].0;
+        let root = t.root.clone().unwrap();
+        let m = Moving::of(group, root.find(group).unwrap(), Some(&root));
+        t.apply(dropped(Zone::Middle, s3, leaf(1))).unwrap();
+        assert_eq!(
+            moved(&m, t.root.as_ref()),
+            Moved::Wait,
+            "s2 not yet, or refused"
+        );
+        t.apply(dropped(Zone::Middle, s3, leaf(2))).unwrap();
+        assert_eq!(moved(&m, t.root.as_ref()), Moved::TakeOut(group));
     }
 
     #[test]

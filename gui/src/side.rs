@@ -219,7 +219,7 @@ impl Workspace {
                 }
                 for s in self.listed.iter().filter(|s| s.host == host).cloned() {
                     let here = mine.contains(&s.sid);
-                    list = list.child(self.session_row(s, 2, here, p, cx));
+                    list = list.child(self.session_row(s, &format!("H{host}"), 2, here, p, cx));
                 }
             }
         }
@@ -352,9 +352,11 @@ impl Workspace {
                 }
             }
             None => {
-                for sid in &l.sids {
+                let mut seen = HashSet::new();
+                for sid in l.sids.iter().filter(|s| seen.insert(**s)) {
                     if let Some(s) = self.listed.iter().find(|s| s.sid == *sid).cloned() {
-                        out.push(self.session_row(s, 2, false, p, cx).into_any_element());
+                        let row = self.session_row(s, &key, 2, false, p, cx);
+                        out.push(row.into_any_element());
                     }
                 }
             }
@@ -521,6 +523,7 @@ impl Workspace {
     fn session_row(
         &self,
         s: Listed,
+        under: &str,
         depth: usize,
         here: bool,
         p: &Palette,
@@ -535,7 +538,7 @@ impl Workspace {
             format!("{}@{}\n{}", s.name, s.host, s.command)
         };
         let clicked = s.clone();
-        let key = format!("S{}-{}", depth, crate::log::short(&s.sid));
+        let key = format!("{under}/{}", crate::log::short(&s.sid));
         self.row(&key, depth, None, p, cx)
             .tooltip(tip(full))
             .child(
