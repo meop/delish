@@ -1,29 +1,26 @@
-//! delish's GUI: every session and layout in the graph in a list, and a window that is one layout, its splits, tabs
-//! and panes kept by the layout's host and each pane a session.
+//! delish's GUI: every session and layout in the graph in a list, beside the layouts open in the window, each in a tab
+//! of its own: its splits, tabs and panes kept by the layout's host, and each pane a session.
 #![windows_subsystem = "windows"]
 
+mod arrange;
 mod link;
 mod log;
+mod look;
 mod menus;
 mod owner;
 mod side;
 mod terminal;
+mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
 use delish::msg::{Key, LayoutEntry, Sid, Size};
-use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use link::Target;
 use log::log;
-use menus::item;
 use owner::Want;
 use terminal::TerminalView;
 
@@ -60,25 +57,67 @@ struct ListedLayout {
     apps: u32,
     /// its panes' sessions, by name where the listing has them
     sessions: Vec<String>,
+    sids: Vec<Sid>,
 }
 
-/// what a drag into the layout carries: a listed session, or a pane moved from where it is
+/// what a drag carries
 #[derive(Clone)]
 enum Carried {
+    /// a session, from the list or a layout not shown: joined where it is dropped
     Session(Leaf),
+    /// a pane of the layout shown: moved where it is dropped
     Pane { node: NodeId, leaf: Leaf },
+    /// a split or tab group: its sessions joined where it is dropped, the first there and the rest in tabs beside it,
+    /// and moved when it is the shown layout's (`from`). On the layouts' bar, a layout of its own, as it is
+    Section { node: Node, from: Option<NodeId> },
+    /// a layout, opened in a tab of the window
+    Layout { name: String, host: String },
 }
 
-/// what is drawn under the pointer while a session or pane is dragged
+impl Carried {
+    fn label(&self) -> String {
+        match self {
+            Carried::Session(l) | Carried::Pane { leaf: l, .. } => l.label.clone(),
+            Carried::Section { node, .. } => format!("{} panes", node.leaves().len()),
+            Carried::Layout { name, host } => format!("{name}@{host}"),
+        }
+    }
+
+    /// the layout it makes on its own, dropped on the layouts' bar
+    fn wanted(&self) -> Want {
+        let root = match self {
+            Carried::Layout { name, host } => {
+                return Want::Join {
+                    name: name.clone(),
+                    host: Some(host.clone()),
+                };
+            }
+            Carried::Section { node, .. } => node.clone(),
+            Carried::Session(leaf) | Carried::Pane { leaf, .. } => Node {
+                id: 0,
+                name: leaf.label.clone(),
+                kind: Kind::Pane(leaf.clone()),
+            },
+        };
+        Want::New {
+            name: None,
+            host: None,
+            root: Some(root),
+        }
+    }
+}
+
+/// what is drawn under the pointer while something is dragged
 struct Carrying(String);
 
 impl Render for Carrying {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = look::palette(cx);
         div()
             .px_2()
             .py_1()
-            .bg(rgb(0x373b41))
-            .text_color(rgb(0xc5c8c6))
+            .bg(rgb(p.raised))
+            .text_color(rgb(p.fg))
             .text_sm()
             .child(self.0.clone())
     }
@@ -162,13 +201,13 @@ impl Render for Dragging {
     }
 }
 
-struct Workspace {
-    listed: Vec<Listed>,
-    hosts: Vec<String>,
-    layouts: Vec<ListedLayout>,
-    /// the layout this window is, while its owner is reached
+/// a layout open in the window, in a tab of its own
+struct Open {
+    /// this window's own for it, never used again: an answer about a layout let go finds none
+    id: u64,
+    /// the layout, while its owner is reached
     held: Option<owner::Held>,
-    /// the layout as its owner sent it last
+    /// the layout as its owner sent it last; none until it is joined
     view: Option<owner::View>,
     /// why the layout's owner cannot be reached, while it cannot: the last view stays, and edits wait
     away: Option<String>,
@@ -180,25 +219,95 @@ struct Workspace {
     focused: Option<NodeId>,
     /// a split's shares as a drag left them, until the owner's view has them
     dragged: HashMap<NodeId, Vec<u16>>,
-    /// counts the layouts this window has been: an answer about an earlier one is let go
-    generation: u64,
-    /// why the last thing asked failed
-    said: Option<String>,
-    /// why the sessions cannot be listed, until they can
-    unlisted: Option<String>,
-    sidebar_w: f32,
-    sidebar_shown: bool,
-    /// the pane and zone a drag is over
-    zone: Option<(NodeId, Zone)>,
-    /// the window's own, for its menus' actions while no pane has focus
-    focus_handle: FocusHandle,
-    /// the menu bar Linux and Windows draw in the window
-    bar: Option<Entity<AppMenuBar>>,
-    /// panes being moved: each is taken out of its place once a view has its session in one more pane
+    /// panes and sections being moved: each is taken out of its place once a view has its session in one more pane
     moving: Vec<Moving>,
+    /// sessions to put in tabs beside a pane once a view has it
+    following: Vec<Following>,
 }
 
-/// a pane dragged to a new place, waiting for the owner to put it there
+impl Open {
+    fn new(id: u64) -> Self {
+        Open {
+            id,
+            held: None,
+            view: None,
+            away: None,
+            panes: HashMap::new(),
+            joining: HashSet::new(),
+            adopt: Vec::new(),
+            focused: None,
+            dragged: HashMap::new(),
+            moving: Vec::new(),
+            following: Vec::new(),
+        }
+    }
+
+    fn root(&self) -> Option<&Node> {
+        self.view.as_ref()?.root.as_ref()
+    }
+
+    fn named(&self) -> Option<(String, String)> {
+        self.view.as_ref().map(|v| (v.name.clone(), v.host.clone()))
+    }
+
+    fn title(&self) -> String {
+        self.view
+            .as_ref()
+            .map_or_else(|| "joining…".into(), |v| format!("{}@{}", v.name, v.host))
+    }
+
+    fn unreached(&self) -> String {
+        format!(
+            "{} cannot be changed while its host is out of reach",
+            self.title()
+        )
+    }
+
+    fn edit(&self, e: Edit) -> Result<(), String> {
+        match &self.held {
+            Some(h) => {
+                h.edit(e);
+                Ok(())
+            }
+            None => Err(self.unreached()),
+        }
+    }
+
+    /// its panes leave their sessions, which run on
+    fn let_go(&mut self, cx: &mut App) {
+        self.held = None;
+        let adopted = self.adopt.drain(..).map(|a| a.pane);
+        for pane in self.panes.drain().map(|(_, p)| p).chain(adopted) {
+            pane.update(cx, |p, _| p.leave());
+        }
+    }
+
+    /// the session in a pane, by name and host, as it is now
+    fn pane_session(&self, id: NodeId, cx: &App) -> Option<(String, String)> {
+        let p = self.panes.get(&id)?.read(cx);
+        Some((p.name.clone(), p.host.clone()))
+    }
+
+    /// a split's shares as shown: a drag's, else the owner's
+    fn shares(&self, split: NodeId) -> Option<Vec<u16>> {
+        if let Some(d) = self.dragged.get(&split) {
+            return Some(d.clone());
+        }
+        match &self.root()?.find(split)?.kind {
+            Kind::Split { sizes, .. } => Some(sizes.clone()),
+            _ => None,
+        }
+    }
+
+    /// the panes on a session
+    fn on(&self, sid: Sid) -> usize {
+        self.root().map_or(0, |r| {
+            r.leaves().iter().filter(|(_, l)| l.sid == sid).count()
+        })
+    }
+}
+
+/// a pane or section dragged to a new place, waiting for the owner to put it there
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Moving {
     sid: Sid,
@@ -231,6 +340,65 @@ fn moved(m: &Moving, root: Option<&Node>) -> Moved {
     }
 }
 
+/// the rest of a dropped section's sessions, waiting for its first to be in a view
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Following {
+    sid: Sid,
+    panes: usize,
+    rest: Vec<Leaf>,
+}
+
+/// the edits that put the rest in tabs after the first's new pane, in their order, once a view has it; none while it
+/// does not
+fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
+    let ids: Vec<NodeId> = root?
+        .leaves()
+        .into_iter()
+        .filter(|(_, l)| l.sid == f.sid)
+        .map(|(id, _)| id)
+        .collect();
+    if ids.len() <= f.panes {
+        return None;
+    }
+    // ids only grow: the newest pane is the one made for it
+    let at = *ids.iter().max()?;
+    // each goes right after the pane, so the last goes first
+    Some(
+        f.rest
+            .iter()
+            .rev()
+            .map(|leaf| Edit::Tab {
+                at: Some(at),
+                leaf: leaf.clone(),
+            })
+            .collect(),
+    )
+}
+
+struct Workspace {
+    listed: Vec<Listed>,
+    hosts: Vec<String>,
+    layouts: Vec<ListedLayout>,
+    open: Vec<Open>,
+    /// the index in `open` of the layout shown
+    shown: usize,
+    next: u64,
+    /// why the last thing asked failed
+    said: Option<String>,
+    /// why the sessions cannot be listed, until they can
+    unlisted: Option<String>,
+    sidebar_w: f32,
+    sidebar_shown: bool,
+    /// the pane and zone a drag is over
+    zone: Option<(NodeId, Zone)>,
+    /// whether a drag is over the layouts' bar
+    over_bar: bool,
+    /// the window's own, for its keys while no pane has focus
+    focus_handle: FocusHandle,
+    /// the list's rows folded, or unfolded where a row starts folded
+    folded: HashMap<String, bool>,
+}
+
 impl Workspace {
     fn new(cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
@@ -247,24 +415,34 @@ impl Workspace {
             listed: Vec::new(),
             hosts: Vec::new(),
             layouts: Vec::new(),
-            held: None,
-            view: None,
-            away: None,
-            panes: HashMap::new(),
-            joining: HashSet::new(),
-            adopt: Vec::new(),
-            focused: None,
-            dragged: HashMap::new(),
-            generation: 0,
+            open: Vec::new(),
+            shown: 0,
+            next: 0,
             said: None,
             unlisted: None,
-            sidebar_w: 240.,
+            sidebar_w: look::get(cx).width,
             sidebar_shown: true,
             zone: None,
+            over_bar: false,
             focus_handle: cx.focus_handle(),
-            bar: (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx)),
-            moving: Vec::new(),
+            folded: HashMap::new(),
         }
+    }
+
+    fn cur(&self) -> Option<&Open> {
+        self.open.get(self.shown)
+    }
+
+    fn cur_mut(&mut self) -> Option<&mut Open> {
+        self.open.get_mut(self.shown)
+    }
+
+    fn by(&mut self, id: u64) -> Option<&mut Open> {
+        self.open.iter_mut().find(|o| o.id == id)
+    }
+
+    fn shown_root(&self) -> Option<Node> {
+        self.cur().and_then(|o| o.root().cloned())
     }
 
     fn listed(&mut self, got: std::io::Result<link::Graph>, cx: &mut Context<Self>) {
@@ -307,7 +485,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// this window made the layout `want` asks for, its panes and edits the new one's
+    /// the layout `want` asks for, in a tab of its own and shown, the sessions `then` names added to it; one open
+    /// already is shown
     fn open_layout(
         &mut self,
         want: Want,
@@ -315,25 +494,59 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.let_go(cx);
-        let generation = self.generation;
+        if let Want::Join {
+            name,
+            host: Some(host),
+        } = &want
+            && let Some(i) = self
+                .open
+                .iter()
+                .position(|o| o.named() == Some((name.clone(), host.clone())))
+        {
+            self.show_layout(i, window, cx);
+            for t in then {
+                self.add(t, Place::Across, window, cx);
+            }
+            return;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.open.push(Open::new(id));
+        self.show_layout(self.open.len() - 1, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let got = cx
                 .background_executor()
                 .spawn(async move { owner::join(want) })
                 .await;
             let _ = this.update_in(cx, |w, window, cx| {
-                if w.generation != generation {
-                    return;
-                }
                 match got {
                     Ok((view, held)) => {
-                        w.held_layout(view, held, window, cx);
+                        if w.by(id).is_none() {
+                            return;
+                        }
+                        // the same layout opened twice at once, as by two clicks: the first keeps it
+                        let twin = w
+                            .open
+                            .iter()
+                            .find(|o| {
+                                o.id != id && o.view.as_ref().is_some_and(|v| v.lid == view.lid)
+                            })
+                            .map(|o| o.id);
+                        if let Some(keep) = twin {
+                            w.drop_layout(id, cx);
+                            let i = w.open.iter().position(|o| o.id == keep).unwrap_or(0);
+                            w.show_layout(i, window, cx);
+                            return;
+                        }
+                        w.held_layout(id, view, held, window, cx);
                         for t in then {
                             w.add(t, Place::Across, window, cx);
                         }
                     }
-                    Err(why) => w.said = Some(why),
+                    Err(why) => {
+                        w.drop_layout(id, cx);
+                        w.said = Some(why);
+                    }
                 }
                 cx.notify();
             });
@@ -341,38 +554,72 @@ impl Workspace {
         .detach();
     }
 
-    /// the layout this window was, let go: its panes leave their sessions, which run on
-    fn let_go(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.held = None;
-        self.view = None;
-        self.away = None;
-        self.dragged.clear();
-        self.joining.clear();
-        let adopted = self.adopt.drain(..).map(|a| a.pane);
-        for pane in self.panes.drain().map(|(_, p)| p).chain(adopted) {
-            pane.update(cx, |p, _| p.leave());
+    /// the layout `idx` shown, the others' panes hidden
+    fn show_layout(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = idx.min(self.open.len().saturating_sub(1));
+        self.zone = None;
+        self.hidden(cx);
+        let title = self
+            .cur()
+            .map_or_else(|| "delish".into(), |o| format!("{} · delish", o.title()));
+        window.set_window_title(&title);
+        if let Some(f) = self.cur().and_then(|o| o.focused) {
+            self.focus(f, window, cx);
         }
-        self.focused = None;
-        self.moving.clear();
+        cx.notify();
+    }
+
+    /// each pane told whether it is hidden: every pane of a layout not shown, and those in tabs not shown
+    fn hidden(&self, cx: &mut App) {
+        for (i, o) in self.open.iter().enumerate() {
+            let hidden = o.root().map_or_else(HashSet::new, hidden_leaves);
+            for (id, pane) in &o.panes {
+                let hide = i != self.shown || hidden.contains(id);
+                pane.update(cx, |p, _| p.hide(hide));
+            }
+        }
+    }
+
+    /// the layout's tab gone from the window, its panes leaving their sessions; the layout stays on its host
+    fn drop_layout(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(i) = self.open.iter().position(|o| o.id == id) else {
+            return;
+        };
+        let mut o = self.open.remove(i);
+        o.let_go(cx);
+        if self.shown > i || self.shown >= self.open.len() {
+            self.shown = self.shown.saturating_sub(1);
+        }
+        self.hidden(cx);
+        cx.notify();
+    }
+
+    /// the layout left: this window no longer has it, and it runs on for every other
+    fn leave_layout(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(o) = self.by(id) {
+            log(&format!("layout {}: left", o.title()));
+        }
+        self.drop_layout(id, cx);
+        self.show_layout(self.shown, window, cx);
     }
 
     fn held_layout(
         &mut self,
+        id: u64,
         view: owner::View,
         held: owner::Held,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let heard = held.heard.clone();
-        self.held = Some(held);
-        self.away = None;
-        let generation = self.generation;
+        let Some(o) = self.by(id) else { return };
+        o.held = Some(held);
+        o.away = None;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(h) = heard.recv().await {
                 let gone = this
                     .update_in(cx, |w, window, cx| {
-                        w.generation != generation || w.heard(h, window, cx)
+                        w.by(id).is_none() || w.heard(id, h, window, cx)
                     })
                     .unwrap_or(true);
                 if gone {
@@ -381,42 +628,52 @@ impl Workspace {
             }
         })
         .detach();
-        self.viewed(view, window, cx);
+        self.viewed(id, view, window, cx);
     }
 
     /// what the layout's owner said; whether this window is done hearing it
-    fn heard(&mut self, h: owner::Heard, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn heard(
+        &mut self,
+        id: u64,
+        h: owner::Heard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let done = match h {
             owner::Heard::View(v) => {
-                self.viewed(v, window, cx);
+                self.viewed(id, v, window, cx);
                 false
             }
             owner::Heard::Unedited(why, edit) => {
-                if let Some(sid) = placed_sid(&edit)
-                    && let Some(i) = self.adopt.iter().position(|a| a.sid == sid)
+                if let Some(o) = self.by(id)
+                    && let Some(sid) = placed_sid(&edit)
                 {
-                    let a = self.adopt.remove(i);
-                    a.pane
-                        .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
-                }
-                if let Some(sid) = placed_sid(&edit) {
-                    self.moving.retain(|m| m.sid != sid);
+                    if let Some(i) = o.adopt.iter().position(|a| a.sid == sid) {
+                        let a = o.adopt.remove(i);
+                        a.pane
+                            .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
+                    }
+                    o.moving.retain(|m| m.sid != sid);
+                    o.following.retain(|f| f.sid != sid);
                 }
                 self.said = Some(why);
                 false
             }
             owner::Heard::Closed(by) => {
-                let name = self.title();
+                let name = self.by(id).map(|o| o.title()).unwrap_or_default();
                 log(&format!("layout {name} closed by {by}"));
-                self.let_go(cx);
+                self.drop_layout(id, cx);
+                self.show_layout(self.shown, window, cx);
                 self.said = Some(format!("{name} was closed by {by}"));
                 true
             }
             owner::Heard::Lost(why) => {
-                log(&format!("layout {}: lost: {why}", self.title()));
-                self.held = None;
-                self.away = Some(why);
-                self.rejoin(window, cx);
+                if let Some(o) = self.by(id) {
+                    log(&format!("layout {}: lost: {why}", o.title()));
+                    o.held = None;
+                    o.away = Some(why);
+                }
+                self.rejoin(id, window, cx);
                 true
             }
         };
@@ -424,14 +681,15 @@ impl Workspace {
         done
     }
 
-    /// the layout joined again, by its name on its host, until its owner answers or the window is another's
-    fn rejoin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(v) = &self.view else { return };
+    /// the layout joined again, by its name on its host, until its owner answers or the window lets it go
+    fn rejoin(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = self.by(id).and_then(|o| o.view.clone()) else {
+            return;
+        };
         let want = Want::Join {
             name: v.name.clone(),
             host: Some(v.host.clone()),
         };
-        let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(REJOIN).await;
@@ -442,41 +700,42 @@ impl Workspace {
                     .await;
                 let again = this
                     .update_in(cx, |w, window, cx| {
-                        if w.generation != generation {
+                        let Some(title) = w.by(id).map(|o| o.title()) else {
                             return false;
-                        }
+                        };
+                        let gone =
+                            |w: &mut Workspace,
+                             why: String,
+                             window: &mut Window,
+                             cx: &mut Context<Workspace>| {
+                                log(&why);
+                                w.drop_layout(id, cx);
+                                w.show_layout(w.shown, window, cx);
+                                w.said = Some(why);
+                            };
                         match got {
-                            Ok((view, held))
-                                if w.view.as_ref().is_some_and(|v| v.lid == view.lid) =>
-                            {
+                            Ok((view, held)) if view.lid == v.lid => {
                                 log(&format!("layout {}@{}: back", view.name, view.host));
-                                w.held_layout(view, held, window, cx);
+                                w.held_layout(id, view, held, window, cx);
                                 false
                             }
                             Ok((view, _)) => {
                                 let why = format!(
-                                    "{} is gone: {}@{} is another layout",
-                                    w.title(),
-                                    view.name,
-                                    view.host
+                                    "{title} is gone: {}@{} is another layout",
+                                    view.name, view.host
                                 );
-                                log(&why);
-                                w.let_go(cx);
-                                w.said = Some(why);
-                                cx.notify();
+                                gone(w, why, window, cx);
                                 false
                             }
                             // its host is back without it, as after its delishd restarted
                             Err(why) if why.starts_with("no layout is named") => {
-                                let why = format!("{} is gone: {why}", w.title());
-                                log(&why);
-                                w.let_go(cx);
-                                w.said = Some(why);
-                                cx.notify();
+                                gone(w, format!("{title} is gone: {why}"), window, cx);
                                 false
                             }
                             Err(why) => {
-                                w.away = Some(why);
+                                if let Some(o) = w.by(id) {
+                                    o.away = Some(why);
+                                }
                                 cx.notify();
                                 true
                             }
@@ -491,77 +750,97 @@ impl Workspace {
         .detach();
     }
 
-    fn title(&self) -> String {
-        self.view
-            .as_ref()
-            .map_or_else(|| "delish".into(), |v| format!("{}@{}", v.name, v.host))
-    }
-
     /// a view from the owner: a pane for each leaf, joined to its session by sid unless this window opened it already;
     /// panes no leaf has any more leave; panes in tabs not shown are hidden
-    fn viewed(&mut self, view: owner::View, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(&format!("{}@{} · delish", view.name, view.host));
+    fn viewed(&mut self, id: u64, view: owner::View, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.cur().is_some_and(|o| o.id == id);
+        if shown {
+            window.set_window_title(&format!("{}@{} · delish", view.name, view.host));
+        }
+        let Some(o) = self.by(id) else { return };
         let leaves: Vec<(NodeId, Leaf)> = view.root.as_ref().map_or_else(Vec::new, |r| {
             r.leaves()
                 .into_iter()
                 .map(|(id, l)| (id, l.clone()))
                 .collect()
         });
-        let hidden = view.root.as_ref().map_or_else(HashSet::new, hidden_leaves);
-        for m in std::mem::take(&mut self.moving) {
-            match moved(&m, view.root.as_ref()) {
-                Moved::TakeOut(node) => {
-                    if let Some(h) = &self.held {
-                        h.edit(Edit::Remove { node });
+        for f in std::mem::take(&mut o.following) {
+            match followed(&f, view.root.as_ref()) {
+                Some(edits) => {
+                    for e in edits {
+                        let _ = o.edit(e);
                     }
                 }
-                Moved::Wait => self.moving.push(m),
+                None if view.root.is_some() => o.following.push(f),
+                None => {}
+            }
+        }
+        for m in std::mem::take(&mut o.moving) {
+            match moved(&m, view.root.as_ref()) {
+                Moved::TakeOut(node) => {
+                    let _ = o.edit(Edit::Remove { node });
+                }
+                Moved::Wait => o.moving.push(m),
                 Moved::Gone => {}
             }
         }
-        self.view = Some(view);
-        self.dragged.clear();
+        o.view = Some(view);
+        o.dragged.clear();
         let ids: HashSet<NodeId> = leaves.iter().map(|(id, _)| *id).collect();
         let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
-        for id in self.panes.keys().copied().collect::<Vec<_>>() {
-            if sids.get(&id) != Some(&self.panes[&id].read(cx).sid) {
-                let pane = self.panes.remove(&id).expect("listed");
+        for node in o.panes.keys().copied().collect::<Vec<_>>() {
+            if sids.get(&node) != Some(&o.panes[&node].read(cx).sid) {
+                let pane = o.panes.remove(&node).expect("listed");
                 pane.update(cx, |p, _| {
                     log(&format!("{}@{}: its pane taken out", p.name, p.host));
                     p.leave()
                 });
             }
         }
-        for (id, leaf) in leaves {
-            if self.panes.contains_key(&id) || self.joining.contains(&id) {
+        let mut join = Vec::new();
+        for (node, leaf) in leaves {
+            if o.panes.contains_key(&node) || o.joining.contains(&node) {
                 continue;
             }
-            if let Some(i) = self.adopt.iter().position(|a| a.sid == leaf.sid) {
-                let pane = self.adopt.remove(i).pane;
-                let focus = pane.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
-                self.focused = Some(id);
-                self.panes.insert(id, pane);
+            if let Some(i) = o.adopt.iter().position(|a| a.sid == leaf.sid) {
+                let pane = o.adopt.remove(i).pane;
+                o.focused = Some(node);
+                o.panes.insert(node, pane);
                 continue;
             }
-            self.join_pane(id, leaf, window, cx);
+            join.push((node, leaf));
         }
-        for (id, pane) in &self.panes {
-            let hide = hidden.contains(id);
-            pane.update(cx, |p, _| p.hide(hide));
-        }
-        if self.focused.is_none_or(|f| !ids.contains(&f)) {
-            self.focused = leaves_in_order(self.view.as_ref())
+        let hidden = o.root().map_or_else(HashSet::new, hidden_leaves);
+        if o.focused.is_none_or(|f| !ids.contains(&f)) {
+            o.focused = o
+                .root()
+                .map(|r| r.leaves().into_iter().map(|(id, _)| id).collect::<Vec<_>>())
+                .unwrap_or_default()
                 .into_iter()
                 .find(|id| !hidden.contains(id));
+        }
+        let focused = o.focused;
+        for (node, leaf) in join {
+            self.join_pane(id, node, leaf, window, cx);
+        }
+        self.hidden(cx);
+        if shown && let Some(f) = focused {
+            self.focus(f, window, cx);
         }
         cx.notify();
     }
 
     /// a leaf's session joined into its pane, on another thread, as the answer may come from another host
-    fn join_pane(&mut self, id: NodeId, leaf: Leaf, window: &mut Window, cx: &mut Context<Self>) {
-        self.joining.insert(id);
-        let generation = self.generation;
+    fn join_pane(
+        &mut self,
+        id: u64,
+        node: NodeId,
+        leaf: Leaf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(o) = self.by(id) else { return };
+        o.joining.insert(node);
         let size = Size { rows: 24, cols: 80 };
         let target = Target::Sid {
             sid: leaf.sid,
@@ -574,21 +853,21 @@ impl Workspace {
                 .spawn(async move { link::join(target, size) })
                 .await;
             let _ = this.update_in(cx, |w, _, cx| {
-                w.joining.remove(&id);
-                let wanted = w.generation == generation
-                    && leaves_in_order(w.view.as_ref()).contains(&id)
-                    && !w.panes.contains_key(&id);
+                let Some(o) = w.by(id) else {
+                    if let Ok(joined) = got {
+                        joined.link.leave();
+                    }
+                    return;
+                };
+                o.joining.remove(&node);
+                let wanted =
+                    o.root().and_then(|r| r.find(node)).is_some() && !o.panes.contains_key(&node);
                 match got {
                     Ok(joined) if wanted => {
                         let pane = cx.new(|cx| TerminalView::new(joined, size, cx));
                         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-                        let hidden = w
-                            .view
-                            .as_ref()
-                            .and_then(|v| v.root.as_ref())
-                            .is_some_and(|r| hidden_leaves(r).contains(&id));
-                        pane.update(cx, |p, _| p.hide(hidden));
-                        w.panes.insert(id, pane);
+                        o.panes.insert(node, pane);
+                        w.hidden(cx);
                     }
                     Ok(joined) => joined.link.leave(),
                     Err(why) => w.said = Some(format!("{}: {why}", leaf.label)),
@@ -599,29 +878,29 @@ impl Workspace {
         .detach();
     }
 
-    fn unreached(&self) -> String {
-        format!(
-            "{} cannot be changed while its host is out of reach",
-            self.title()
-        )
-    }
-
+    /// an edit of the layout shown
     fn edit(&mut self, e: Edit) {
-        match &self.held {
-            Some(h) => h.edit(e),
-            None => self.said = Some(self.unreached()),
+        if let Some(o) = self.cur()
+            && let Err(why) = o.edit(e)
+        {
+            self.said = Some(why);
         }
     }
 
     /// a session joined, then put in a pane beside the focused one; the pane is this one once the owner's view has it
     fn add(&mut self, target: Target, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        if self.held.is_none() {
-            self.said = Some(self.unreached());
+        let Some(o) = self.cur() else {
+            self.said = Some("no layout is open: + above opens one".into());
+            cx.notify();
+            return;
+        };
+        if o.held.is_none() {
+            self.said = Some(o.unreached());
             cx.notify();
             return;
         }
         let size = Size { rows: 24, cols: 80 };
-        let (at, generation) = (self.focused, self.generation);
+        let (at, id) = (o.focused, o.id);
         let made = matches!(target, Target::New { .. } | Target::Run { name: None, .. });
         cx.spawn_in(window, async move |this, cx| {
             let got = cx
@@ -630,7 +909,11 @@ impl Workspace {
                 .await;
             let _ = this.update_in(cx, |w, _, cx| {
                 match got {
-                    Ok(joined) if w.generation == generation => {
+                    Ok(joined) => {
+                        let Some(o) = w.by(id) else {
+                            joined.link.leave();
+                            return;
+                        };
                         let leaf = Leaf {
                             sid: joined.sid,
                             host: joined.key,
@@ -638,15 +921,14 @@ impl Workspace {
                         };
                         let pane = cx.new(|cx| TerminalView::new(joined, size, cx));
                         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-                        w.adopt.push(Adopted {
+                        o.adopt.push(Adopted {
                             sid: leaf.sid,
                             pane,
                             made,
                         });
-                        w.edit(placed(place, at, leaf));
-                        w.said = None;
+                        let r = o.edit(placed(place, at, leaf));
+                        w.said = r.err();
                     }
-                    Ok(joined) => joined.link.leave(),
                     Err(e) => w.said = Some(e),
                 }
                 cx.notify();
@@ -656,14 +938,41 @@ impl Workspace {
     }
 
     /// a session already running, put in a pane beside the focused one
-    fn add_listed(&mut self, s: &Listed, place: Place, cx: &mut Context<Self>) {
-        self.edit(placed(place, self.focused, s.leaf()));
+    fn add_listed(&mut self, leaf: Leaf, place: Place, cx: &mut Context<Self>) {
+        let at = self.cur().and_then(|o| o.focused);
+        self.edit(placed(place, at, leaf));
         cx.notify();
+    }
+
+    /// a section's sessions put in, the first by `first` and the rest in tabs after it once it is in a view; moved,
+    /// when `from` is its place in this layout
+    fn put_section(&mut self, node: &Node, from: Option<NodeId>, first: impl FnOnce(Leaf) -> Edit) {
+        let leaves: Vec<Leaf> = node.leaves().into_iter().map(|(_, l)| l.clone()).collect();
+        let Some((head, rest)) = leaves.split_first() else {
+            return;
+        };
+        let Some(o) = self.cur_mut() else { return };
+        let panes = o.on(head.sid);
+        if let Some(from) = from {
+            o.moving.push(Moving {
+                sid: head.sid,
+                from,
+                panes,
+            });
+        }
+        if !rest.is_empty() {
+            o.following.push(Following {
+                sid: head.sid,
+                panes,
+                rest: rest.to_vec(),
+            });
+        }
+        self.edit(first(head.clone()));
     }
 
     /// what a drag carried, dropped on the pane `at`, in the zone the drag was last over; a pane moved leaves where it
     /// was once it is in its new place
-    fn drop_on(&mut self, at: NodeId, c: &Carried, cx: &mut Context<Self>) {
+    fn drop_on(&mut self, at: NodeId, c: &Carried, window: &mut Window, cx: &mut Context<Self>) {
         let zone = match self.zone.take() {
             Some((id, z)) if id == at => z,
             _ => Zone::Middle,
@@ -672,81 +981,99 @@ impl Workspace {
             Carried::Session(leaf) => self.edit(dropped(zone, at, leaf)),
             Carried::Pane { node, .. } if node == at => {}
             Carried::Pane { node, leaf } => {
-                let panes = self
-                    .view
-                    .as_ref()
-                    .and_then(|v| v.root.as_ref())
-                    .map_or(0, |r| {
-                        r.leaves().iter().filter(|(_, l)| l.sid == leaf.sid).count()
+                if let Some(o) = self.cur_mut() {
+                    let panes = o.on(leaf.sid);
+                    o.moving.push(Moving {
+                        sid: leaf.sid,
+                        from: node,
+                        panes,
                     });
-                self.moving.push(Moving {
-                    sid: leaf.sid,
-                    from: node,
-                    panes,
-                });
+                }
                 self.edit(dropped(zone, at, leaf));
             }
+            Carried::Section { node, from } => {
+                // never into itself
+                if node.find(at).is_none() {
+                    self.put_section(&node, from, |leaf| dropped(zone, at, leaf));
+                }
+            }
+            Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
         }
         cx.notify();
     }
 
-    /// the session in a pane, by name and host, as it is now
-    fn pane_session(&self, id: NodeId, cx: &App) -> Option<(String, String)> {
-        let p = self.panes.get(&id)?.read(cx);
-        Some((p.name.clone(), p.host.clone()))
-    }
-
-    fn rename_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((name, host)) = self.focused.and_then(|f| self.pane_session(f, cx)) {
-            self.rename_session(name, Some(host), window, cx);
+    /// what a drag carried, dropped on a layout with no panes
+    fn drop_in_empty(&mut self, c: &Carried, window: &mut Window, cx: &mut Context<Self>) {
+        match c.clone() {
+            Carried::Session(leaf) | Carried::Pane { leaf, .. } => {
+                self.edit(placed(Place::Tab, None, leaf))
+            }
+            Carried::Section { node, .. } => {
+                self.put_section(&node, None, |leaf| placed(Place::Tab, None, leaf))
+            }
+            Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
         }
-    }
-
-    fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(f) = self.focused
-            && let Some((name, host)) = self.pane_session(f, cx)
-        {
-            self.close_session(name, host, side::Closing::Pane(f), window, cx);
-        }
-    }
-
-    fn this_layout(&self) -> Option<(String, String)> {
-        self.view.as_ref().map(|v| (v.name.clone(), v.host.clone()))
+        cx.notify();
     }
 
     /// a new login shell on the pane's host, beside it
     fn beside(&mut self, id: NodeId, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.panes.get(&id).map(|p| p.read(cx).host.clone()) else {
+        let Some(o) = self.cur_mut() else { return };
+        let Some(host) = o.panes.get(&id).map(|p| p.read(cx).host.clone()) else {
             return;
         };
-        self.focused = Some(id);
+        o.focused = Some(id);
         self.add(Target::New { host: Some(host) }, place, window, cx);
     }
 
+    /// every split under `node` shared evenly, or every split of the layout shown
+    fn even(&mut self, node: Option<NodeId>, cx: &mut Context<Self>) {
+        let Some(root) = self.shown_root() else {
+            return;
+        };
+        let Some(n) = node.map_or(Some(&root), |id| root.find(id)) else {
+            return;
+        };
+        for e in arrange::even(n) {
+            self.edit(e);
+        }
+        cx.notify();
+    }
+
+    /// the part holding a pane given a share of its split across or down
+    fn share(&mut self, id: NodeId, across: bool, share: u16, cx: &mut Context<Self>) {
+        if let Some(e) = self
+            .shown_root()
+            .and_then(|r| arrange::share(&r, id, across, share))
+        {
+            self.edit(e);
+            cx.notify();
+        }
+    }
+
     fn shortcut(&mut self, s: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.view.as_ref().and_then(|v| v.root.clone());
+        let root = self.shown_root();
+        let focused = self.cur().and_then(|o| o.focused);
         match s {
-            Shortcut::Place(place) => match self.focused {
-                Some(f) if self.panes.contains_key(&f) => self.beside(f, place, window, cx),
+            Shortcut::Place(place) => match focused {
+                Some(f) if self.cur().is_some_and(|o| o.panes.contains_key(&f)) => {
+                    self.beside(f, place, window, cx)
+                }
                 _ => self.add(Target::New { host: None }, place, window, cx),
             },
             Shortcut::Remove => {
-                if let Some(node) = self.focused {
+                if let Some(node) = focused {
                     self.edit(Edit::Remove { node });
                 }
             }
             Shortcut::Tab(step) => {
-                if let Some((tabs, index)) =
-                    root.as_ref().and_then(|r| tab_step(r, self.focused?, step))
+                if let Some((tabs, index)) = root.as_ref().and_then(|r| tab_step(r, focused?, step))
                 {
                     self.edit(Edit::Show { tabs, index });
                 }
             }
             Shortcut::Focus(step) => {
-                if let Some(id) = root
-                    .as_ref()
-                    .and_then(|r| focus_step(r, self.focused, step))
-                {
+                if let Some(id) = root.as_ref().and_then(|r| focus_step(r, focused, step)) {
                     self.focus(id, window, cx);
                 }
             }
@@ -755,25 +1082,27 @@ impl Workspace {
     }
 
     fn focus(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        self.focused = Some(id);
-        if let Some(p) = self.panes.get(&id) {
+        let Some(o) = self.cur_mut() else { return };
+        o.focused = Some(id);
+        if let Some(p) = o.panes.get(&id) {
             let handle = p.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
         }
     }
 
     fn dragging(&mut self, d: SplitDrag, at: f32, cx: &mut Context<Self>) {
-        let Some(shares) = self.shares(d.split) else {
+        let Some(o) = self.cur_mut() else { return };
+        let Some(shares) = o.shares(d.split) else {
             return;
         };
         if d.part + 1 < shares.len() {
-            self.dragged.insert(d.split, dragged(&shares, d.part, at));
+            o.dragged.insert(d.split, dragged(&shares, d.part, at));
             cx.notify();
         }
     }
 
     fn dropped(&mut self, d: SplitDrag, cx: &mut Context<Self>) {
-        if let Some(sizes) = self.dragged.get(&d.split).cloned() {
+        if let Some(sizes) = self.cur().and_then(|o| o.dragged.get(&d.split).cloned()) {
             self.edit(Edit::Sizes {
                 split: d.split,
                 sizes,
@@ -781,437 +1110,6 @@ impl Workspace {
             cx.notify();
         }
     }
-
-    /// a split's shares as shown: a drag's, else the owner's
-    fn shares(&self, split: NodeId) -> Option<Vec<u16>> {
-        if let Some(d) = self.dragged.get(&split) {
-            return Some(d.clone());
-        }
-        match &self.view.as_ref()?.root.as_ref()?.find(split)?.kind {
-            Kind::Split { sizes, .. } => Some(sizes.clone()),
-            _ => None,
-        }
-    }
-
-    fn node_el(&self, n: &Node, cx: &mut Context<Self>) -> AnyElement {
-        match &n.kind {
-            Kind::Pane(leaf) => self.pane_el(n.id, leaf, cx),
-            Kind::Split { across, parts, .. } => {
-                let shares = self.shares(n.id).unwrap_or_default();
-                let (split, across) = (n.id, *across);
-                let mut group = div().id(("split", split)).size_full().flex();
-                group = if across {
-                    group.flex_row()
-                } else {
-                    group.flex_col()
-                };
-                for (i, part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        group = group.child(divider(split, i - 1, across));
-                    }
-                    let f = shares.get(i).copied().unwrap_or(WHOLE) as f32 / WHOLE as f32;
-                    let cell = div()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(self.node_el(part, cx));
-                    group = group.child(if across {
-                        cell.h_full().w(relative(f))
-                    } else {
-                        cell.w_full().h(relative(f))
-                    });
-                }
-                group
-                    .on_drag_move(cx.listener(move |w, e: &DragMoveEvent<SplitDrag>, _, cx| {
-                        let d = *e.drag(cx);
-                        if d.split != split {
-                            return;
-                        }
-                        let (pos, b) = (e.event.position, e.bounds);
-                        let at = if across {
-                            (pos.x - b.origin.x) / b.size.width
-                        } else {
-                            (pos.y - b.origin.y) / b.size.height
-                        };
-                        w.dragging(d, at, cx);
-                    }))
-                    .on_drop(cx.listener(|w, d: &SplitDrag, _, cx| w.dropped(*d, cx)))
-                    .into_any_element()
-            }
-            Kind::Tabs { active, tabs } => {
-                let group = n.id;
-                let mut bar = div()
-                    .flex()
-                    .bg(rgb(0x151617))
-                    .text_sm()
-                    .text_color(rgb(0x969896));
-                let ws = cx.entity().downgrade();
-                for (i, t) in tabs.iter().enumerate() {
-                    let shown = i == *active;
-                    let stirred = !shown && self.stirred(t, cx);
-                    let tab = t.id;
-                    let title = match (&t.kind, self.panes.get(&tab)) {
-                        (Kind::Pane(_), Some(p)) => p.read(cx).name.clone(),
-                        _ => tab_title(t),
-                    };
-                    let carried = match &t.kind {
-                        Kind::Pane(leaf) => Some(Carried::Pane {
-                            node: tab,
-                            leaf: leaf.clone(),
-                        }),
-                        _ => None,
-                    };
-                    let ws = ws.clone();
-                    bar = bar.child(
-                        div()
-                            .id(("tab", tab))
-                            .flex()
-                            .gap_1()
-                            .px_2()
-                            .cursor_pointer()
-                            .when(shown, |d| d.bg(rgb(0x282a2e)).text_color(rgb(0xc5c8c6)))
-                            .hover(|s| s.bg(rgb(0x2a2c2e)))
-                            .when(stirred, |d| {
-                                d.child(div().text_color(rgb(0xde935f)).child("•"))
-                            })
-                            .child(title.clone())
-                            .on_click(cx.listener(move |w, _, _, cx| {
-                                w.edit(Edit::Show {
-                                    tabs: group,
-                                    index: i as u32,
-                                });
-                                cx.notify();
-                            }))
-                            .when_some(carried, |d, c| {
-                                d.on_drag(c, move |_, _, _, cx| cx.new(|_| Carrying(title.clone())))
-                            })
-                            .context_menu(move |menu, _, _| {
-                                menu.item(item("Close tab", &ws, move |w, _, cx| {
-                                    w.edit(Edit::Remove { node: tab });
-                                    cx.notify();
-                                }))
-                            }),
-                    );
-                }
-                let body = tabs
-                    .get(*active)
-                    .map(|t| self.node_el(t, cx))
-                    .unwrap_or_else(|| div().into_any_element());
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(bar)
-                    .child(div().flex_1().min_h_0().child(body))
-                    .into_any_element()
-            }
-        }
-    }
-
-    /// whether a pane in the node wrote while hidden
-    fn stirred(&self, n: &Node, cx: &App) -> bool {
-        n.leaves()
-            .iter()
-            .any(|(id, _)| self.panes.get(id).is_some_and(|p| p.read(cx).stirred))
-    }
-
-    fn pane_el(&self, id: NodeId, leaf: &Leaf, cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.focused == Some(id);
-        let title = match self.panes.get(&id) {
-            Some(p) => {
-                let p = p.read(cx);
-                format!("{}@{}", p.name, p.host)
-            }
-            None => format!("{}: joining…", leaf.label),
-        };
-        let keys = if cfg!(target_os = "macos") {
-            "Cmd"
-        } else {
-            "Ctrl+Shift"
-        };
-        let button = |name: &'static str, icon: IconName, tip: String| {
-            div()
-                .id((name, id))
-                .px_1()
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3c3e)))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(Icon::new(icon).size_3p5())
-        };
-        let carried = Carried::Pane {
-            node: id,
-            leaf: leaf.clone(),
-        };
-        let dragged_title = title.clone();
-        let header = div()
-            .id(("header", id))
-            .flex()
-            .justify_between()
-            .gap_2()
-            .px_2()
-            .bg(if focused {
-                rgb(0x373b41)
-            } else {
-                rgb(0x282a2e)
-            })
-            .text_color(rgb(0xc5c8c6))
-            .text_sm()
-            .on_drag(carried, move |_, _, _, cx| {
-                cx.new(|_| Carrying(dragged_title.clone()))
-            })
-            .child(div().min_w_0().truncate().child(title))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap_1()
-                    .child(
-                        button(
-                            "across",
-                            IconName::ArrowRight,
-                            format!("split right ({keys}+E)"),
-                        )
-                        .on_click(cx.listener(move |w, _, window, cx| {
-                            w.beside(id, Place::Across, window, cx)
-                        })),
-                    )
-                    .child(
-                        button(
-                            "down",
-                            IconName::ArrowDown,
-                            format!("split down ({keys}+O)"),
-                        )
-                        .on_click(cx.listener(move |w, _, window, cx| {
-                            w.beside(id, Place::Down, window, cx)
-                        })),
-                    )
-                    .child(
-                        button("tab", IconName::Plus, format!("new tab ({keys}+T)")).on_click(
-                            cx.listener(move |w, _, window, cx| {
-                                w.beside(id, Place::Tab, window, cx)
-                            }),
-                        ),
-                    )
-                    .child(
-                        button(
-                            "leave",
-                            IconName::Close,
-                            format!("take out of the layout, the session running on ({keys}+W)"),
-                        )
-                        .on_click(cx.listener(move |w, _, _, cx| {
-                            w.edit(Edit::Remove { node: id });
-                            cx.notify();
-                        })),
-                    ),
-            );
-        let body = match self.panes.get(&id) {
-            Some(p) => div().flex_1().min_h_0().child(p.clone()),
-            None => div().flex_1(),
-        };
-        let zone = self.zone.filter(|(z, _)| *z == id).map(|(_, z)| z);
-        let ws = cx.entity().downgrade();
-        div()
-            .id(("pane", id))
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .capture_any_mouse_down(cx.listener(move |w, _, _, cx| {
-                if w.focused != Some(id) {
-                    w.focused = Some(id);
-                    cx.notify();
-                }
-            }))
-            .on_drag_move(cx.listener(move |w, e: &DragMoveEvent<Carried>, _, cx| {
-                let (pos, b) = (e.event.position, e.bounds);
-                let here = if b.contains(&pos) {
-                    let x = (pos.x - b.origin.x) / b.size.width;
-                    let y = (pos.y - b.origin.y) / b.size.height;
-                    Some((id, zone_at(x, y)))
-                } else {
-                    None
-                };
-                if here.is_some() && w.zone != here {
-                    w.zone = here;
-                    cx.notify();
-                } else if here.is_none() && w.zone.is_some_and(|(z, _)| z == id) {
-                    w.zone = None;
-                    cx.notify();
-                }
-            }))
-            .on_drop(cx.listener(move |w, c: &Carried, _, cx| w.drop_on(id, c, cx)))
-            .child(header)
-            .child(body)
-            .when_some(zone, |d, z| d.child(zone_shade(z)))
-            .context_menu(move |menu, _, _| {
-                menu.item(item("Split right", &ws, move |w, window, cx| {
-                    w.beside(id, Place::Across, window, cx)
-                }))
-                .item(item("Split down", &ws, move |w, window, cx| {
-                    w.beside(id, Place::Down, window, cx)
-                }))
-                .item(item("New tab", &ws, move |w, window, cx| {
-                    w.beside(id, Place::Tab, window, cx)
-                }))
-                .separator()
-                .item(item("Rename session…", &ws, move |w, window, cx| {
-                    if let Some((name, host)) = w.pane_session(id, cx) {
-                        w.rename_session(name, Some(host), window, cx)
-                    }
-                }))
-                .item(item("Take out of the layout", &ws, move |w, _, cx| {
-                    w.edit(Edit::Remove { node: id });
-                    cx.notify();
-                }))
-                .item(item("Close session", &ws, move |w, window, cx| {
-                    if let Some((name, host)) = w.pane_session(id, cx) {
-                        w.close_session(name, host, side::Closing::Pane(id), window, cx)
-                    }
-                }))
-            })
-            .into_any_element()
-    }
-}
-
-/// the part of a pane a drop in its zone would take, shaded
-fn zone_shade(z: Zone) -> Div {
-    let d = div().absolute().bg(rgba(0x81a2be40));
-    match z {
-        Zone::Left => d.left_0().top_0().bottom_0().w(relative(0.5)),
-        Zone::Right => d.right_0().top_0().bottom_0().w(relative(0.5)),
-        Zone::Top => d.left_0().right_0().top_0().h(relative(0.5)),
-        Zone::Bottom => d.left_0().right_0().bottom_0().h(relative(0.5)),
-        Zone::Middle => d.inset_0(),
-    }
-}
-
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.zone.is_some() && !cx.has_active_drag() {
-            self.zone = None;
-        }
-        if window.focused(cx).is_none() {
-            window.focus(&self.focus_handle, cx);
-        }
-        let root = self.view.as_ref().and_then(|v| v.root.clone());
-        let body = match root {
-            Some(root) => self.node_el(&root, cx),
-            None => div()
-                .id("empty")
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(0x707880))
-                .child(if self.view.is_some() {
-                    "choose or drag in a session, or + for a new one"
-                } else {
-                    "joining a layout…"
-                })
-                .on_drop(cx.listener(|w, c: &Carried, _, cx| {
-                    if let Carried::Session(leaf) = c {
-                        w.edit(placed(Place::Tab, None, leaf.clone()));
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
-        };
-        let side = self.sidebar_shown.then(|| {
-            let edge = div()
-                .id("sidebar-edge")
-                .flex_none()
-                .w(px(4.))
-                .h_full()
-                .bg(rgb(0x282a2e))
-                .hover(|s| s.bg(rgb(0x81a2be)))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .on_drag(side::SideDrag, |_, _, _, cx| cx.new(|_| Dragging));
-            (self.sidebar(cx), edge)
-        });
-        let main = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .on_drag_move(cx.listener(|w, e: &DragMoveEvent<side::SideDrag>, _, cx| {
-                let x = f32::from(e.event.position.x - e.bounds.origin.x);
-                w.sidebar_w = x.clamp(side::WIDTH.0, side::WIDTH.1);
-                cx.notify();
-            }))
-            .when_some(side, |d, (list, edge)| d.child(list).child(edge))
-            .child(div().flex_1().h_full().min_w_0().child(body));
-        div()
-            .id("workspace")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x1d1f21))
-            .capture_key_down(cx.listener(|w, e: &KeyDownEvent, window, cx| {
-                if let Some(s) = shortcut(&e.keystroke, cfg!(target_os = "macos")) {
-                    w.shortcut(s, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|w, _: &menus::NewLayout, window, cx| w.new_layout(window, cx)))
-            .on_action(cx.listener(|w, _: &menus::RenameLayout, window, cx| {
-                if let Some((name, host)) = w.this_layout() {
-                    w.rename_layout(name, host, window, cx)
-                }
-            }))
-            .on_action(cx.listener(|w, _: &menus::CloseLayout, window, cx| {
-                if let Some((name, host)) = w.this_layout() {
-                    w.close_layout(name, host, window, cx)
-                }
-            }))
-            .on_action(cx.listener(|w, _: &menus::SplitRight, window, cx| {
-                w.shortcut(Shortcut::Place(Place::Across), window, cx)
-            }))
-            .on_action(cx.listener(|w, _: &menus::SplitDown, window, cx| {
-                w.shortcut(Shortcut::Place(Place::Down), window, cx)
-            }))
-            .on_action(cx.listener(|w, _: &menus::NewTab, window, cx| {
-                w.shortcut(Shortcut::Place(Place::Tab), window, cx)
-            }))
-            .on_action(
-                cx.listener(|w, _: &menus::RenameSession, window, cx| w.rename_focused(window, cx)),
-            )
-            .on_action(cx.listener(|w, _: &menus::TakeOut, window, cx| {
-                w.shortcut(Shortcut::Remove, window, cx)
-            }))
-            .on_action(
-                cx.listener(|w, _: &menus::CloseSession, window, cx| w.close_focused(window, cx)),
-            )
-            .on_action(cx.listener(|w, _: &menus::ToggleSidebar, _, cx| {
-                w.sidebar_shown = !w.sidebar_shown;
-                cx.notify();
-            }))
-            .when_some(self.bar.clone(), |d, bar| {
-                // the bar fills what it is given: a row of its own
-                d.child(div().flex_none().h(px(28.)).overflow_hidden().child(bar))
-            })
-            .child(main)
-    }
-}
-
-/// a divider between two parts of a split, dragged to share their room differently
-fn divider(split: NodeId, part: usize, across: bool) -> impl IntoElement {
-    let d = div()
-        .id(SharedString::from(format!("divider-{split}-{part}")))
-        .flex_none()
-        .bg(rgb(0x373b41))
-        .hover(|s| s.bg(rgb(0x81a2be)));
-    let d = if across {
-        d.w(px(4.)).h_full().cursor(CursorStyle::ResizeLeftRight)
-    } else {
-        d.h(px(4.)).w_full().cursor(CursorStyle::ResizeUpDown)
-    };
-    d.on_drag(SplitDrag { split, part }, |_, _, _, cx| {
-        cx.new(|_| Dragging)
-    })
 }
 
 fn host_name(names: &[(Key, String)], here: &str, k: &Key) -> String {
@@ -1240,6 +1138,7 @@ fn listed_layouts(
             host: host_name(names, here, &l.host),
             apps: l.apps,
             sessions: l.sids.iter().map(named).collect(),
+            sids: l.sids.clone(),
         })
         .collect();
     out.sort_by(|a, b| (&a.host, &a.name).cmp(&(&b.host, &b.name)));
@@ -1411,21 +1310,6 @@ fn hidden_leaves(root: &Node) -> HashSet<NodeId> {
     out
 }
 
-fn leaves_in_order(view: Option<&owner::View>) -> Vec<NodeId> {
-    view.and_then(|v| v.root.as_ref())
-        .map_or_else(Vec::new, |r| {
-            r.leaves().into_iter().map(|(id, _)| id).collect()
-        })
-}
-
-/// a tab's name: its pane's session, or the group's own name
-fn tab_title(n: &Node) -> String {
-    match &n.kind {
-        Kind::Pane(l) => l.label.clone(),
-        _ => n.name.clone(),
-    }
-}
-
 /// what the command line asks for: a layout to open, and sessions to put in it
 #[derive(Default)]
 struct Asked {
@@ -1476,14 +1360,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            look::start(cx);
             cx.on_action(|_: &menus::Quit, cx| cx.quit());
             if cfg!(target_os = "macos") {
                 cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
+                cx.set_menus(menus::menus());
             }
-            gpui_kit::base::GlobalState::global_mut(cx)
-                .set_app_menus(menus::menus().into_iter().map(Menu::owned).collect());
-            cx.set_menus(menus::menus());
             let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -1670,6 +1552,7 @@ mod tests {
                 host: "metal".into(),
                 apps: 0,
                 sessions: vec![],
+                sids: vec![],
             }
         );
     }
@@ -1733,6 +1616,68 @@ mod tests {
         t.apply(Edit::Remove { node: s1 }).unwrap();
         assert_eq!(moved(&m, t.root.as_ref()), Moved::Gone);
         assert_eq!(moved(&m, None), Moved::Gone);
+    }
+
+    #[test]
+    fn a_sections_other_sessions_follow_its_first_in_tabs_after_its_new_pane_in_order() {
+        use super::{Following, followed};
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let f = Following {
+            sid: [2; 16],
+            panes: 0,
+            rest: vec![leaf(3), leaf(4)],
+        };
+        assert_eq!(followed(&f, t.root.as_ref()), None, "not in a view yet");
+        assert_eq!(followed(&f, None), None);
+        let s1 = t.leaves()[0].0;
+        t.apply(dropped(Zone::Right, s1, leaf(2))).unwrap();
+        for e in followed(&f, t.root.as_ref()).unwrap() {
+            t.apply(e).unwrap();
+        }
+        let labels: Vec<_> = t.leaves().iter().map(|(_, l)| l.label.clone()).collect();
+        assert_eq!(labels, ["s1", "s2", "s3", "s4"]);
+        let root = t.root.as_ref().unwrap();
+        assert!(matches!(root.children()[1].kind, Kind::Tabs { .. }));
+    }
+
+    #[test]
+    fn dropped_on_the_layouts_bar_a_layout_is_opened_and_anything_else_is_a_new_layout_as_it_is() {
+        use super::Carried;
+        let named = Carried::Layout {
+            name: "work".into(),
+            host: "stone".into(),
+        };
+        assert_eq!(
+            named.wanted(),
+            Want::Join {
+                name: "work".into(),
+                host: Some("stone".into())
+            }
+        );
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Down, Some(s1), leaf(2))).unwrap();
+        let section = Carried::Section {
+            node: t.root.clone().unwrap(),
+            from: None,
+        };
+        assert_eq!(section.label(), "2 panes");
+        let Want::New {
+            root: Some(root), ..
+        } = section.wanted()
+        else {
+            panic!("a new layout")
+        };
+        assert_eq!(root.leaves().len(), 2);
+        let Want::New {
+            root: Some(one), ..
+        } = Carried::Session(leaf(5)).wanted()
+        else {
+            panic!("a new layout")
+        };
+        assert!(matches!(&one.kind, Kind::Pane(l) if l.sid == [5; 16]));
     }
 
     #[test]

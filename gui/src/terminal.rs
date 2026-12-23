@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use crate::link::{Heard, Joined, Link};
 use crate::log::log;
+use crate::look::{self, Palette};
 
 /// what the grid is told to put on the clipboard (OSC 52), as the hub copies a selection. Its answers to queries are
 /// dropped: the hub answers the program's own, and a frame asks nothing
@@ -122,18 +123,7 @@ fn dims(size: Size) -> TermSize {
     TermSize::new(usize::from(size.cols).max(2), usize::from(size.rows).max(1))
 }
 
-pub const FONT_SIZE: f32 = 14.;
 const MIN: Size = Size { rows: 4, cols: 20 };
-const FONTS: &[&str] = &[
-    "JetBrainsMono Nerd Font Mono",
-    "JetBrains Mono",
-    "Cascadia Mono",
-    "SF Mono",
-    "Menlo",
-    "Adwaita Mono",
-    "DejaVu Sans Mono",
-    "Consolas",
-];
 
 impl TerminalView {
     pub fn new(joined: Joined, size: Size, cx: &mut Context<Self>) -> Self {
@@ -567,6 +557,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (look, p) = (look::get(cx).clone(), look::palette(cx));
         let view = cx.entity();
         if self.focus.is_focused(window) {
             let at = self.term.grid().cursor.point;
@@ -591,16 +582,16 @@ impl Render for TerminalView {
                 .left(x)
                 .top(y)
                 .h(self.cell.h)
-                .bg(rgb(0x373b41))
-                .text_color(rgb(0xf0c674))
-                .font(mono(window))
-                .text_size(px(FONT_SIZE))
+                .bg(rgb(p.raised))
+                .text_color(rgb(p.fg))
+                .font(font(look.family.clone()))
+                .text_size(px(look.size))
                 .underline()
                 .child(m.text.clone())
         });
         div()
             .size_full()
-            .bg(rgb(0x1d1f21))
+            .bg(rgb(p.bg))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -656,8 +647,8 @@ impl Render for TerminalView {
                         .left_0()
                         .right_0()
                         .p_2()
-                        .bg(rgb(0x5f4a20))
-                        .text_color(white())
+                        .bg(rgb(p.raised))
+                        .text_color(rgb(p.stirred))
                         .child(format!(
                             "{}: lost the stream, picking it up again",
                             self.name
@@ -672,8 +663,8 @@ impl Render for TerminalView {
                         .left_0()
                         .right_0()
                         .p_2()
-                        .bg(rgb(0x5f2020))
-                        .text_color(white())
+                        .bg(rgb(p.raised))
+                        .text_color(rgb(p.bad))
                         .child(format!("{}: {why}", self.name)),
                 )
             })
@@ -705,30 +696,18 @@ fn rgb_of(c: Rgb) -> Hsla {
     .into()
 }
 
-const FG: Rgb = Rgb {
-    r: 0xc5,
-    g: 0xc8,
-    b: 0xc6,
-};
-const BG: Rgb = Rgb {
-    r: 0x1d,
-    g: 0x1f,
-    b: 0x21,
-};
-
-/// the 256 colors, xterm's
-fn indexed(i: u8) -> Rgb {
-    const BASE: [u32; 16] = [
-        0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666,
-        0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
-    ];
-    let from = |v: u32| Rgb {
+fn rgb8(v: u32) -> Rgb {
+    Rgb {
         r: (v >> 16) as u8,
         g: (v >> 8) as u8,
         b: v as u8,
-    };
+    }
+}
+
+/// the 256 colors: the theme's sixteen, then xterm's
+fn indexed(i: u8, ansi: &[u32; 16]) -> Rgb {
     match i {
-        0..16 => from(BASE[i as usize]),
+        0..16 => rgb8(ansi[i as usize]),
         16..232 => {
             let i = i - 16;
             let step = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
@@ -745,40 +724,31 @@ fn indexed(i: u8) -> Rgb {
     }
 }
 
-fn resolve(term: &Term<Replies>, c: Color, fg: bool) -> Rgb {
+fn resolve(term: &Term<Replies>, c: Color, fg: bool, p: &Palette) -> Rgb {
+    let (fore, back) = (rgb8(p.fg), rgb8(p.bg));
     match c {
         Color::Spec(rgb) => rgb,
-        Color::Indexed(i) => term.colors()[i as usize].unwrap_or_else(|| indexed(i)),
+        Color::Indexed(i) => term.colors()[i as usize].unwrap_or_else(|| indexed(i, &p.ansi)),
         Color::Named(n) => {
             if let Some(set) = term.colors()[n] {
                 return set;
             }
             match n {
-                NamedColor::Foreground | NamedColor::BrightForeground => FG,
-                NamedColor::Background => BG,
-                NamedColor::Cursor => FG,
-                NamedColor::DimForeground => FG,
-                n if (n as usize) < 16 => indexed(n as u8),
+                NamedColor::Foreground | NamedColor::BrightForeground => fore,
+                NamedColor::Background => back,
+                NamedColor::Cursor => fore,
+                NamedColor::DimForeground => fore,
+                n if (n as usize) < 16 => indexed(n as u8, &p.ansi),
                 n if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize)
                     .contains(&(n as usize)) =>
                 {
-                    indexed((n as usize - NamedColor::DimBlack as usize) as u8)
+                    indexed((n as usize - NamedColor::DimBlack as usize) as u8, &p.ansi)
                 }
-                _ if fg => FG,
-                _ => BG,
+                _ if fg => fore,
+                _ => back,
             }
         }
     }
-}
-
-fn mono(window: &Window) -> Font {
-    let names = window.text_system().all_font_names();
-    let family = FONTS
-        .iter()
-        .find(|f| names.iter().any(|n| n == *f))
-        .copied()
-        .unwrap_or("monospace");
-    font(family)
 }
 
 impl Element for TerminalElement {
@@ -815,8 +785,8 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<Painted> {
-        let font = mono(window);
-        let size = px(FONT_SIZE);
+        let look = look::get(cx);
+        let (font, size, p) = (font(look.family.clone()), px(look.size), look::palette(cx));
         let ts = window.text_system().clone();
         let id = ts.resolve_font(&font);
         let w = ts.advance(id, size, 'm').map(|s| s.width).unwrap_or(px(8.));
@@ -846,8 +816,8 @@ impl Element for TerminalElement {
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
-            let mut fg = resolve(term, cell.fg, true);
-            let mut bg = resolve(term, cell.bg, false);
+            let mut fg = resolve(term, cell.fg, true, p);
+            let mut bg = resolve(term, cell.bg, false, p);
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -885,7 +855,7 @@ impl Element for TerminalElement {
                     }
                 }
                 let width = next_col - col;
-                if bg != BG {
+                if bg != rgb8(p.bg) {
                     painted[row].fills.push(fill(
                         Bounds::new(
                             point(bounds.origin.x + w * col as f32, y),
@@ -930,7 +900,7 @@ impl Element for TerminalElement {
         {
             let x = bounds.origin.x + w * cursor.point.column.0 as f32;
             let y = bounds.origin.y + h * line as f32;
-            let color = rgb_of(FG);
+            let color = rgb_of(rgb8(p.fg));
             let quad = if focused {
                 fill(
                     Bounds::new(point(x, y), gpui_kit::size(w, h)),

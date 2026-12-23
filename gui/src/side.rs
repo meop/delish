@@ -1,20 +1,28 @@
-//! The list beside the layout: this window's layout as it is laid out, the other layouts and what is in them, and every
-//! session by its host, each to be opened, dragged into the layout, renamed or closed.
+//! The list beside the layouts: two trees alike. LAYOUTS holds each layout, one open in the window as it is laid out
+//! (its splits, tab groups and panes nested), any other by its sessions. SESSIONS holds every session by its host.
+//! Each row folds, opens, is dragged into a layout and has a menu of its own.
 
-use delish::layout::{Kind, Node, NodeId};
+use std::collections::HashSet;
+
+use delish::layout::{Edit, Kind, Node, NodeId};
 use delish::msg::{Key, Msg, Sid, Size};
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::link::Target;
-use crate::menus::{ask_name, confirm, item};
+use crate::look::{self, Palette};
+use crate::menus::{self, ask_name, confirm, item};
 use crate::owner::Want;
-use crate::{Carried, Carrying, Listed, ListedLayout, Place, Workspace, hidden_leaves};
+use crate::{Carried, Carrying, Listed, Open, Place, Workspace};
 
 /// the narrowest and widest the list is dragged to
 pub const WIDTH: (f32, f32) = (160., 640.);
+const ROW: f32 = 22.;
+const INDENT: f32 = 14.;
 
 /// what the list's edge carries while it is dragged
 #[derive(Clone, Copy)]
@@ -25,60 +33,6 @@ pub struct SideDrag;
 pub enum Closing {
     Pane(NodeId),
     Listed(Sid, Key),
-}
-
-/// a line of a layout's outline
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Row {
-    /// a tab holding more than one pane: its title, and its panes below it
-    Tab {
-        depth: usize,
-        tabs: NodeId,
-        index: u32,
-        title: String,
-        shown: bool,
-    },
-    Pane {
-        depth: usize,
-        id: NodeId,
-        label: String,
-        shown: bool,
-    },
-}
-
-/// a layout's panes in order, each tab of more than one pane a line above its panes
-pub fn outline(root: &Node) -> Vec<Row> {
-    fn go(n: &Node, depth: usize, hidden: &std::collections::HashSet<NodeId>, out: &mut Vec<Row>) {
-        match &n.kind {
-            Kind::Pane(l) => out.push(Row::Pane {
-                depth,
-                id: n.id,
-                label: l.label.clone(),
-                shown: !hidden.contains(&n.id),
-            }),
-            Kind::Split { parts, .. } => parts.iter().for_each(|p| go(p, depth, hidden, out)),
-            Kind::Tabs { active, tabs } => {
-                for (i, t) in tabs.iter().enumerate() {
-                    if matches!(t.kind, Kind::Pane(_)) {
-                        go(t, depth, hidden, out);
-                        continue;
-                    }
-                    out.push(Row::Tab {
-                        depth,
-                        tabs: n.id,
-                        index: i as u32,
-                        title: crate::tab_title(t),
-                        shown: i == *active
-                            && !t.leaves().iter().all(|(id, _)| hidden.contains(id)),
-                    });
-                    go(t, depth + 1, hidden, out);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    go(root, 0, &hidden_leaves(root), &mut out);
-    out
 }
 
 /// the tab groups to switch, and to which tab, for the pane `id` to be shown
@@ -112,226 +66,467 @@ pub fn pane_of(root: &Node, sid: Sid) -> Option<NodeId> {
         .map(|(id, _)| id)
 }
 
-const DIM: u32 = 0x707880;
-const HOVER: u32 = 0x2a2c2e;
-
-fn plus(id: SharedString) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_1()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(HOVER)))
-        .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Plus).size_3p5())
+/// the word a group's row starts with
+pub fn kind_word(k: &Kind) -> &'static str {
+    match k {
+        Kind::Pane(_) => "",
+        Kind::Split { across: true, .. } => "across",
+        Kind::Split { across: false, .. } => "down",
+        Kind::Tabs { .. } => "tabs",
+    }
 }
 
-fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(20.))
+        .rounded_sm()
+        .cursor_pointer()
+        .text_color(rgb(p.dim))
+        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.fg)))
+        .child(Icon::new(icon).size_3p5())
+}
+
+pub fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
 impl Workspace {
-    pub fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let ws = cx.entity().downgrade();
+    fn is_folded(&self, key: &str, default: bool) -> bool {
+        self.folded.get(key).copied().unwrap_or(default)
+    }
+
+    fn fold(&mut self, key: &str, default: bool, cx: &mut Context<Self>) {
+        let now = !self.is_folded(key, default);
+        self.folded.insert(key.to_string(), now);
+        cx.notify();
+    }
+
+    /// a row of a tree: indented by its depth, with a chevron when it holds rows, which folds it
+    fn row(
+        &self,
+        key: &str,
+        depth: usize,
+        fold: Option<(bool, bool)>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let chevron = match fold {
+            Some((folded, default)) => {
+                let k = key.to_string();
+                div()
+                    .id(SharedString::from(format!("{key}/fold")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(px(14.))
+                    .text_color(rgb(p.dim))
+                    .child(
+                        Icon::new(if folded {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size_3(),
+                    )
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        cx.stop_propagation();
+                        w.fold(&k, default, cx)
+                    }))
+            }
+            None => div()
+                .id(SharedString::from(format!("{key}/leaf")))
+                .flex_none()
+                .w(px(14.)),
+        };
+        div()
+            .id(SharedString::from(key.to_string()))
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(ROW))
+            .pl(px(4. + INDENT * depth as f32))
+            .pr_1()
+            .gap_1()
+            .min_w_0()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(p.hover)))
+            .child(chevron)
+    }
+
+    /// a tree's head: its name, folding it, and what it adds
+    fn heading(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> (Stateful<Div>, bool) {
+        let folded = self.is_folded(key, false);
+        let row = self
+            .row(key, 0, Some((folded, false)), p, cx)
+            .mt_2()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(p.heading))
+            .child(div().flex_1().child(label))
+            .on_click(cx.listener(move |w, _, _, cx| w.fold(key, false, cx)));
+        (row, folded)
+    }
+
+    /// the list: its bar, then the two trees
+    pub fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = look::palette(cx);
         let mut list = div()
-            .id("sessions")
+            .id("list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pb_2();
+        let (head, folded) = self.heading("layouts", "LAYOUTS", p, cx);
+        list = list.child(
+            head.child(
+                icon_button("new-layout", IconName::Plus, p)
+                    .tooltip(tip("New layout".into()))
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        cx.stop_propagation();
+                        w.new_layout(window, cx)
+                    })),
+            ),
+        );
+        if !folded {
+            for l in self.layouts.clone() {
+                list = list.children(self.layout_rows(&l, p, cx));
+            }
+        }
+        let (head, folded) = self.heading("sessions", "SESSIONS", p, cx);
+        list = list.child(head);
+        if !folded {
+            let mine: HashSet<Sid> = self
+                .shown_root()
+                .map(|r| r.leaves().iter().map(|(_, l)| l.sid).collect())
+                .unwrap_or_default();
+            for host in self.hosts.clone() {
+                list = list.child(self.host_row(&host, p, cx));
+                if self.is_folded(&format!("H{host}"), false) {
+                    continue;
+                }
+                for s in self.listed.iter().filter(|s| s.host == host).cloned() {
+                    let here = mine.contains(&s.sid);
+                    list = list.child(self.session_row(s, 2, here, p, cx));
+                }
+            }
+        }
+        div()
             .flex()
             .flex_col()
             .flex_none()
             .w(px(self.sidebar_w))
             .h_full()
-            .overflow_y_scroll()
-            .bg(rgb(0x151617))
-            .text_color(rgb(0xc5c8c6))
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.fg))
             .text_sm()
-            .p_2()
-            .gap_px();
-        list = list.child(
-            div()
-                .flex()
-                .justify_between()
-                .text_color(rgb(0xb294bb))
-                .child("LAYOUTS")
-                .child(
-                    plus("new-layout".into())
-                        .tooltip(tip("a new layout, in this window".into()))
-                        .on_click(cx.listener(|w, _, window, cx| w.new_layout(window, cx))),
-                ),
-        );
-        let current = self.view.as_ref().map(|v| (v.name.clone(), v.host.clone()));
-        let root = self.view.as_ref().and_then(|v| v.root.clone());
-        for l in self.layouts.clone() {
-            let this = current.as_ref() == Some(&(l.name.clone(), l.host.clone()));
-            list = list.child(self.layout_row(&l, this, &ws, cx));
-            if this {
-                for row in root.as_ref().map(outline).unwrap_or_default() {
-                    list = list.child(self.outline_row(row, cx));
-                }
-            } else {
-                for s in &l.sessions {
-                    list = list.child(
-                        div()
-                            .pl(px(20.))
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .truncate()
-                            .child(s.clone()),
-                    );
-                }
-            }
-        }
-        list = list.child(div().mt_3().text_color(rgb(0xb294bb)).child("SESSIONS"));
-        let mine: std::collections::HashSet<Sid> = root
-            .as_ref()
-            .map(|r| r.leaves().iter().map(|(_, l)| l.sid).collect())
-            .unwrap_or_default();
-        for host in self.hosts.clone() {
-            let h = host.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .mt_2()
-                    .text_color(rgb(0x81a2be))
-                    .child(host.clone())
-                    .child(
-                        plus(format!("new-{host}").into())
-                            .tooltip(tip(format!("a new login shell on {host}, in a tab")))
-                            .on_click(cx.listener(move |w, _, window, cx| {
-                                let host = Some(h.clone());
-                                w.add(Target::New { host }, Place::Tab, window, cx)
-                            })),
-                    ),
-            );
-            for s in self.listed.iter().filter(|s| s.host == host).cloned() {
-                list = list.child(self.session_row(s.clone(), mine.contains(&s.sid), &ws, cx));
-            }
-        }
-        let away = self.away.as_ref().map(|why| {
-            format!(
-                "{} is out of reach, its last view shown: {why}",
-                self.title()
-            )
-        });
-        for said in self.unlisted.iter().chain(&away).chain(&self.said) {
-            list = list.child(div().mt_4().text_color(rgb(0xcc6666)).child(said.clone()));
-        }
-        list
+            .child(self.toolbar(false, window, cx))
+            .child(list)
     }
 
-    fn layout_row(
-        &self,
-        l: &ListedLayout,
-        this: bool,
-        ws: &WeakEntity<Workspace>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let want = Want::Join {
-            name: l.name.clone(),
-            host: Some(l.host.clone()),
-        };
-        let (name, host) = (l.name.clone(), l.host.clone());
-        let ws = ws.clone();
+    /// the list folded away: its bar alone, standing
+    pub fn folded_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = look::palette(cx);
         div()
-            .id(SharedString::from(format!("layout-{}@{}", l.name, l.host)))
-            .flex()
-            .justify_between()
-            .gap_2()
-            .px_1()
-            .cursor_pointer()
-            .when(this, |d| d.bg(rgb(0x282a2e)).font_weight(FontWeight::BOLD))
-            .hover(|st| st.bg(rgb(HOVER)))
+            .flex_none()
+            .w(px(28.))
+            .h_full()
+            .bg(rgb(p.panel))
+            .child(self.toolbar(true, window, cx))
+    }
+
+    /// the list's bar: the button folding it away or back, then ☰
+    fn toolbar(&self, folded: bool, _: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = look::palette(cx);
+        let ws = cx.entity().downgrade();
+        let toggle = icon_button(
+            "toggle-list",
+            if folded {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            },
+            p,
+        )
+        .tooltip(tip(if folded {
+            "Show the list"
+        } else {
+            "Hide the list"
+        }
+        .into()))
+        .on_click(cx.listener(|w, _, _, cx| {
+            w.sidebar_shown = !w.sidebar_shown;
+            cx.notify();
+        }));
+        let menu = Button::new("menu")
+            .icon(IconName::Menu)
+            .ghost()
+            .xsmall()
+            .dropdown_menu(move |menu, window, cx| menus::main_menu(menu, &ws, window, cx));
+        let bar = div().flex().flex_none().items_center().gap_1().p_1();
+        if folded {
+            bar.flex_col().child(toggle).child(menu)
+        } else {
+            bar.h(px(28.)).child(toggle).child(menu)
+        }
+    }
+
+    /// a layout's row, and below it, unless folded, its tree when it is open in the window, else its sessions
+    fn layout_rows(
+        &self,
+        l: &crate::ListedLayout,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let open = self
+            .open
+            .iter()
+            .position(|o| o.named() == Some((l.name.clone(), l.host.clone())));
+        let shown = open == Some(self.shown) && open.is_some();
+        let key = format!("L{}@{}", l.name, l.host);
+        let folded = self.is_folded(&key, open.is_none());
+        let has = open.is_some_and(|i| self.open[i].root().is_some()) || !l.sids.is_empty();
+        let (name, host) = (l.name.clone(), l.host.clone());
+        let ws = cx.entity().downgrade();
+        let carried = Carried::Layout {
+            name: name.clone(),
+            host: host.clone(),
+        };
+        let label = carried.label();
+        let default = open.is_none();
+        let open_id = open.map(|i| self.open[i].id);
+        let mut out = vec![
+            self.row(&key, 1, has.then_some((folded, default)), p, cx)
+                .when(shown, |d| d.bg(rgb(p.raised)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(open.is_some(), |d| d.font_weight(FontWeight::BOLD))
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.dim))
+                        .child(crate::apps_shown(l.apps)),
+                )
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    let want = Want::Join {
+                        name: name.clone(),
+                        host: Some(host.clone()),
+                    };
+                    w.open_layout(want, Vec::new(), window, cx)
+                }))
+                .on_drag(carried, move |_, _, _, cx| {
+                    cx.new(|_| Carrying(label.clone()))
+                })
+                .context_menu({
+                    let (name, host) = (l.name.clone(), l.host.clone());
+                    move |menu, _, _| layout_menu(menu, &ws, &name, &host, open_id)
+                })
+                .into_any_element(),
+        ];
+        if folded {
+            return out;
+        }
+        match open {
+            Some(i) => {
+                let o = &self.open[i];
+                if let Some(root) = o.root().cloned() {
+                    self.node_rows(o, i == self.shown, &root, 2, p, cx, &mut out);
+                }
+            }
+            None => {
+                for sid in &l.sids {
+                    if let Some(s) = self.listed.iter().find(|s| s.sid == *sid).cloned() {
+                        out.push(self.session_row(s, 2, false, p, cx).into_any_element());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// a node of an open layout's tree, and what it holds unless folded
+    #[allow(clippy::too_many_arguments)]
+    fn node_rows(
+        &self,
+        o: &Open,
+        shown: bool,
+        n: &Node,
+        depth: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+        out: &mut Vec<AnyElement>,
+    ) {
+        let key = format!("N{}-{}", o.id, n.id);
+        let ws = cx.entity().downgrade();
+        let id = n.id;
+        let oid = o.id;
+        let hidden = o.root().map(crate::hidden_leaves).unwrap_or_default();
+        match &n.kind {
+            Kind::Pane(leaf) => {
+                let name = o
+                    .panes
+                    .get(&id)
+                    .map_or_else(|| leaf.label.clone(), |pane| pane.read(cx).name.clone());
+                let visible = shown && !hidden.contains(&id);
+                let focused = shown && o.focused == Some(id);
+                let carried = if shown {
+                    Carried::Pane {
+                        node: id,
+                        leaf: leaf.clone(),
+                    }
+                } else {
+                    Carried::Session(leaf.clone())
+                };
+                let label = name.clone();
+                out.push(
+                    self.row(&key, depth, None, p, cx)
+                        .text_color(rgb(if visible { p.fg } else { p.dim }))
+                        .when(focused, |d| d.bg(rgb(p.raised)))
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .on_click(
+                            cx.listener(move |w, _, window, cx| w.show_in(oid, id, window, cx)),
+                        )
+                        .on_drag(carried, move |_, _, _, cx| {
+                            cx.new(|_| Carrying(label.clone()))
+                        })
+                        .context_menu(move |menu, window, cx| {
+                            if shown {
+                                menus::pane_menu(menu, &ws, id, window, cx)
+                            } else {
+                                show_menu(menu, &ws, oid, id)
+                            }
+                        })
+                        .into_any_element(),
+                );
+            }
+            Kind::Split { parts: kids, .. } | Kind::Tabs { tabs: kids, .. } => {
+                let folded = self.is_folded(&key, false);
+                let carried = Carried::Section {
+                    node: n.clone(),
+                    from: shown.then_some(id),
+                };
+                let label = carried.label();
+                let k = key.clone();
+                out.push(
+                    self.row(&key, depth, Some((folded, false)), p, cx)
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(p.dim))
+                                .child(kind_word(&n.kind)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(p.dim))
+                                .child(n.name.clone()),
+                        )
+                        .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
+                        .on_drag(carried, move |_, _, _, cx| {
+                            cx.new(|_| Carrying(label.clone()))
+                        })
+                        .context_menu(move |menu, window, cx| {
+                            if shown {
+                                menus::group_menu(menu, &ws, id, window, cx)
+                            } else {
+                                show_menu(menu, &ws, oid, id)
+                            }
+                        })
+                        .into_any_element(),
+                );
+                if !folded {
+                    for c in kids {
+                        self.node_rows(o, shown, c, depth + 1, p, cx, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn host_row(&self, host: &str, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = format!("H{host}");
+        let folded = self.is_folded(&key, false);
+        let has = self.listed.iter().any(|s| s.host == host);
+        let ws = cx.entity().downgrade();
+        let (h, h2, k) = (host.to_string(), host.to_string(), key.clone());
+        self.row(&key, 1, has.then_some((folded, false)), p, cx)
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(format!("{}@{}", l.name, l.host)),
+                    .text_color(rgb(p.accent))
+                    .child(host.to_string()),
             )
             .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(crate::apps_shown(l.apps)),
+                icon_button(SharedString::from(format!("new-{host}")), IconName::Plus, p)
+                    .tooltip(tip(format!("New tab on {host}")))
+                    .on_click(cx.listener(move |w, _, window, cx| {
+                        cx.stop_propagation();
+                        w.add(
+                            Target::New {
+                                host: Some(h.clone()),
+                            },
+                            Place::Tab,
+                            window,
+                            cx,
+                        )
+                    })),
             )
-            .on_click(cx.listener(move |w, _, window, cx| {
-                if !this {
-                    w.open_layout(want.clone(), Vec::new(), window, cx)
+            .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
+            .context_menu(move |mut menu, _, _| {
+                for (label, place) in [
+                    ("New tab", Place::Tab),
+                    ("Split down", Place::Down),
+                    ("Split right", Place::Across),
+                ] {
+                    let h = h2.clone();
+                    menu = menu.item(item(label, &ws, move |w, window, cx| {
+                        w.add(
+                            Target::New {
+                                host: Some(h.clone()),
+                            },
+                            place,
+                            window,
+                            cx,
+                        )
+                    }));
                 }
-            }))
-            .context_menu(move |menu, _, _| {
-                let (n, h) = (name.clone(), host.clone());
-                let (n2, h2) = (name.clone(), host.clone());
-                let open = Want::Join {
-                    name: name.clone(),
-                    host: Some(host.clone()),
-                };
-                menu.item(item("Open in this window", &ws, move |w, window, cx| {
-                    w.open_layout(open.clone(), Vec::new(), window, cx)
-                }))
-                .separator()
-                .item(item("Rename…", &ws, move |w, window, cx| {
-                    w.rename_layout(n.clone(), h.clone(), window, cx)
-                }))
-                .item(item("Close layout", &ws, move |w, window, cx| {
-                    w.close_layout(n2.clone(), h2.clone(), window, cx)
-                }))
+                menu
             })
     }
 
-    fn outline_row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
-        match row {
-            Row::Tab {
-                depth,
-                tabs,
-                index,
-                title,
-                shown,
-            } => div()
-                .id(SharedString::from(format!("outline-tab-{tabs}-{index}")))
-                .pl(px(12. + 12. * depth as f32))
-                .cursor_pointer()
-                .truncate()
-                .text_color(rgb(if shown { 0xc5c8c6 } else { DIM }))
-                .hover(|st| st.bg(rgb(HOVER)))
-                .child(format!("▸ {title}"))
-                .on_click(cx.listener(move |w, _, _, cx| {
-                    w.edit(delish::layout::Edit::Show { tabs, index });
-                    cx.notify();
-                }))
-                .into_any_element(),
-            Row::Pane {
-                depth,
-                id,
-                label,
-                shown,
-            } => {
-                let focused = self.focused == Some(id);
-                let label = self
-                    .panes
-                    .get(&id)
-                    .map_or(label, |p| p.read(cx).name.clone());
-                div()
-                    .id(SharedString::from(format!("outline-pane-{id}")))
-                    .pl(px(12. + 12. * depth as f32))
-                    .cursor_pointer()
-                    .truncate()
-                    .text_color(rgb(if shown { 0xc5c8c6 } else { DIM }))
-                    .when(focused, |d| d.bg(rgb(0x373b41)))
-                    .hover(|st| st.bg(rgb(HOVER)))
-                    .child(label)
-                    .on_click(cx.listener(move |w, _, window, cx| w.show_pane(id, window, cx)))
-                    .into_any_element()
-            }
-        }
-    }
-
+    /// a session's row: its name, marked when the layout shown has it, and its command, cut to the row
     fn session_row(
         &self,
         s: Listed,
-        mine: bool,
-        ws: &WeakEntity<Workspace>,
+        depth: usize,
+        here: bool,
+        p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ws = ws.clone();
+        let ws = cx.entity().downgrade();
         let carried = Carried::Session(s.leaf());
         let label = s.name.clone();
         let full = if s.command.is_empty() {
@@ -340,71 +535,77 @@ impl Workspace {
             format!("{}@{}\n{}", s.name, s.host, s.command)
         };
         let clicked = s.clone();
-        div()
-            .id(SharedString::from(format!("{}@{}", s.name, s.host)))
-            .pl_3()
-            .pr_1()
-            .cursor_pointer()
-            .hover(|st| st.bg(rgb(HOVER)))
+        let key = format!("S{}-{}", depth, crate::log::short(&s.sid));
+        self.row(&key, depth, None, p, cx)
             .tooltip(tip(full))
             .child(
                 div()
-                    .flex()
-                    .gap_1()
-                    .child(div().min_w_0().truncate().child(s.name.clone()))
-                    .when(mine, |d| {
-                        d.child(div().flex_none().text_color(rgb(0x8c9440)).child("•"))
-                    }),
+                    .flex_none()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .child(s.name.clone()),
             )
+            .when(here, |d| {
+                d.child(div().flex_none().text_color(rgb(p.good)).child("•"))
+            })
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(DIM))
+                    .flex_1()
+                    .min_w_0()
                     .truncate()
+                    .text_xs()
+                    .text_color(rgb(p.dim))
                     .child(s.command.clone()),
             )
             .on_click(cx.listener(move |w, _, window, cx| w.open_listed(&clicked, window, cx)))
             .on_drag(carried, move |_, _, _, cx| {
                 cx.new(|_| Carrying(label.clone()))
             })
-            .context_menu(move |menu, _, _| {
-                let place = |p: Place| {
-                    let s = s.clone();
-                    move |w: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>| {
-                        w.add_listed(&s, p, cx)
-                    }
-                };
-                let (r, c) = (s.clone(), s.clone());
-                menu.item(item("Open in a tab", &ws, place(Place::Tab)))
-                    .item(item("Open split right", &ws, place(Place::Across)))
-                    .item(item("Open split down", &ws, place(Place::Down)))
-                    .separator()
-                    .item(item("Rename…", &ws, move |w, window, cx| {
-                        w.rename_session(r.name.clone(), Some(r.host.clone()), window, cx)
-                    }))
-                    .item(item("Close session", &ws, move |w, window, cx| {
-                        let how = Closing::Listed(c.sid, c.key);
-                        w.close_session(c.name.clone(), c.host.clone(), how, window, cx)
-                    }))
-            })
+            .context_menu(move |menu, _, _| session_menu(menu, &ws, &s, here))
     }
 
-    /// a listed session: its pane shown if this layout has it, else opened in a tab
+    /// a listed session: its pane shown if the layout shown has it, else joined in a tab
     pub fn open_listed(&mut self, s: &Listed, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.view.as_ref().and_then(|v| v.root.clone());
-        match root.as_ref().and_then(|r| pane_of(r, s.sid)) {
+        match self.shown_root().and_then(|r| pane_of(&r, s.sid)) {
             Some(id) => self.show_pane(id, window, cx),
-            None => self.add_listed(s, Place::Tab, cx),
+            None => self.add_listed(s.leaf(), Place::Tab, cx),
         }
+    }
+
+    /// a pane of an open layout shown: its layout, then its tabs
+    pub fn show_in(&mut self, oid: u64, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.open.iter().position(|o| o.id == oid)
+            && i != self.shown
+        {
+            self.show_layout(i, window, cx);
+        }
+        self.show_pane(id, window, cx);
     }
 
     /// the pane shown, its tabs switched to as it needs, and focused
     pub fn show_pane(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.view.as_ref().and_then(|v| v.root.clone());
-        for (tabs, index) in root.as_ref().map(|r| shows(r, id)).unwrap_or_default() {
-            self.edit(delish::layout::Edit::Show { tabs, index });
+        for (tabs, index) in self.shown_root().map(|r| shows(&r, id)).unwrap_or_default() {
+            self.edit(Edit::Show { tabs, index });
         }
         self.focus(id, window, cx);
+        cx.notify();
+    }
+
+    /// every pane on the session out of the layout shown, the session running on
+    pub fn leave_session(&mut self, sid: Sid, cx: &mut Context<Self>) {
+        let panes: Vec<NodeId> = self
+            .shown_root()
+            .map(|r| {
+                r.leaves()
+                    .into_iter()
+                    .filter(|(_, l)| l.sid == sid)
+                    .map(|(id, _)| id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for node in panes {
+            self.edit(Edit::Remove { node });
+        }
         cx.notify();
     }
 
@@ -448,6 +649,29 @@ impl Workspace {
         );
     }
 
+    /// a split's or tab group's name, which its tab shows
+    pub fn rename_node(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(now) = self
+            .shown_root()
+            .and_then(|r| r.find(id).map(|n| n.name.clone()))
+        else {
+            return;
+        };
+        let ws = cx.entity().downgrade();
+        ask_name(
+            format!("Rename {now}"),
+            now,
+            move |name, cx| {
+                let _ = ws.update(cx, |w, cx| {
+                    w.edit(Edit::Rename { node: id, name });
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     /// a session ended, for every client, once asked: through its pane when there is one, else through a stream of
     /// its own to it by sid, which no other session's name can mistake
     pub fn close_session(
@@ -467,12 +691,38 @@ impl Workspace {
                 let label = name.clone();
                 let _ = ws.update(cx, |w, cx| match how {
                     Closing::Pane(id) => {
-                        if let Some(p) = w.panes.get(&id) {
+                        if let Some(p) = w.cur().and_then(|o| o.panes.get(&id)) {
                             p.update(cx, |p, _| p.close())
                         }
                     }
                     Closing::Listed(sid, host) => w.close_listed(sid, host, label, cx),
                 });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// every session in a split or tab group of the layout shown ended, once asked
+    pub fn close_group(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(o) = self.cur() else { return };
+        let Some(n) = o.root().and_then(|r| r.find(id)) else {
+            return;
+        };
+        let panes: Vec<_> = n
+            .leaves()
+            .iter()
+            .filter_map(|(id, _)| o.panes.get(id).cloned())
+            .collect();
+        let count = panes.len();
+        confirm(
+            format!("Close the {count} sessions in {}?", n.name),
+            "Their programs are ended, in every window and terminal that has them.".into(),
+            "Close",
+            move |cx| {
+                for p in &panes {
+                    p.update(cx, |p, _| p.close());
+                }
             },
             window,
             cx,
@@ -536,7 +786,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         confirm(
             format!("Close the layout {name}@{host}?"),
-            "Every window on it closes it; its sessions run on.".into(),
+            "Every window leaves it; its sessions run on.".into(),
             "Close",
             move |cx| {
                 let m = Msg::LayoutClose {
@@ -560,9 +810,80 @@ impl Workspace {
     }
 }
 
+/// a layout's menu: shown, renamed, left when the window has it, or closed
+fn layout_menu(
+    menu: PopupMenu,
+    ws: &WeakEntity<Workspace>,
+    name: &str,
+    host: &str,
+    open: Option<u64>,
+) -> PopupMenu {
+    let want = Want::Join {
+        name: name.to_string(),
+        host: Some(host.to_string()),
+    };
+    let (n, h) = (name.to_string(), host.to_string());
+    let (n2, h2) = (n.clone(), h.clone());
+    let menu = menu
+        .item(item(
+            if open.is_some() { "Show" } else { "Open" },
+            ws,
+            move |w, window, cx| w.open_layout(want.clone(), Vec::new(), window, cx),
+        ))
+        .separator()
+        .item(item("Rename", ws, move |w, window, cx| {
+            w.rename_layout(n.clone(), h.clone(), window, cx)
+        }));
+    let menu = match open {
+        Some(id) => menu.item(item("Leave", ws, move |w, window, cx| {
+            w.leave_layout(id, window, cx)
+        })),
+        None => menu,
+    };
+    menu.item(item("Close", ws, move |w, window, cx| {
+        w.close_layout(n2.clone(), h2.clone(), window, cx)
+    }))
+}
+
+/// a row of an open layout not shown: its layout shown, there
+fn show_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, oid: u64, id: NodeId) -> PopupMenu {
+    menu.item(item("Show", ws, move |w, window, cx| {
+        w.show_in(oid, id, window, cx)
+    }))
+}
+
+/// a session's menu: joined in the layout shown, renamed, left when the layout has it, or closed
+fn session_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, s: &Listed, here: bool) -> PopupMenu {
+    let mut menu = menu;
+    for (label, place) in [
+        ("Join in a tab", Place::Tab),
+        ("Join split down", Place::Down),
+        ("Join split right", Place::Across),
+    ] {
+        let leaf = s.leaf();
+        menu = menu.item(item(label, ws, move |w, _, cx| {
+            w.add_listed(leaf.clone(), place, cx)
+        }));
+    }
+    let (r, c) = (s.clone(), s.clone());
+    let sid = s.sid;
+    menu = menu
+        .separator()
+        .item(item("Rename", ws, move |w, window, cx| {
+            w.rename_session(r.name.clone(), Some(r.host.clone()), window, cx)
+        }));
+    if here {
+        menu = menu.item(item("Leave", ws, move |w, _, cx| w.leave_session(sid, cx)));
+    }
+    menu.item(item("Close", ws, move |w, window, cx| {
+        let how = Closing::Listed(c.sid, c.key);
+        w.close_session(c.name.clone(), c.host.clone(), how, window, cx)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Row, outline, pane_of, shows};
+    use super::{kind_word, pane_of, shows};
     use crate::{Place, placed};
     use delish::layout::{Edit, Leaf, Tree};
 
@@ -588,31 +909,14 @@ mod tests {
     }
 
     #[test]
-    fn the_outline_is_every_pane_in_order_and_a_tab_of_several_panes_heads_them() {
+    fn a_group_row_says_which_way_it_splits_or_that_it_is_tabs() {
         let t = tree();
-        let rows = outline(t.root.as_ref().unwrap());
-        let shown: Vec<String> = rows
-            .iter()
-            .map(|r| match r {
-                Row::Tab { depth, shown, .. } => format!("{depth} tab {shown}"),
-                Row::Pane {
-                    depth,
-                    label,
-                    shown,
-                    ..
-                } => format!("{depth} {label} {shown}"),
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                "0 s1 true",
-                "0 s2 false",
-                "0 tab true",
-                "1 s3 true",
-                "1 s4 true"
-            ]
-        );
+        let root = t.root.as_ref().unwrap();
+        assert_eq!(kind_word(&root.kind), "across");
+        let tabs = &root.children()[1];
+        assert_eq!(kind_word(&tabs.kind), "tabs");
+        assert_eq!(kind_word(&tabs.children()[1].kind), "across");
+        assert_eq!(kind_word(&root.children()[0].kind), "");
     }
 
     #[test]

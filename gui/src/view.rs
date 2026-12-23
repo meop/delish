@@ -1,0 +1,490 @@
+//! What the window draws: the list, the layouts' bar, and the layout shown, its splits, tab groups and panes.
+
+use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
+use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::look::{self, Palette};
+use crate::menus::{self, item};
+use crate::{
+    Carried, Carrying, Dragging, Open, SplitDrag, Workspace, Zone, shortcut, side, zone_at,
+};
+
+/// the height of a tab bar's row, and of a pane's header
+const BAR: f32 = 24.;
+
+impl Workspace {
+    fn node_el(&self, o: &Open, n: &Node, in_tab: bool, cx: &mut Context<Self>) -> AnyElement {
+        match &n.kind {
+            Kind::Pane(leaf) => self.pane_el(o, n.id, leaf, in_tab, cx),
+            Kind::Split { across, parts, .. } => {
+                let p = look::palette(cx);
+                let shares = o.shares(n.id).unwrap_or_default();
+                let (split, across) = (n.id, *across);
+                let mut group = div().id(("split", split)).size_full().flex();
+                group = if across {
+                    group.flex_row()
+                } else {
+                    group.flex_col()
+                };
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        group = group.child(divider(split, i - 1, across, p));
+                    }
+                    let f = shares.get(i).copied().unwrap_or(WHOLE) as f32 / WHOLE as f32;
+                    let cell = div()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.node_el(o, part, false, cx));
+                    group = group.child(if across {
+                        cell.h_full().w(relative(f))
+                    } else {
+                        cell.w_full().h(relative(f))
+                    });
+                }
+                group
+                    .on_drag_move(cx.listener(move |w, e: &DragMoveEvent<SplitDrag>, _, cx| {
+                        let d = *e.drag(cx);
+                        if d.split != split {
+                            return;
+                        }
+                        let (pos, b) = (e.event.position, e.bounds);
+                        let at = if across {
+                            (pos.x - b.origin.x) / b.size.width
+                        } else {
+                            (pos.y - b.origin.y) / b.size.height
+                        };
+                        w.dragging(d, at, cx);
+                    }))
+                    .on_drop(cx.listener(|w, d: &SplitDrag, _, cx| w.dropped(*d, cx)))
+                    .into_any_element()
+            }
+            Kind::Tabs { active, tabs } => {
+                let p = look::palette(cx);
+                let group = n.id;
+                let mut bar = div()
+                    .flex()
+                    .flex_none()
+                    .h(px(BAR))
+                    .items_center()
+                    .bg(rgb(p.panel))
+                    .text_sm()
+                    .text_color(rgb(p.dim));
+                let ws = cx.entity().downgrade();
+                for (i, t) in tabs.iter().enumerate() {
+                    let shown = i == *active;
+                    let stirred = !shown && self.stirred(o, t, cx);
+                    let tab = t.id;
+                    let focused = o.focused == Some(tab);
+                    let title = match &t.kind {
+                        Kind::Pane(leaf) => pane_title(o, tab, leaf, cx),
+                        _ => t.name.clone(),
+                    };
+                    let carried = match &t.kind {
+                        Kind::Pane(leaf) => Carried::Pane {
+                            node: tab,
+                            leaf: leaf.clone(),
+                        },
+                        _ => Carried::Section {
+                            node: t.clone(),
+                            from: Some(tab),
+                        },
+                    };
+                    let label = carried.label();
+                    let is_pane = matches!(t.kind, Kind::Pane(_));
+                    let ws = ws.clone();
+                    bar = bar.child(
+                        div()
+                            .id(("tab", tab))
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .gap_1()
+                            .px_2()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .when(shown, |d| d.bg(rgb(p.bg)).text_color(rgb(p.fg)))
+                            .when(shown && focused, |d| {
+                                d.border_t_2().border_color(rgb(p.accent))
+                            })
+                            .hover(|s| s.bg(rgb(p.hover)))
+                            .when(stirred, |d| {
+                                d.child(div().text_color(rgb(p.stirred)).child("•"))
+                            })
+                            .child(div().truncate().child(title))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                w.edit(Edit::Show {
+                                    tabs: group,
+                                    index: i as u32,
+                                });
+                                cx.notify();
+                            }))
+                            .on_drag(carried, move |_, _, _, cx| {
+                                cx.new(|_| Carrying(label.clone()))
+                            })
+                            .context_menu(move |menu, window, cx| {
+                                if is_pane {
+                                    menus::pane_menu(menu, &ws, tab, window, cx)
+                                } else {
+                                    menus::group_menu(menu, &ws, tab, window, cx)
+                                }
+                            }),
+                    );
+                }
+                let body = tabs
+                    .get(*active)
+                    .map(|t| self.node_el(o, t, true, cx))
+                    .unwrap_or_else(|| div().into_any_element());
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(bar)
+                    .child(div().flex_1().min_h_0().child(body))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// whether a pane in the node wrote while hidden
+    fn stirred(&self, o: &Open, n: &Node, cx: &App) -> bool {
+        n.leaves()
+            .iter()
+            .any(|(id, _)| o.panes.get(id).is_some_and(|p| p.read(cx).stirred))
+    }
+
+    /// a pane: its session, under a header with its name unless it is a tab, whose tab names it
+    fn pane_el(
+        &self,
+        o: &Open,
+        id: NodeId,
+        leaf: &Leaf,
+        in_tab: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = look::palette(cx);
+        let focused = o.focused == Some(id);
+        let title = pane_title(o, id, leaf, cx);
+        let carried = Carried::Pane {
+            node: id,
+            leaf: leaf.clone(),
+        };
+        let dragged_title = title.clone();
+        let header = (!in_tab).then(|| {
+            div()
+                .id(("header", id))
+                .flex()
+                .flex_none()
+                .h(px(BAR))
+                .items_center()
+                .px_2()
+                .bg(rgb(if focused { p.raised } else { p.panel }))
+                .text_color(rgb(if focused { p.fg } else { p.dim }))
+                .text_sm()
+                .on_drag(carried, move |_, _, _, cx| {
+                    cx.new(|_| Carrying(dragged_title.clone()))
+                })
+                .child(div().min_w_0().truncate().child(title))
+        });
+        let body = match o.panes.get(&id) {
+            Some(pane) => div().flex_1().min_h_0().child(pane.clone()),
+            None => div().flex_1(),
+        };
+        let zone = self.zone.filter(|(z, _)| *z == id).map(|(_, z)| z);
+        let ws = cx.entity().downgrade();
+        div()
+            .id(("pane", id))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .capture_any_mouse_down(cx.listener(move |w, _, _, cx| {
+                if let Some(o) = w.cur_mut()
+                    && o.focused != Some(id)
+                {
+                    o.focused = Some(id);
+                    cx.notify();
+                }
+            }))
+            .on_drag_move(cx.listener(move |w, e: &DragMoveEvent<Carried>, _, cx| {
+                let (pos, b) = (e.event.position, e.bounds);
+                let here = if b.contains(&pos) {
+                    let x = (pos.x - b.origin.x) / b.size.width;
+                    let y = (pos.y - b.origin.y) / b.size.height;
+                    Some((id, zone_at(x, y)))
+                } else {
+                    None
+                };
+                if here.is_some() && w.zone != here {
+                    w.zone = here;
+                    cx.notify();
+                } else if here.is_none() && w.zone.is_some_and(|(z, _)| z == id) {
+                    w.zone = None;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |w, c: &Carried, window, cx| w.drop_on(id, c, window, cx)))
+            .children(header)
+            .child(body)
+            .when_some(zone, |d, z| d.child(zone_shade(z, p)))
+            .context_menu(move |menu, window, cx| menus::pane_menu(menu, &ws, id, window, cx))
+            .into_any_element()
+    }
+
+    /// the layouts open in the window, a tab each, and + for a new one; a layout, section or session dropped on it is
+    /// opened in a tab of its own
+    fn layouts_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = look::palette(cx);
+        let ws = cx.entity().downgrade();
+        let mut bar = div()
+            .id("layouts-bar")
+            .flex()
+            .flex_none()
+            .h(px(BAR + 4.))
+            .items_center()
+            .bg(rgb(if self.over_bar { p.raised } else { p.panel }))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .text_sm()
+            .text_color(rgb(p.dim));
+        for (i, o) in self.open.iter().enumerate() {
+            let shown = i == self.shown;
+            let id = o.id;
+            let named = o.named();
+            let ws = ws.clone();
+            bar = bar.child(
+                div()
+                    .id(("layout-tab", id as usize))
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .gap_2()
+                    .px_3()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .when(shown, |d| {
+                        d.bg(rgb(p.bg))
+                            .text_color(rgb(p.fg))
+                            .border_b_2()
+                            .border_color(rgb(p.accent))
+                    })
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .child(div().truncate().child(o.title()))
+                    .when(o.away.is_some(), |d| {
+                        d.child(div().text_color(rgb(p.bad)).child("•"))
+                    })
+                    .on_click(cx.listener(move |w, _, window, cx| w.show_layout(i, window, cx)))
+                    .context_menu(move |menu, _, _| {
+                        let leave = item("Leave", &ws, move |w, window, cx| {
+                            w.leave_layout(id, window, cx)
+                        });
+                        match named.clone() {
+                            Some((name, host)) => {
+                                let (n, h) = (name.clone(), host.clone());
+                                menu.item(item("Rename", &ws, move |w, window, cx| {
+                                    w.rename_layout(n.clone(), h.clone(), window, cx)
+                                }))
+                                .item(leave)
+                                .item(item(
+                                    "Close",
+                                    &ws,
+                                    move |w, window, cx| {
+                                        w.close_layout(name.clone(), host.clone(), window, cx)
+                                    },
+                                ))
+                            }
+                            None => menu.item(leave),
+                        }
+                    }),
+            );
+        }
+        bar.child(
+            side::icon_button("new-layout-tab", gpui_kit::component::IconName::Plus, p)
+                .mx_1()
+                .tooltip(side::tip("New layout".into()))
+                .on_click(cx.listener(|w, _, window, cx| w.new_layout(window, cx))),
+        )
+        .child(div().flex_1().h_full())
+        .on_drag_move(cx.listener(|w, e: &DragMoveEvent<Carried>, _, cx| {
+            let over = e.bounds.contains(&e.event.position);
+            if over != w.over_bar {
+                w.over_bar = over;
+                cx.notify();
+            }
+        }))
+        .on_drop(cx.listener(|w, c: &Carried, window, cx| {
+            w.over_bar = false;
+            w.open_layout(c.wanted(), Vec::new(), window, cx)
+        }))
+    }
+
+    /// what went wrong, last: a line under the layout, gone when clicked
+    fn status(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let p = look::palette(cx);
+        let away = self.cur().and_then(|o| {
+            o.away
+                .as_ref()
+                .map(|why| format!("{} is out of reach, its last view shown: {why}", o.title()))
+        });
+        let lines: Vec<String> = self
+            .unlisted
+            .iter()
+            .chain(&away)
+            .chain(&self.said)
+            .cloned()
+            .collect();
+        (!lines.is_empty()).then(|| {
+            div()
+                .id("status")
+                .flex_none()
+                .px_2()
+                .py_1()
+                .bg(rgb(p.panel))
+                .border_t_1()
+                .border_color(rgb(p.line))
+                .text_sm()
+                .text_color(rgb(p.bad))
+                .cursor_pointer()
+                .children(lines.into_iter().map(|l| div().truncate().child(l)))
+                .on_click(cx.listener(|w, _, _, cx| {
+                    w.said = None;
+                    cx.notify();
+                }))
+        })
+    }
+}
+
+/// a pane's name as it is now, and its host
+fn pane_title(o: &Open, id: NodeId, leaf: &Leaf, cx: &App) -> String {
+    match o.panes.get(&id) {
+        Some(p) => {
+            let p = p.read(cx);
+            format!("{}@{}", p.name, p.host)
+        }
+        None => format!("{}: joining…", leaf.label),
+    }
+}
+
+/// the part of a pane a drop in its zone would take, shaded
+fn zone_shade(z: Zone, p: &Palette) -> Div {
+    let d = div().absolute().bg(look::hsla(p.accent).opacity(0.25));
+    match z {
+        Zone::Left => d.left_0().top_0().bottom_0().w(relative(0.5)),
+        Zone::Right => d.right_0().top_0().bottom_0().w(relative(0.5)),
+        Zone::Top => d.left_0().right_0().top_0().h(relative(0.5)),
+        Zone::Bottom => d.left_0().right_0().bottom_0().h(relative(0.5)),
+        Zone::Middle => d.inset_0(),
+    }
+}
+
+/// a divider between two parts of a split, dragged to share their room differently
+fn divider(split: NodeId, part: usize, across: bool, p: &Palette) -> impl IntoElement {
+    let d = div()
+        .id(SharedString::from(format!("divider-{split}-{part}")))
+        .flex_none()
+        .bg(rgb(p.line))
+        .hover(|s| s.bg(rgb(p.accent)));
+    let d = if across {
+        d.w(px(4.)).h_full().cursor(CursorStyle::ResizeLeftRight)
+    } else {
+        d.h(px(4.)).w_full().cursor(CursorStyle::ResizeUpDown)
+    };
+    d.on_drag(SplitDrag { split, part }, |_, _, _, cx| {
+        cx.new(|_| Dragging)
+    })
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.zone = None;
+            self.over_bar = false;
+        }
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
+        let p = look::palette(cx);
+        let body = match self.cur() {
+            Some(o) if o.root().is_some() => {
+                let root = o.root().cloned().expect("a root");
+                self.node_el(o, &root, false, cx)
+            }
+            cur => div()
+                .id("empty")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(p.dim))
+                .child(match cur {
+                    Some(o) if o.view.is_some() => {
+                        "choose or drag in a session, or + beside a host for a new one"
+                    }
+                    Some(_) => "joining a layout…",
+                    None => "no layout is open: + above opens a new one, or choose one in the list",
+                })
+                .on_drop(cx.listener(|w, c: &Carried, window, cx| w.drop_in_empty(c, window, cx)))
+                .into_any_element(),
+        };
+        let side = if self.sidebar_shown {
+            let edge = div()
+                .id("sidebar-edge")
+                .flex_none()
+                .w(px(4.))
+                .h_full()
+                .bg(rgb(p.line))
+                .hover(|s| s.bg(rgb(p.accent)))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_drag(side::SideDrag, |_, _, _, cx| cx.new(|_| Dragging));
+            div()
+                .flex()
+                .flex_none()
+                .h_full()
+                .child(self.sidebar(window, cx))
+                .child(edge)
+        } else {
+            div()
+                .flex()
+                .flex_none()
+                .h_full()
+                .child(self.folded_sidebar(window, cx))
+        };
+        let layout = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(self.layouts_bar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.status(cx));
+        div()
+            .id("workspace")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .capture_key_down(cx.listener(|w, e: &KeyDownEvent, window, cx| {
+                if let Some(s) = shortcut(&e.keystroke, cfg!(target_os = "macos")) {
+                    w.shortcut(s, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drag_move(cx.listener(|w, e: &DragMoveEvent<side::SideDrag>, _, cx| {
+                let x = f32::from(e.event.position.x - e.bounds.origin.x);
+                w.sidebar_w = x.clamp(side::WIDTH.0, side::WIDTH.1);
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|w, _: &side::SideDrag, _, cx| {
+                let width = w.sidebar_w;
+                look::set(cx, |l| l.width = width);
+            }))
+            .child(side)
+            .child(layout)
+    }
+}
