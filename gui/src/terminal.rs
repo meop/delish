@@ -585,7 +585,7 @@ impl Render for TerminalView {
                 .bg(rgb(p.raised))
                 .text_color(rgb(p.fg))
                 .font(font(look.family.clone()))
-                .text_size(px(look.size))
+                .text_size(px(look.px()))
                 .underline()
                 .child(m.text.clone())
         });
@@ -786,7 +786,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> Vec<Painted> {
         let look = look::get(cx);
-        let (font, size, p) = (font(look.family.clone()), px(look.size), look::palette(cx));
+        let (font, size, p) = (font(look.family.clone()), px(look.px()), look::palette(cx));
         let ts = window.text_system().clone();
         let id = ts.resolve_font(&font);
         let w = ts.advance(id, size, 'm').map(|s| s.width).unwrap_or(px(8.));

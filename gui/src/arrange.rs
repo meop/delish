@@ -1,11 +1,9 @@
-//! Sizes chosen rather than dragged: every split even again, or a pane given a share of the room across or down.
+//! Sizes chosen rather than dragged: splits even again, or a pane given a share of the room across or down.
 
 use delish::layout::{Edit, Kind, Node, NodeId, WHOLE, fit};
 
 /// the shares a pane is offered
 pub const SHARES: &[(&str, u16)] = &[
-    ("1/4", WHOLE / 4),
-    ("1/3", WHOLE / 3),
     ("1/2", WHOLE / 2),
     ("2/3", WHOLE * 2 / 3),
     ("3/4", WHOLE * 3 / 4),
@@ -27,6 +25,23 @@ pub fn even(n: &Node) -> Vec<Edit> {
         out.extend(even(c));
     }
     out
+}
+
+/// the edits that share evenly the splits a pane's Height and Width change: the nearest down and across holding it
+pub fn even_around(root: &Node, pane: NodeId) -> Vec<Edit> {
+    [false, true]
+        .into_iter()
+        .filter_map(|across| holder(root, pane, across))
+        .filter_map(|(split, _)| match &split.kind {
+            Kind::Split { parts, sizes, .. } if *sizes != fit(&[], parts.len()) => {
+                Some(Edit::Sizes {
+                    split: split.id,
+                    sizes: fit(&[], parts.len()),
+                })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// the nearest split across (or down) holding `pane`, and which of its parts holds it
@@ -93,7 +108,7 @@ pub fn share(root: &Node, pane: NodeId, across: bool, share: u16) -> Option<Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{can_share, even, share};
+    use super::{can_share, even, even_around, share};
     use crate::{Place, placed};
     use delish::layout::{Edit, Kind, Leaf, Tree, WHOLE};
 
@@ -167,5 +182,29 @@ mod tests {
             e => panic!("{e:?}"),
         };
         assert_eq!(sum, WHOLE);
+    }
+
+    #[test]
+    fn a_panes_even_is_of_the_splits_holding_it_alone() {
+        let mut t = tree();
+        let ids: Vec<_> = t.leaves().iter().map(|(id, _)| *id).collect();
+        let root = t.root.clone().unwrap();
+        let e = share(&root, ids[2], false, WHOLE * 3 / 4).unwrap();
+        t.apply(e).unwrap();
+        let root = t.root.clone().unwrap();
+        assert_eq!(
+            even_around(&root, ids[0]).len(),
+            1,
+            "s1 is in the split across only"
+        );
+        assert_eq!(
+            even_around(&root, ids[2]).len(),
+            2,
+            "s3 in both, each uneven"
+        );
+        for e in even_around(&root, ids[2]) {
+            t.apply(e).unwrap();
+        }
+        assert!(even_around(t.root.as_ref().unwrap(), ids[1]).is_empty());
     }
 }

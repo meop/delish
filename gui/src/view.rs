@@ -2,6 +2,7 @@
 
 use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
 use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::{InteractiveElementExt as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -13,6 +14,10 @@ use crate::{
 
 /// the height of a tab bar's row, and of a pane's header
 const BAR: f32 = 24.;
+/// the height of the window's top row, the list's buttons, the layouts' tabs and the window's own
+pub const TOP: f32 = 32.;
+/// room for macOS's traffic lights, which sit over the top row's start
+const LIGHTS: f32 = 76.;
 
 impl Workspace {
     fn node_el(&self, o: &Open, n: &Node, in_tab: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -125,6 +130,13 @@ impl Workspace {
                             .on_drag(carried, move |_, _, _, cx| {
                                 cx.new(|_| Carrying(label.clone()))
                             })
+                            .drag_over::<Carried>(move |s, _, _, _| {
+                                s.border_l_2().border_color(rgb(p.accent))
+                            })
+                            .on_drop(cx.listener(move |w, c: &Carried, window, cx| {
+                                cx.stop_propagation();
+                                w.drop_on_tab(group, i, tab, c, window, cx)
+                            }))
                             .context_menu(move |menu, window, cx| {
                                 if is_pane {
                                     menus::pane_menu(menu, &ws, tab, window, cx)
@@ -242,12 +254,11 @@ impl Workspace {
         let mut bar = div()
             .id("layouts-bar")
             .flex()
-            .flex_none()
-            .h(px(BAR + 4.))
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .items_center()
-            .bg(rgb(if self.over_bar { p.raised } else { p.panel }))
-            .border_b_1()
-            .border_color(rgb(p.line))
+            .when(self.over_bar, |d| d.bg(rgb(p.raised)))
             .text_sm()
             .text_color(rgb(p.dim));
         for (i, o) in self.open.iter().enumerate() {
@@ -277,26 +288,15 @@ impl Workspace {
                         d.child(div().text_color(rgb(p.bad)).child("•"))
                     })
                     .on_click(cx.listener(move |w, _, window, cx| w.show_layout(i, window, cx)))
-                    .context_menu(move |menu, _, _| {
-                        let leave = item("Leave", &ws, move |w, window, cx| {
-                            w.leave_layout(id, window, cx)
-                        });
-                        match named.clone() {
-                            Some((name, host)) => {
-                                let (n, h) = (name.clone(), host.clone());
-                                menu.item(item("Rename", &ws, move |w, window, cx| {
-                                    w.rename_layout(n.clone(), h.clone(), window, cx)
-                                }))
-                                .item(leave)
-                                .item(item(
-                                    "Close",
-                                    &ws,
-                                    move |w, window, cx| {
-                                        w.close_layout(name.clone(), host.clone(), window, cx)
-                                    },
-                                ))
-                            }
-                            None => menu.item(leave),
+                    .context_menu(move |menu, _, cx| match named.clone() {
+                        Some((name, host)) => {
+                            menus::layout_menu(menu, &ws, &name, &host, Some(id), false, cx)
+                        }
+                        None => {
+                            menus::opened(cx);
+                            menu.item(item("Leave", &ws, move |w, window, cx| {
+                                w.leave_layout(id, window, cx)
+                            }))
                         }
                     }),
             );
@@ -304,10 +304,12 @@ impl Workspace {
         bar.child(
             side::icon_button("new-layout-tab", gpui_kit::component::IconName::Plus, p)
                 .mx_1()
-                .tooltip(side::tip("New layout".into()))
+                .when(!menus::is_open(cx), |d| {
+                    d.tooltip(side::tip("New layout".into()))
+                })
                 .on_click(cx.listener(|w, _, window, cx| w.new_layout(window, cx))),
         )
-        .child(div().flex_1().h_full())
+        .child(self.drag_strip("drag-tabs", cx))
         .on_drag_move(cx.listener(|w, e: &DragMoveEvent<Carried>, _, cx| {
             let over = e.bounds.contains(&e.event.position);
             if over != w.over_bar {
@@ -354,6 +356,72 @@ impl Workspace {
                     cx.notify();
                 }))
         })
+    }
+}
+
+/// minimize, maximize and close, drawn by the window on Windows and Linux; macOS has its traffic lights
+fn window_controls() -> Option<impl IntoElement> {
+    (!cfg!(target_os = "macos")).then(|| {
+        TitleBar::new()
+            .pl(px(0.))
+            .h(px(TOP))
+            .border_b(px(0.))
+            .bg(gpui_kit::transparent_black())
+    })
+}
+
+impl Workspace {
+    /// empty room in the top row, which moves the window, and maximizes it when clicked twice
+    pub fn drag_strip(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(px(24.))
+            .h_full()
+            .window_control_area(WindowControlArea::Drag)
+            .on_double_click(|_, window, _| {
+                if cfg!(target_os = "macos") {
+                    window.titlebar_double_click()
+                } else if cfg!(target_os = "linux") {
+                    window.zoom_window()
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|w, _, _, _| w.moving_window = true),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|w, _, _, _| w.moving_window = false),
+            )
+            .on_mouse_move(cx.listener(|w, e: &MouseMoveEvent, window, _| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    w.moving_window = false;
+                } else if std::mem::take(&mut w.moving_window) && !cfg!(target_os = "windows") {
+                    window.start_window_move();
+                }
+            }))
+    }
+
+    /// the list's buttons, as wide as the list when it is shown
+    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .flex()
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .when(cfg!(target_os = "macos"), |d| d.pl(px(LIGHTS)))
+            .children(self.list_buttons(cx));
+        if self.sidebar_shown {
+            bar.w(px(self.sidebar_w + 4.))
+                .border_r_1()
+                .border_color(rgb(look::palette(cx).line))
+                .child(self.drag_strip("drag-list", cx))
+        } else {
+            bar
+        }
     }
 }
 
@@ -429,7 +497,7 @@ impl Render for Workspace {
                 .on_drop(cx.listener(|w, c: &Carried, window, cx| w.drop_in_empty(c, window, cx)))
                 .into_any_element(),
         };
-        let side = if self.sidebar_shown {
+        let side = self.sidebar_shown.then(|| {
             let edge = div()
                 .id("sidebar-edge")
                 .flex_none()
@@ -445,27 +513,32 @@ impl Render for Workspace {
                 .h_full()
                 .child(self.sidebar(window, cx))
                 .child(edge)
-        } else {
-            div()
-                .flex()
-                .flex_none()
-                .h_full()
-                .child(self.folded_sidebar(window, cx))
-        };
+        });
         let layout = div()
             .flex()
             .flex_col()
             .flex_1()
             .h_full()
             .min_w_0()
-            .child(self.layouts_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.status(cx));
+        let top = div()
+            .flex()
+            .flex_none()
+            .h(px(TOP))
+            .items_center()
+            .bg(rgb(p.panel))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(self.toolbar(cx))
+            .child(self.layouts_bar(cx))
+            .children(window_controls());
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
+            .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
             .capture_key_down(cx.listener(|w, e: &KeyDownEvent, window, cx| {
@@ -480,11 +553,8 @@ impl Render for Workspace {
                 w.sidebar_w = x.clamp(side::WIDTH.0, side::WIDTH.1);
                 cx.notify();
             }))
-            .on_drop(cx.listener(|w, _: &side::SideDrag, _, cx| {
-                let width = w.sidebar_w;
-                look::set(cx, |l| l.width = width);
-            }))
-            .child(side)
-            .child(layout)
+            .on_drop(cx.listener(|w, _: &side::SideDrag, _, _| look::keep_width(w.sidebar_w)))
+            .child(top)
+            .child(div().flex().flex_1().min_h_0().children(side).child(layout))
     }
 }

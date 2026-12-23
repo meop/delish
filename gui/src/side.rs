@@ -1,5 +1,5 @@
-//! The list beside the layouts: two trees alike. LAYOUTS holds each layout, one open in the window as it is laid out
-//! (its splits, tab groups and panes nested), any other by its sessions. SESSIONS holds every session by its host.
+//! The list beside the layouts: two trees alike. `layouts` holds each layout, one open in the window as it is laid out
+//! (its splits, tab groups and panes nested), any other by its sessions. `sessions` holds every session by its host.
 //! Each row folds, opens, is dragged into a layout and has a menu of its own.
 
 use std::collections::HashSet;
@@ -66,14 +66,30 @@ pub fn pane_of(root: &Node, sid: Sid) -> Option<NodeId> {
         .map(|(id, _)| id)
 }
 
-/// the word a group's row starts with
+/// what a group's row says it is: its panes side by side, stacked, or in tabs
 pub fn kind_word(k: &Kind) -> &'static str {
     match k {
         Kind::Pane(_) => "",
-        Kind::Split { across: true, .. } => "across",
-        Kind::Split { across: false, .. } => "down",
+        Kind::Split { across: true, .. } => "side by side",
+        Kind::Split { across: false, .. } => "stacked",
         Kind::Tabs { .. } => "tabs",
     }
+}
+
+/// whether a node is a tab, where its name is shown
+pub fn in_tabs(root: &Node, id: NodeId) -> bool {
+    fn go(n: &Node, id: NodeId) -> Option<bool> {
+        for c in n.children() {
+            if c.id == id {
+                return Some(matches!(n.kind, Kind::Tabs { .. }));
+            }
+            if let Some(found) = go(c, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    go(root, id).unwrap_or(false)
 }
 
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName, p: &Palette) -> Stateful<Div> {
@@ -93,6 +109,15 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, p: &Palette) -> Sta
 
 pub fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// a tooltip, unless a menu is open, which it would cover
+pub fn tipped<E: StatefulInteractiveElement>(e: E, text: String, cx: &App) -> E {
+    if menus::is_open(cx) {
+        e
+    } else {
+        e.tooltip(tip(text))
+    }
 }
 
 impl Workspace {
@@ -170,7 +195,6 @@ impl Workspace {
         let row = self
             .row(key, 0, Some((folded, false)), p, cx)
             .mt_2()
-            .text_xs()
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(p.heading))
             .child(div().flex_1().child(label))
@@ -178,8 +202,8 @@ impl Workspace {
         (row, folded)
     }
 
-    /// the list: its bar, then the two trees
-    pub fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// the list: the two trees
+    pub fn sidebar(&self, _: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = look::palette(cx);
         let mut list = div()
             .id("list")
@@ -189,23 +213,14 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .pb_2();
-        let (head, folded) = self.heading("layouts", "LAYOUTS", p, cx);
-        list = list.child(
-            head.child(
-                icon_button("new-layout", IconName::Plus, p)
-                    .tooltip(tip("New layout".into()))
-                    .on_click(cx.listener(|w, _, window, cx| {
-                        cx.stop_propagation();
-                        w.new_layout(window, cx)
-                    })),
-            ),
-        );
+        let (head, folded) = self.heading("layouts", "layouts", p, cx);
+        list = list.child(head);
         if !folded {
             for l in self.layouts.clone() {
                 list = list.children(self.layout_rows(&l, p, cx));
             }
         }
-        let (head, folded) = self.heading("sessions", "SESSIONS", p, cx);
+        let (head, folded) = self.heading("sessions", "sessions", p, cx);
         list = list.child(head);
         if !folded {
             let mine: HashSet<Sid> = self
@@ -232,55 +247,43 @@ impl Workspace {
             .bg(rgb(p.panel))
             .text_color(rgb(p.fg))
             .text_sm()
-            .child(self.toolbar(false, window, cx))
             .child(list)
     }
 
-    /// the list folded away: its bar alone, standing
-    pub fn folded_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let p = look::palette(cx);
-        div()
-            .flex_none()
-            .w(px(28.))
-            .h_full()
-            .bg(rgb(p.panel))
-            .child(self.toolbar(true, window, cx))
-    }
-
-    /// the list's bar: the button folding it away or back, then ☰
-    fn toolbar(&self, folded: bool, _: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// the button folding the list away or back, then ☰
+    pub fn list_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let p = look::palette(cx);
         let ws = cx.entity().downgrade();
+        let shown = self.sidebar_shown;
         let toggle = icon_button(
             "toggle-list",
-            if folded {
-                IconName::PanelLeftOpen
-            } else {
+            if shown {
                 IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
             },
             p,
         )
-        .tooltip(tip(if folded {
-            "Show the list"
-        } else {
-            "Hide the list"
-        }
-        .into()))
         .on_click(cx.listener(|w, _, _, cx| {
             w.sidebar_shown = !w.sidebar_shown;
             cx.notify();
         }));
+        let toggle = tipped(
+            toggle,
+            if shown {
+                "Hide the list"
+            } else {
+                "Show the list"
+            }
+            .into(),
+            cx,
+        );
         let menu = Button::new("menu")
             .icon(IconName::Menu)
             .ghost()
             .xsmall()
             .dropdown_menu(move |menu, window, cx| menus::main_menu(menu, &ws, window, cx));
-        let bar = div().flex().flex_none().items_center().gap_1().p_1();
-        if folded {
-            bar.flex_col().child(toggle).child(menu)
-        } else {
-            bar.h(px(28.)).child(toggle).child(menu)
-        }
+        [toggle.into_any_element(), menu.into_any_element()]
     }
 
     /// a layout's row, and below it, unless folded, its tree when it is open in the window, else its sessions
@@ -337,7 +340,9 @@ impl Workspace {
                 })
                 .context_menu({
                     let (name, host) = (l.name.clone(), l.host.clone());
-                    move |menu, _, _| layout_menu(menu, &ws, &name, &host, open_id)
+                    move |menu, _, cx| {
+                        menus::layout_menu(menu, &ws, &name, &host, open_id, true, cx)
+                    }
                 })
                 .into_any_element(),
         ];
@@ -413,7 +418,7 @@ impl Workspace {
                             if shown {
                                 menus::pane_menu(menu, &ws, id, window, cx)
                             } else {
-                                show_menu(menu, &ws, oid, id)
+                                show_menu(menu, &ws, oid, id, cx)
                             }
                         })
                         .into_any_element(),
@@ -421,6 +426,7 @@ impl Workspace {
             }
             Kind::Split { parts: kids, .. } | Kind::Tabs { tabs: kids, .. } => {
                 let folded = self.is_folded(&key, false);
+                let tabbed = o.root().is_some_and(|r| in_tabs(r, id));
                 let carried = Carried::Section {
                     node: n.clone(),
                     from: shown.then_some(id),
@@ -432,18 +438,12 @@ impl Workspace {
                         .child(
                             div()
                                 .flex_none()
-                                .text_xs()
                                 .text_color(rgb(p.dim))
                                 .child(kind_word(&n.kind)),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(p.dim))
-                                .child(n.name.clone()),
-                        )
+                        .when(tabbed, |d| {
+                            d.child(div().flex_1().min_w_0().truncate().child(n.name.clone()))
+                        })
                         .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
                         .on_drag(carried, move |_, _, _, cx| {
                             cx.new(|_| Carrying(label.clone()))
@@ -452,7 +452,7 @@ impl Workspace {
                             if shown {
                                 menus::group_menu(menu, &ws, id, window, cx)
                             } else {
-                                show_menu(menu, &ws, oid, id)
+                                show_menu(menu, &ws, oid, id, cx)
                             }
                         })
                         .into_any_element(),
@@ -471,7 +471,7 @@ impl Workspace {
         let folded = self.is_folded(&key, false);
         let has = self.listed.iter().any(|s| s.host == host);
         let ws = cx.entity().downgrade();
-        let (h, h2, k) = (host.to_string(), host.to_string(), key.clone());
+        let (h2, k) = (host.to_string(), key.clone());
         self.row(&key, 1, has.then_some((folded, false)), p, cx)
             .child(
                 div()
@@ -481,27 +481,13 @@ impl Workspace {
                     .text_color(rgb(p.accent))
                     .child(host.to_string()),
             )
-            .child(
-                icon_button(SharedString::from(format!("new-{host}")), IconName::Plus, p)
-                    .tooltip(tip(format!("New tab on {host}")))
-                    .on_click(cx.listener(move |w, _, window, cx| {
-                        cx.stop_propagation();
-                        w.add(
-                            Target::New {
-                                host: Some(h.clone()),
-                            },
-                            Place::Tab,
-                            window,
-                            cx,
-                        )
-                    })),
-            )
             .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
-            .context_menu(move |mut menu, _, _| {
+            .context_menu(move |mut menu, _, cx| {
+                menus::opened(cx);
                 for (label, place) in [
                     ("New tab", Place::Tab),
-                    ("Split down", Place::Down),
-                    ("Split right", Place::Across),
+                    ("New pane down", Place::Down),
+                    ("New pane right", Place::Across),
                 ] {
                     let h = h2.clone();
                     menu = menu.item(item(label, &ws, move |w, window, cx| {
@@ -539,8 +525,7 @@ impl Workspace {
         };
         let clicked = s.clone();
         let key = format!("{under}/{}", crate::log::short(&s.sid));
-        self.row(&key, depth, None, p, cx)
-            .tooltip(tip(full))
+        tipped(self.row(&key, depth, None, p, cx), full, cx)
             .child(
                 div()
                     .flex_none()
@@ -564,7 +549,10 @@ impl Workspace {
             .on_drag(carried, move |_, _, _, cx| {
                 cx.new(|_| Carrying(label.clone()))
             })
-            .context_menu(move |menu, _, _| session_menu(menu, &ws, &s, here))
+            .context_menu(move |menu, _, cx| {
+                menus::opened(cx);
+                session_menu(menu, &ws, &s, here)
+            })
     }
 
     /// a listed session: its pane shown if the layout shown has it, else joined in a tab
@@ -813,43 +801,15 @@ impl Workspace {
     }
 }
 
-/// a layout's menu: shown, renamed, left when the window has it, or closed
-fn layout_menu(
+/// a row of an open layout not shown: its layout shown, there
+fn show_menu(
     menu: PopupMenu,
     ws: &WeakEntity<Workspace>,
-    name: &str,
-    host: &str,
-    open: Option<u64>,
+    oid: u64,
+    id: NodeId,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let want = Want::Join {
-        name: name.to_string(),
-        host: Some(host.to_string()),
-    };
-    let (n, h) = (name.to_string(), host.to_string());
-    let (n2, h2) = (n.clone(), h.clone());
-    let menu = menu
-        .item(item(
-            if open.is_some() { "Show" } else { "Open" },
-            ws,
-            move |w, window, cx| w.open_layout(want.clone(), Vec::new(), window, cx),
-        ))
-        .separator()
-        .item(item("Rename", ws, move |w, window, cx| {
-            w.rename_layout(n.clone(), h.clone(), window, cx)
-        }));
-    let menu = match open {
-        Some(id) => menu.item(item("Leave", ws, move |w, window, cx| {
-            w.leave_layout(id, window, cx)
-        })),
-        None => menu,
-    };
-    menu.item(item("Close", ws, move |w, window, cx| {
-        w.close_layout(n2.clone(), h2.clone(), window, cx)
-    }))
-}
-
-/// a row of an open layout not shown: its layout shown, there
-fn show_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, oid: u64, id: NodeId) -> PopupMenu {
+    menus::opened(cx);
     menu.item(item("Show", ws, move |w, window, cx| {
         w.show_in(oid, id, window, cx)
     }))
@@ -859,9 +819,9 @@ fn show_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, oid: u64, id: NodeId) 
 fn session_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, s: &Listed, here: bool) -> PopupMenu {
     let mut menu = menu;
     for (label, place) in [
-        ("Join in a tab", Place::Tab),
-        ("Join split down", Place::Down),
-        ("Join split right", Place::Across),
+        ("Join in tab", Place::Tab),
+        ("Join in pane down", Place::Down),
+        ("Join in pane right", Place::Across),
     ] {
         let leaf = s.leaf();
         menu = menu.item(item(label, ws, move |w, _, cx| {
@@ -886,7 +846,7 @@ fn session_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, s: &Listed, here: b
 
 #[cfg(test)]
 mod tests {
-    use super::{kind_word, pane_of, shows};
+    use super::{in_tabs, kind_word, pane_of, shows};
     use crate::{Place, placed};
     use delish::layout::{Edit, Leaf, Tree};
 
@@ -915,11 +875,25 @@ mod tests {
     fn a_group_row_says_which_way_it_splits_or_that_it_is_tabs() {
         let t = tree();
         let root = t.root.as_ref().unwrap();
-        assert_eq!(kind_word(&root.kind), "across");
+        assert_eq!(kind_word(&root.kind), "side by side");
         let tabs = &root.children()[1];
         assert_eq!(kind_word(&tabs.kind), "tabs");
-        assert_eq!(kind_word(&tabs.children()[1].kind), "across");
+        assert_eq!(kind_word(&tabs.children()[1].kind), "side by side");
         assert_eq!(kind_word(&root.children()[0].kind), "");
+    }
+
+    #[test]
+    fn a_group_is_named_in_the_list_only_when_a_tab_shows_its_name() {
+        let t = tree();
+        let root = t.root.as_ref().unwrap();
+        let tabs = &root.children()[1];
+        assert!(!in_tabs(root, root.id));
+        assert!(
+            !in_tabs(root, tabs.id),
+            "the tab group is a part of a split"
+        );
+        assert!(in_tabs(root, tabs.children()[1].id), "the split is a tab");
+        assert!(in_tabs(root, tabs.children()[0].id));
     }
 
     #[test]

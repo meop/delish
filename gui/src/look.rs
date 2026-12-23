@@ -1,7 +1,8 @@
-//! How the window looks: a theme for it and its terminals, and the terminals' font and size, kept in `~/.delish/gui`
-//! from one run to the next.
+//! How the window looks: a theme for it and its terminals, and the terminals' font and size. They are settings, in
+//! `~/.delish/gui`, which the menu writes and anything else may: the window takes an edit to the file as it comes.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -37,26 +38,6 @@ pub struct Palette {
 
 pub const THEMES: &[Palette] = &[
     Palette {
-        name: "Tomorrow Night",
-        dark: true,
-        bg: 0x1d1f21,
-        panel: 0x151617,
-        raised: 0x282a2e,
-        hover: 0x2a2c2e,
-        line: 0x373b41,
-        fg: 0xc5c8c6,
-        dim: 0x707880,
-        accent: 0x81a2be,
-        heading: 0xb294bb,
-        good: 0xb5bd68,
-        bad: 0xcc6666,
-        stirred: 0xde935f,
-        ansi: [
-            0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6,
-            0x666666, 0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
-        ],
-    },
-    Palette {
         name: "Tokyo Night",
         dark: true,
         bg: 0x1a1b26,
@@ -77,23 +58,23 @@ pub const THEMES: &[Palette] = &[
         ],
     },
     Palette {
-        name: "Tokyo Night Storm",
-        dark: true,
-        bg: 0x24283b,
-        panel: 0x1f2335,
-        raised: 0x292e42,
-        hover: 0x2a2f45,
-        line: 0x292e42,
-        fg: 0xc0caf5,
-        dim: 0x565f89,
-        accent: 0x7aa2f7,
-        heading: 0xbb9af7,
-        good: 0x9ece6a,
-        bad: 0xf7768e,
-        stirred: 0xff9e64,
+        name: "Tokyo Night Day",
+        dark: false,
+        bg: 0xe1e2e7,
+        panel: 0xd0d5e3,
+        raised: 0xc4c8da,
+        hover: 0xc8cddc,
+        line: 0xb7c1e3,
+        fg: 0x3760bf,
+        dim: 0x848cb5,
+        accent: 0x2e7de9,
+        heading: 0x9854f1,
+        good: 0x587539,
+        bad: 0xf52a65,
+        stirred: 0xb15c00,
         ansi: [
-            0x1d202f, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-            0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
+            0xe9e9ed, 0xf52a65, 0x587539, 0x8c6c3e, 0x2e7de9, 0x9854f1, 0x007197, 0x6172b0,
+            0xa1a6c5, 0xff4774, 0x5c8524, 0xa27629, 0x358aff, 0xa463ff, 0x007ea8, 0x3760bf,
         ],
     },
     Palette {
@@ -117,32 +98,40 @@ pub const THEMES: &[Palette] = &[
         ],
     },
     Palette {
-        name: "Tokyo Night Day",
-        dark: false,
-        bg: 0xe1e2e7,
-        panel: 0xd0d5e3,
-        raised: 0xc4c8da,
-        hover: 0xc8cddc,
-        line: 0xb7c1e3,
-        fg: 0x3760bf,
-        dim: 0x848cb5,
-        accent: 0x2e7de9,
-        heading: 0x9854f1,
-        good: 0x587539,
-        bad: 0xf52a65,
-        stirred: 0xb15c00,
+        name: "Tokyo Night Storm",
+        dark: true,
+        bg: 0x24283b,
+        panel: 0x1f2335,
+        raised: 0x292e42,
+        hover: 0x2a2f45,
+        line: 0x292e42,
+        fg: 0xc0caf5,
+        dim: 0x565f89,
+        accent: 0x7aa2f7,
+        heading: 0xbb9af7,
+        good: 0x9ece6a,
+        bad: 0xf7768e,
+        stirred: 0xff9e64,
         ansi: [
-            0xe9e9ed, 0xf52a65, 0x587539, 0x8c6c3e, 0x2e7de9, 0x9854f1, 0x007197, 0x6172b0,
-            0xa1a6c5, 0xff4774, 0x5c8524, 0xa27629, 0x358aff, 0xa463ff, 0x007ea8, 0x3760bf,
+            0x1d202f, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+            0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
         ],
     },
 ];
 
-/// the sizes the font is offered in
-pub const SIZES: std::ops::RangeInclusive<u32> = 10..=22;
+/// the sizes the font is offered in, in points
+pub const SIZES: std::ops::RangeInclusive<u32> = 8..=24;
+
+/// a point in pixels: macOS draws 72 points to the inch as it draws pixels, Windows and Linux 96 pixels to the inch
+const POINT: f32 = if cfg!(target_os = "macos") {
+    1.
+} else {
+    96. / 72.
+};
 
 /// the families tried, in order, when none is chosen or the chosen one is not on this machine
 const FONTS: &[&str] = &[
+    "Hack Nerd Font Mono",
     "JetBrainsMono Nerd Font Mono",
     "JetBrains Mono",
     "Cascadia Mono",
@@ -153,15 +142,14 @@ const FONTS: &[&str] = &[
     "Consolas",
 ];
 
-/// the look as chosen, kept in `~/.delish/gui`
+/// the look as chosen, the settings in `~/.delish/gui`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub theme: usize,
     /// the family chosen, which may not be on this machine
     pub font: Option<String>,
-    pub size: f32,
-    /// the list's width
-    pub width: f32,
+    /// in points
+    pub size: u32,
     /// the family drawn: the chosen one if this machine has it, else the first of `FONTS` it has
     pub family: SharedString,
 }
@@ -173,10 +161,21 @@ impl Default for Look {
         Look {
             theme: 0,
             font: None,
-            size: 14.,
-            width: 320.,
+            size: if cfg!(target_os = "macos") { 14 } else { 10 },
             family: "monospace".into(),
         }
+    }
+}
+
+impl Look {
+    /// the font's size in the window's pixels
+    pub fn px(&self) -> f32 {
+        (self.size as f32 * POINT).round()
+    }
+
+    /// the same settings, whatever family each machine draws them in
+    fn same(&self, other: &Look) -> bool {
+        (self.theme, &self.font, self.size) == (other.theme, &other.font, other.size)
     }
 }
 
@@ -189,11 +188,7 @@ impl Global for Fonts {}
 /// `key value` lines; a line that is not one, or a value out of bounds, is let go
 pub fn parse(text: &str) -> Look {
     let mut l = Look::default();
-    for line in text.lines() {
-        let Some((k, v)) = line.trim().split_once(' ') else {
-            continue;
-        };
-        let v = v.trim();
+    for (k, v) in lines(text) {
         match k {
             "theme" => {
                 if let Some(i) = THEMES.iter().position(|t| t.name == v) {
@@ -205,14 +200,7 @@ pub fn parse(text: &str) -> Look {
                 if let Ok(s) = v.parse::<u32>()
                     && SIZES.contains(&s)
                 {
-                    l.size = s as f32;
-                }
-            }
-            "width" => {
-                if let Ok(w) = v.parse::<f32>()
-                    && (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(&w)
-                {
-                    l.width = w;
+                    l.size = s;
                 }
             }
             _ => {}
@@ -221,21 +209,51 @@ pub fn parse(text: &str) -> Look {
     l
 }
 
+fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .map(|(k, v)| (k, v.trim()))
+}
+
 pub fn shown(l: &Look) -> String {
     let mut out = format!("theme {}\n", THEMES[l.theme].name);
     if let Some(f) = &l.font {
         out.push_str(&format!("font {f}\n"));
     }
-    out.push_str(&format!(
-        "size {}\nwidth {}\n",
-        l.size as u32,
-        l.width.round()
-    ));
+    out.push_str(&format!("size {}\n", l.size));
     out
+}
+
+/// the list's width as last dragged, kept apart from the settings so a drag never rewrites them
+pub fn width(text: &str) -> Option<f32> {
+    lines(text)
+        .find(|(k, _)| *k == "width")
+        .and_then(|(_, v)| v.parse::<f32>().ok())
+        .filter(|w| (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(w))
 }
 
 fn path() -> PathBuf {
     delish::sock::dir().join("gui")
+}
+
+fn state_path() -> PathBuf {
+    delish::sock::dir().join("gui-state")
+}
+
+/// the list's width kept, or the first one
+pub fn kept_width() -> f32 {
+    std::fs::read_to_string(state_path())
+        .ok()
+        .and_then(|t| width(&t))
+        .unwrap_or(320.)
+}
+
+pub fn keep_width(w: f32) {
+    let kept = std::fs::create_dir_all(delish::sock::dir())
+        .and_then(|_| std::fs::write(state_path(), format!("width {}\n", w.round())));
+    if let Err(e) = kept {
+        log(&format!("the list's width is not kept: {e}"));
+    }
 }
 
 /// the family drawn, of those this machine has
@@ -249,7 +267,12 @@ pub fn family(chosen: Option<&str>, have: &[String]) -> SharedString {
         .into()
 }
 
-/// the look kept, its family found among this machine's, and the window's components made to match it
+fn modified() -> Option<SystemTime> {
+    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+}
+
+/// the look kept, its family found among this machine's, and the window's components made to match it; the
+/// settings read again whenever their file changes
 pub fn start(cx: &mut App) {
     let mut l = std::fs::read_to_string(path())
         .map(|t| parse(&t))
@@ -267,6 +290,22 @@ pub fn start(cx: &mut App) {
         cx.update(|cx| cx.set_global(Fonts(found)));
     })
     .detach();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut seen = modified();
+        loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let now = modified();
+            if now == seen {
+                continue;
+            }
+            seen = now;
+            let Ok(text) = std::fs::read_to_string(path()) else {
+                continue;
+            };
+            cx.update(|cx| apply(cx, parse(&text)));
+        }
+    })
+    .detach();
 }
 
 pub fn get(cx: &App) -> &Look {
@@ -277,19 +316,27 @@ pub fn palette(cx: &App) -> &'static Palette {
     &THEMES[get(cx).theme]
 }
 
-/// the look changed, kept, and every window drawn again with it
+/// a setting changed, kept, and every window drawn again with it
 pub fn set(cx: &mut App, f: impl FnOnce(&mut Look)) {
     let mut l = get(cx).clone();
     f(&mut l);
-    if &l == get(cx) {
+    if l.same(get(cx)) {
         return;
     }
-    l.family = family(l.font.as_deref(), &cx.text_system().all_font_names());
     if let Err(e) =
         std::fs::create_dir_all(delish::sock::dir()).and_then(|_| std::fs::write(path(), shown(&l)))
     {
-        log(&format!("the look is not kept: {e}"));
+        log(&format!("the settings are not kept: {e}"));
     }
+    apply(cx, l);
+}
+
+/// settings drawn with, unless they are those drawn already
+fn apply(cx: &mut App, mut l: Look) {
+    if l.same(get(cx)) {
+        return;
+    }
+    l.family = family(l.font.as_deref(), &cx.text_system().all_font_names());
     let retheme = l.theme != get(cx).theme;
     cx.set_global(l);
     if retheme {
@@ -361,20 +408,55 @@ fn monospaced(ts: &TextSystem) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, THEMES, family, parse, shown};
+    use super::{Look, THEMES, family, parse, shown, width};
 
     #[test]
-    fn the_look_kept_is_read_back_and_what_is_out_of_bounds_let_go() {
+    fn the_settings_kept_are_read_back_and_what_is_out_of_bounds_let_go() {
         let l = Look {
             theme: 2,
-            font: Some("JetBrainsMono Nerd Font Mono".into()),
-            size: 16.,
-            width: 300.,
+            font: Some("Hack Nerd Font Mono".into()),
+            size: 16,
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
-        let odd = parse("theme Paisley\nsize 99\nwidth 5\nfont \nnonsense\n");
+        let odd = parse("theme Paisley\nsize 99\nfont \nnonsense\nwidth 300\n");
         assert_eq!(odd, Look::default());
+        assert_eq!(
+            parse("theme Tomorrow Night\n").theme,
+            0,
+            "a theme gone is the first"
+        );
+    }
+
+    #[test]
+    fn the_lists_width_is_kept_apart_and_only_within_bounds() {
+        assert_eq!(width("width 300\n"), Some(300.));
+        assert_eq!(width("width 5\n"), None);
+        assert_eq!(width("theme Tokyo Night\n"), None);
+    }
+
+    #[test]
+    fn a_size_is_in_points_as_other_terminals_take_it() {
+        let l = Look {
+            size: 12,
+            ..Look::default()
+        };
+        let want = if cfg!(target_os = "macos") { 12. } else { 16. };
+        assert_eq!(l.px(), want);
+    }
+
+    #[test]
+    fn the_themes_are_tokyo_night_and_its_day_moon_and_storm_in_that_order() {
+        let names: Vec<_> = THEMES.iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            [
+                "Tokyo Night",
+                "Tokyo Night Day",
+                "Tokyo Night Moon",
+                "Tokyo Night Storm"
+            ]
+        );
     }
 
     #[test]

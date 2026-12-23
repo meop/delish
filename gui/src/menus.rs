@@ -11,6 +11,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
 use crate::look::{self, THEMES};
+use crate::owner::Want;
 use crate::{Place, Workspace, arrange, side};
 
 actions!(delish, [Quit]);
@@ -18,6 +19,27 @@ actions!(delish, [Quit]);
 /// macOS's menu bar, which every app there has; the window's own menus are the ☰ and right clicks
 pub fn menus() -> Vec<Menu> {
     vec![Menu::new("delish").items([MenuItem::action("Quit delish", Quit)])]
+}
+
+/// whether a menu is open, while which no tooltip is drawn: one would cover it
+#[derive(Default)]
+pub struct MenuOpen(pub bool);
+
+impl Global for MenuOpen {}
+
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<MenuOpen>().is_some_and(|m| m.0)
+}
+
+/// a menu opened: tooltips hidden until it is dismissed
+pub fn opened(cx: &mut Context<PopupMenu>) {
+    cx.set_global(MenuOpen(true));
+    cx.subscribe_self(|_, _: &DismissEvent, cx| {
+        cx.set_global(MenuOpen(false));
+        cx.refresh_windows();
+    })
+    .detach();
+    cx.refresh_windows();
 }
 
 /// a menu item that does `f` to the workspace
@@ -32,33 +54,23 @@ pub fn item(
     })
 }
 
-/// the ☰ menu: a new layout, the layout shown evened out, and the look
+/// the ☰ menu: a new layout, the look, and About
 pub fn main_menu(
     menu: PopupMenu,
     ws: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    opened(cx);
     let l = look::get(cx).clone();
     let fonts = cx.global::<look::Fonts>().0.clone();
     let theme = l.theme;
-    let size = l.size as u32;
+    let size = l.size;
     let family = l.family.to_string();
     menu.item(item("New layout", ws, |w, window, cx| {
         w.new_layout(window, cx)
     }))
-    .item(item("Even", ws, |w, _, cx| w.even(None, cx)))
     .separator()
-    .submenu("Theme", window, cx, move |mut m, _, _| {
-        for (i, t) in THEMES.iter().enumerate() {
-            m = m.item(
-                PopupMenuItem::new(t.name)
-                    .checked(i == theme)
-                    .on_click(move |_, _, cx| look::set(cx, |l| l.theme = i)),
-            );
-        }
-        m
-    })
     .submenu("Font", window, cx, move |mut m, _, _| {
         m = m.max_h(px(420.)).scrollable(true);
         if fonts.is_empty() {
@@ -75,15 +87,28 @@ pub fn main_menu(
         m
     })
     .submenu("Font size", window, cx, move |mut m, _, _| {
+        m = m.max_h(px(420.)).scrollable(true);
         for s in look::SIZES {
             m = m.item(
                 PopupMenuItem::new(s.to_string())
                     .checked(s == size)
-                    .on_click(move |_, _, cx| look::set(cx, |l| l.size = s as f32)),
+                    .on_click(move |_, _, cx| look::set(cx, |l| l.size = s)),
             );
         }
         m
     })
+    .submenu("Theme", window, cx, move |mut m, _, _| {
+        for (i, t) in THEMES.iter().enumerate() {
+            m = m.item(
+                PopupMenuItem::new(t.name)
+                    .checked(i == theme)
+                    .on_click(move |_, _, cx| look::set(cx, |l| l.theme = i)),
+            );
+        }
+        m
+    })
+    .separator()
+    .item(PopupMenuItem::new("About").on_click(|_, window, cx| about(window, cx)))
 }
 
 /// a pane's menu: a new shell beside it, its size, and its session renamed, left or closed
@@ -94,15 +119,16 @@ pub fn pane_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    opened(cx);
     let root = ws.upgrade().and_then(|w| w.read(cx).shown_root());
     let sized = ws.clone();
     menu.item(item("New tab", ws, move |w, window, cx| {
         w.beside(id, Place::Tab, window, cx)
     }))
-    .item(item("Split down", ws, move |w, window, cx| {
+    .item(item("New pane down", ws, move |w, window, cx| {
         w.beside(id, Place::Down, window, cx)
     }))
-    .item(item("Split right", ws, move |w, window, cx| {
+    .item(item("New pane right", ws, move |w, window, cx| {
         w.beside(id, Place::Across, window, cx)
     }))
     .separator()
@@ -126,15 +152,16 @@ pub fn pane_menu(
     }))
 }
 
-/// Even, then the shares of the room across and down the pane can take
+/// Even, for the splits holding the pane, then the shares of the room down and across it can take
 fn size_menu(
     mut m: PopupMenu,
     ws: &WeakEntity<Workspace>,
     root: Option<&Node>,
     id: NodeId,
 ) -> PopupMenu {
-    m = m.item(item("Even", ws, |w, _, cx| w.even(None, cx)));
-    for (across, way) in [(true, "Width"), (false, "Height")] {
+    let uneven = root.is_some_and(|r| !arrange::even_around(r, id).is_empty());
+    m = m.item(item("Even", ws, move |w, _, cx| w.even_around(id, cx)).disabled(!uneven));
+    for (across, way) in [(false, "Height"), (true, "Width")] {
         let can = root.is_some_and(|r| arrange::can_share(r, id, across));
         m = m.separator();
         for &(label, share) in arrange::SHARES {
@@ -149,26 +176,123 @@ fn size_menu(
     m
 }
 
-/// a split's or tab group's menu: its name, its splits evened out, and it left or its sessions closed
+/// a split's or tab group's menu: its name when a tab shows it, its splits evened out, and it left or its sessions
+/// closed
 pub fn group_menu(
     menu: PopupMenu,
     ws: &WeakEntity<Workspace>,
     id: NodeId,
     _: &mut Window,
-    _: &mut Context<PopupMenu>,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    menu.item(item("Rename", ws, move |w, window, cx| {
-        w.rename_node(id, window, cx)
+    opened(cx);
+    let tabbed = ws
+        .upgrade()
+        .and_then(|w| w.read(cx).shown_root())
+        .is_some_and(|r| crate::side::in_tabs(&r, id));
+    let menu = menu.item(item("Even", ws, move |w, _, cx| w.even(Some(id), cx)));
+    let menu = if tabbed {
+        menu.item(item("Rename", ws, move |w, window, cx| {
+            w.rename_node(id, window, cx)
+        }))
+    } else {
+        menu
+    };
+    menu.separator()
+        .item(item("Leave", ws, move |w, _, cx| {
+            w.edit(Edit::Remove { node: id });
+            cx.notify();
+        }))
+        .item(item("Close", ws, move |w, window, cx| {
+            w.close_group(id, window, cx)
+        }))
+}
+
+/// a layout's menu: opened or shown (from the list), evened out when open, renamed, left when open, or closed
+pub fn layout_menu(
+    menu: PopupMenu,
+    ws: &WeakEntity<Workspace>,
+    name: &str,
+    host: &str,
+    open: Option<u64>,
+    offer_open: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    opened(cx);
+    let (n, h) = (name.to_string(), host.to_string());
+    let (n2, h2) = (n.clone(), h.clone());
+    let mut menu = menu;
+    if offer_open {
+        let want = Want::Join {
+            name: n.clone(),
+            host: Some(h.clone()),
+        };
+        menu = menu
+            .item(item(
+                if open.is_some() { "Show" } else { "Open" },
+                ws,
+                move |w, window, cx| w.open_layout(want.clone(), Vec::new(), window, cx),
+            ))
+            .separator();
+    }
+    if let Some(id) = open {
+        menu = menu
+            .item(item("Even", ws, move |w, _, cx| w.even_layout(id, cx)))
+            .separator();
+    }
+    menu = menu.item(item("Rename", ws, move |w, window, cx| {
+        w.rename_layout(n.clone(), h.clone(), window, cx)
+    }));
+    if let Some(id) = open {
+        menu = menu.item(item("Leave", ws, move |w, window, cx| {
+            w.leave_layout(id, window, cx)
+        }));
+    }
+    menu.item(item("Close", ws, move |w, window, cx| {
+        w.close_layout(n2.clone(), h2.clone(), window, cx)
     }))
-    .item(item("Even", ws, move |w, _, cx| w.even(Some(id), cx)))
-    .separator()
-    .item(item("Leave", ws, move |w, _, cx| {
-        w.edit(Edit::Remove { node: id });
-        cx.notify();
-    }))
-    .item(item("Close", ws, move |w, window, cx| {
-        w.close_group(id, window, cx)
-    }))
+}
+
+/// what this is, in the middle of the window
+pub fn about(window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, |alert, _, cx| {
+        let p = look::palette(cx);
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .text_color(rgb(p.dim))
+                        .child(label),
+                )
+                .child(div().flex_1().child(value))
+        };
+        alert.title("About").description(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .text_sm()
+                .child(row("Product", "delish".into()))
+                .child(row(
+                    "Description",
+                    "Desktop login shells on every machine you own, in a window of layouts".into(),
+                ))
+                .child(row(
+                    "Version",
+                    format!(
+                        "{} (delish {}, protocol {})",
+                        env!("CARGO_PKG_VERSION"),
+                        delish::msg::VERSION,
+                        delish::msg::PROTOCOL
+                    ),
+                ))
+                .child(row("Credit", "Developed with help from Claude".into())),
+        )
+    });
 }
 
 /// a dialog asking for a new name in place of `now`; `then` is given it unless it is empty or unchanged

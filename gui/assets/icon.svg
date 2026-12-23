@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">delish application icon</title>
+  <desc id="desc">A steaming bowl of soup with the letters s and h floating in it.</desc>
+  <rect x="60" y="60" width="904" height="904" rx="210" fill="#1a1b26"/>
+  <g fill="none" stroke="#7dcfff" stroke-width="44" stroke-linecap="round">
+    <path d="M372 372C332 322 412 282 372 222S392 152 372 132"/>
+    <path d="M512 352C472 302 552 262 512 202S532 132 512 112"/>
+    <path d="M652 372C612 322 692 282 652 222S672 152 652 132"/>
+  </g>
+  <path d="M182 470H842C842 650 702 800 512 800S182 650 182 470Z" fill="#7aa2f7"/>
+  <rect x="402" y="800" width="220" height="44" rx="22" fill="#7aa2f7"/>
+  <rect x="160" y="446" width="704" height="56" rx="28" fill="#ff9e64"/>
+  <g fill="none" stroke="#1a1b26" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M462 568C442 548 372 548 372 588S462 618 462 658S382 688 362 664"/>
+    <path d="M562 528V694M562 620C562 584 652 572 652 620V694"/>
+  </g>
+</svg>

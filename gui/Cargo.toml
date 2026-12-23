@@ -10,3 +10,7 @@ delish = { path = ".." }
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 gpui-kit = "1"
 smol = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

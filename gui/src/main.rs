@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod arrange;
+mod icon;
 mod link;
 mod log;
 mod look;
@@ -391,6 +392,36 @@ fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
     )
 }
 
+/// the edits that move a group's tab `from` to where its tab `to` is, each with the pane it leaves once a view has the
+/// new one: a pane goes in a new tab after the tab it lands after, and to go first, the tabs before it go after it.
+/// None when a tab to be moved is not a pane, or nothing moves
+fn reordered(
+    tabs: &[(NodeId, Option<Leaf>)],
+    from: usize,
+    to: usize,
+) -> Option<Vec<(Edit, NodeId)>> {
+    if from == to || from >= tabs.len() || to >= tabs.len() {
+        return None;
+    }
+    let moved = |i: usize, at: NodeId| {
+        let (node, leaf) = &tabs[i];
+        Some((
+            Edit::Tab {
+                at: Some(at),
+                leaf: leaf.clone()?,
+            },
+            *node,
+        ))
+    };
+    if from < to {
+        Some(vec![moved(from, tabs[to].0)?])
+    } else if to > 0 {
+        Some(vec![moved(from, tabs[to - 1].0)?])
+    } else {
+        (0..from).rev().map(|i| moved(i, tabs[from].0)).collect()
+    }
+}
+
 struct Workspace {
     listed: Vec<Listed>,
     hosts: Vec<String>,
@@ -404,6 +435,8 @@ struct Workspace {
     /// why the sessions cannot be listed, until they can
     unlisted: Option<String>,
     sidebar_w: f32,
+    /// a press on the top row's empty room, which moves the window once the pointer moves
+    moving_window: bool,
     sidebar_shown: bool,
     /// the pane and zone a drag is over
     zone: Option<(NodeId, Zone)>,
@@ -436,7 +469,8 @@ impl Workspace {
             next: 0,
             said: None,
             unlisted: None,
-            sidebar_w: look::get(cx).width,
+            sidebar_w: look::kept_width(),
+            moving_window: false,
             sidebar_shown: true,
             zone: None,
             over_bar: false,
@@ -1014,6 +1048,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// what a drag carried, dropped on the tab `to` of a group: a tab of the group takes its place, anything else goes
+    /// in a tab after it
+    fn drop_on_tab(
+        &mut self,
+        group: NodeId,
+        to: usize,
+        tab: NodeId,
+        c: &Carried,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Carried::Pane { node, .. } = c
+            && let Some(from) = self
+                .shown_root()
+                .and_then(|r| r.find(group).cloned())
+                .and_then(|g| g.children().iter().position(|t| t.id == *node))
+            && self.reorder(group, from, to, cx)
+        {
+            return;
+        }
+        self.zone = None;
+        self.drop_on(tab, c, window, cx)
+    }
+
     /// what a drag carried, dropped on a layout with no panes
     fn drop_in_empty(&mut self, c: &Carried, window: &mut Window, cx: &mut Context<Self>) {
         match c.clone() {
@@ -1050,6 +1108,70 @@ impl Workspace {
             self.edit(e);
         }
         cx.notify();
+    }
+
+    /// the splits holding a pane shared evenly
+    fn even_around(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let Some(root) = self.shown_root() else {
+            return;
+        };
+        for e in arrange::even_around(&root, id) {
+            self.edit(e);
+        }
+        cx.notify();
+    }
+
+    /// every split of an open layout shared evenly
+    fn even_layout(&mut self, oid: u64, cx: &mut Context<Self>) {
+        let Some(o) = self.open.iter().find(|o| o.id == oid) else {
+            return;
+        };
+        let edits = o.root().map(arrange::even).unwrap_or_default();
+        for e in edits {
+            if let Err(why) = o.edit(e) {
+                self.said = Some(why);
+                break;
+            }
+        }
+        cx.notify();
+    }
+
+    /// the tab `from` of a group moved to where its tab `to` is; false when the group cannot be reordered so
+    fn reorder(&mut self, group: NodeId, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
+        let Some(o) = self.cur_mut() else {
+            return false;
+        };
+        let Some(Kind::Tabs { tabs, .. }) = o.root().and_then(|r| r.find(group)).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        let leaves: Vec<(NodeId, Option<Leaf>)> = tabs
+            .iter()
+            .map(|t| match &t.kind {
+                Kind::Pane(l) => (t.id, Some(l.clone())),
+                _ => (t.id, None),
+            })
+            .collect();
+        let Some(moves) = reordered(&leaves, from, to) else {
+            return false;
+        };
+        for (_, node) in &moves {
+            if let Some(held) = o.root().and_then(|r| r.find(*node)) {
+                let m = Moving::of(*node, held, o.root());
+                o.moving.push(m);
+            }
+        }
+        for (e, _) in moves {
+            self.edit(e);
+        }
+        if to == 0 && from > 0 {
+            self.edit(Edit::Show {
+                tabs: group,
+                index: from as u32,
+            });
+        }
+        cx.notify();
+        true
     }
 
     /// the part holding a pane given a share of its split across or down
@@ -1373,6 +1495,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             look::start(cx);
+            icon::install();
             cx.on_action(|_: &menus::Quit, cx| cx.quit());
             if cfg!(target_os = "macos") {
                 cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
@@ -1382,10 +1505,16 @@ fn main() {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // the top row is the title bar: it moves the window and holds its buttons
                     titlebar: Some(TitlebarOptions {
                         title: Some("delish".into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(10.), px(10.))),
                     }),
+                    app_owns_titlebar_drag: true,
+                    window_decorations: Some(WindowDecorations::Client),
+                    app_id: Some(icon::APP_ID.into()),
+                    icon: icon::image(),
                     ..Default::default()
                 },
                 cx,
@@ -1440,7 +1569,7 @@ mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, Zone, asked,
         default_layout, dragged, dropped, focus_step, hidden_leaves, listed_layouts, placed,
-        placed_sid, shortcut, tab_step, zone_at,
+        placed_sid, reordered, shortcut, tab_step, zone_at,
     };
     use delish::layout::{Edit, Tree, WHOLE};
     use delish::msg::LayoutEntry;
@@ -1733,6 +1862,44 @@ mod tests {
             host: [1; 32],
             label: format!("s{n}"),
         }
+    }
+
+    /// the tabs s1 to s4 dragged from one place to another, in the order they end in
+    fn reorder(from: usize, to: usize) -> Vec<String> {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
+        for n in 2..=4 {
+            let last = t.leaves().last().unwrap().0;
+            t.apply(placed(Place::Tab, Some(last), leaf(n))).unwrap();
+        }
+        let tabs: Vec<_> = t
+            .leaves()
+            .into_iter()
+            .map(|(id, l)| (id, Some(l.clone())))
+            .collect();
+        let moves = reordered(&tabs, from, to).unwrap();
+        for (e, _) in &moves {
+            t.apply(e.clone()).unwrap();
+        }
+        for (_, node) in moves {
+            t.apply(Edit::Remove { node }).unwrap();
+        }
+        t.leaves().iter().map(|(_, l)| l.label.clone()).collect()
+    }
+
+    #[test]
+    fn a_tab_dragged_onto_another_takes_its_place() {
+        assert_eq!(reorder(0, 2), ["s2", "s3", "s1", "s4"]);
+        assert_eq!(reorder(3, 1), ["s1", "s4", "s2", "s3"]);
+        assert_eq!(reorder(2, 0), ["s3", "s1", "s2", "s4"]);
+        assert_eq!(reorder(3, 0), ["s4", "s1", "s2", "s3"]);
+        assert_eq!(reorder(1, 0), ["s2", "s1", "s3", "s4"]);
+        let tabs = [(1, None), (2, Some(leaf(2)))];
+        assert!(
+            reordered(&tabs, 1, 0).is_none(),
+            "a group's tab is not moved so"
+        );
+        assert!(reordered(&tabs, 1, 1).is_none());
     }
 
     #[test]
