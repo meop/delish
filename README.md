@@ -584,7 +584,8 @@ size 10
 ```
 
 The list's width as last dragged is kept apart, in `~/.delish/gui-state`. On Linux the window writes its icon and a
-desktop entry (`delish-gui`) under `~/.local/share` when they differ, so a Wayland desktop shows it with its icon.
+desktop entry (`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves them
+be), so a Wayland desktop shows it with its icon.
 
 On the left is the list, two trees alike, each row folding what it holds. `layouts` has every layout on every host: one
 open in the window as it is laid out, its panes side by side, stacked or in tabs, and any other by its sessions.

@@ -27,11 +27,33 @@ pub fn image() -> Option<Arc<image::RgbaImage>> {
 pub fn entry(exe: &str) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=delish\nComment=Desktop login shells in a window of layouts\n\
-         Exec={exe}\nIcon={APP_ID}\nTerminal=false\nCategories=System;TerminalEmulator;\nStartupWMClass={APP_ID}\n"
+         Exec={}\nIcon={APP_ID}\nTerminal=false\nCategories=System;Utility;\nStartupWMClass={APP_ID}\n",
+        quoted(exe)
     )
 }
 
-/// on Linux, the icon and desktop entry written to the user's share, each only when it differs
+/// a path as an entry's Exec takes it: quoted, with what is special in quotes escaped and `%` doubled
+fn quoted(path: &str) -> String {
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => out.push_str(&format!("\\{c}")),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    // an entry's values escape backslashes themselves
+    out.replace('\\', "\\\\")
+}
+
+/// whether a program is a build in a cargo target folder, which never becomes the desktop's
+fn built_in_place(exe: &std::path::Path) -> bool {
+    exe.components().any(|c| c.as_os_str() == "target")
+}
+
+/// on Linux, the icon and desktop entry written to the user's share, each only when it differs, unless this is a build
+/// run from where it was built
 pub fn install() {
     if !cfg!(target_os = "linux") {
         return;
@@ -39,6 +61,9 @@ pub fn install() {
     let (Some(home), Ok(exe)) = (std::env::var_os("HOME"), std::env::current_exe()) else {
         return;
     };
+    if built_in_place(&exe) {
+        return;
+    }
     let share = std::path::Path::new(&home).join(".local/share");
     let files = [
         (
@@ -66,12 +91,13 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_ID, PNG, entry};
+    use super::{APP_ID, PNG, built_in_place, entry, quoted};
 
     #[test]
     fn the_desktop_entry_runs_this_program_and_names_the_windows_app_id() {
         let e = entry("/home/u/.cargo/bin/delish-gui");
-        assert!(e.contains("\nExec=/home/u/.cargo/bin/delish-gui\n"));
+        assert!(e.contains("\nExec=\"/home/u/.cargo/bin/delish-gui\"\n"));
+        assert!(!e.contains("TerminalEmulator"), "it takes no -e");
         assert!(e.contains(&format!("\nIcon={APP_ID}\n")));
         assert!(e.contains(&format!("\nStartupWMClass={APP_ID}\n")));
     }
@@ -80,5 +106,22 @@ mod tests {
     fn the_icon_is_a_256_pixel_png() {
         let i = image::load_from_memory(PNG).unwrap();
         assert_eq!((i.width(), i.height()), (256, 256));
+    }
+
+    #[test]
+    fn an_exec_path_is_quoted_with_its_specials_escaped() {
+        assert_eq!(quoted("/home/a b/x"), r#""/home/a b/x""#);
+        assert_eq!(quoted("/a$b%c"), r#""/a\\$b%%c""#);
+        assert_eq!(quoted(r#"/a"b"#), r#""/a\\"b""#);
+    }
+
+    #[test]
+    fn a_build_in_its_target_folder_is_never_the_desktops() {
+        assert!(built_in_place(std::path::Path::new(
+            "/w/target/debug/delish-gui"
+        )));
+        assert!(!built_in_place(std::path::Path::new(
+            "/home/u/.cargo/bin/delish-gui"
+        )));
     }
 }
