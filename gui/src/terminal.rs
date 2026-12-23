@@ -294,10 +294,10 @@ impl TerminalView {
     }
 
     fn up(&mut self, e: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(b) = button_code(e.button) {
-            if self.held == Some(b) {
-                self.held = None;
-            }
+        if let Some(b) = button_code(e.button)
+            && self.held == Some(b)
+        {
+            self.held = None;
             self.mouse(b, &e.modifiers, e.position, false);
         }
     }
@@ -333,6 +333,11 @@ impl TerminalView {
         let data = format!("\x1b[<{b};{col};{row}{end}").into_bytes();
         self.link.mouse(data);
     }
+}
+
+/// whether a right click goes to the program: it asked for the mouse, and Shift is not held
+fn wants_right(mode: &TermMode, m: &Modifiers) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE) && !m.shift
 }
 
 fn button_code(b: MouseButton) -> Option<u8> {
@@ -601,9 +606,13 @@ impl Render for TerminalView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|v, e: &MouseDownEvent, _, _| {
-                    v.held = Some(2);
-                    v.mouse(2, &e.modifiers, e.position, true);
+                cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                    // the program's, if it asked for the mouse; else the pane's menu, as with Shift
+                    if wants_right(v.term.mode(), &e.modifiers) {
+                        v.held = Some(2);
+                        v.mouse(2, &e.modifiers, e.position, true);
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .on_mouse_down(
@@ -978,6 +987,20 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use delish::msg::Size;
     use gpui_kit::{Keystroke, Modifiers};
+
+    #[test]
+    fn a_right_click_is_the_programs_only_when_it_asked_for_the_mouse_and_shift_is_up() {
+        use super::wants_right;
+        use alacritty_terminal::term::TermMode;
+        let up = Modifiers::default();
+        assert!(!wants_right(&TermMode::empty(), &up), "the menu's");
+        assert!(wants_right(&TermMode::MOUSE_REPORT_CLICK, &up));
+        assert!(wants_right(&TermMode::MOUSE_DRAG, &up));
+        assert!(!wants_right(
+            &TermMode::MOUSE_REPORT_CLICK,
+            &Modifiers::shift()
+        ));
+    }
 
     #[test]
     fn typed_text_goes_to_the_input_method_and_keys_that_are_not_text_do_not() {

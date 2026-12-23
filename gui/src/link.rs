@@ -594,6 +594,26 @@ pub fn list() -> io::Result<Graph> {
     }
 }
 
+/// a rename or a close, asked of this machine's `delishd`: what it did, or why it did not
+pub fn ask(request: Msg) -> Result<String, String> {
+    let asked = || -> io::Result<Option<Msg>> {
+        let mut stream = sock::connect()?;
+        msg::check_hello(msg::read(&mut stream)?).map_err(io::Error::other)?;
+        msg::write(&mut stream, &request)?;
+        msg::read(&mut stream)
+    };
+    done(asked().map_err(|e| format!("no delishd here: {e}"))?)
+}
+
+fn done(answer: Option<Msg>) -> Result<String, String> {
+    match answer {
+        Some(Msg::Done { lines, ok: true }) => Ok(lines.join("; ")),
+        Some(Msg::Done { lines, ok: false }) => Err(lines.join("; ")),
+        Some(Msg::Error(why)) => Err(why),
+        other => Err(format!("delishd answered with {}", said(Ok(other)))),
+    }
+}
+
 #[cfg(test)]
 mod shown {
     use super::*;
@@ -614,6 +634,23 @@ mod shown {
         assert_eq!(
             run.shown(),
             "a new session@glass, running a command of 23 bytes"
+        );
+    }
+
+    #[test]
+    fn what_a_rename_or_close_did_is_its_lines_and_a_refusal_is_why() {
+        let lines = |ok| {
+            Some(Msg::Done {
+                lines: vec!["closed a".into(), "closed b".into()],
+                ok,
+            })
+        };
+        assert_eq!(done(lines(true)), Ok("closed a; closed b".into()));
+        assert_eq!(done(lines(false)), Err("closed a; closed b".into()));
+        assert_eq!(done(Some(Msg::Error("no".into()))), Err("no".into()));
+        assert_eq!(
+            done(None),
+            Err("delishd answered with the stream closed".into())
         );
     }
 

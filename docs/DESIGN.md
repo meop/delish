@@ -154,6 +154,15 @@ dropped so nothing a client names can forge a line.
   must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys
   are sent as a kitty keyboard terminal sends them, for the hub to fit to each program. On macOS keys with Cmd are the
   app's.
+- **The list is by view:** this window's layout as it is laid out, the other layouts with their sessions, then each
+  host's sessions. Renames and closes are `delishd`'s own requests (`Rename`, `Close`, `LayoutRename`, `LayoutClose`),
+  asked from the list, a pane or the menus; a pane's session is closed through its own stream.
+- **Drops are edits:** a session or pane dropped on a pane is a `Split` beside it on the side it was dropped near, or a
+  `Tab` in the middle. A pane moved is added at its new place first and then removed, two edits, as the tree has no
+  move: the window joins it there anew.
+- **Menus and dialogs** are gpui-component's: the app's menus are the platform's on macOS and drawn in the window on
+  Linux and Windows, from one list of actions. Keys stay the window's own, caught before the pane, so the menus show
+  none.
 - **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
   the hub's, the pane's grid only mirrors it.
 - **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.

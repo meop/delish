@@ -558,9 +558,9 @@ rustls with ring and tokio are in it; `delish` talks only to its own `delishd` o
 ### The GUI
 
 `gui/` is delish-gui, a window that is one layout: its panes, splits and tabs, each pane a session, kept by a host's
-`delishd` so another window, on any machine, can open the same layout. On the left are the layouts on every host and
-every host with its sessions. It is a client like `delish`, to this machine's `delishd`. Not released yet; build and run
-it with
+`delishd` so another window, on any machine, can open the same layout. On the left are the layouts on every host, this
+window's laid out pane by pane and each other one with its sessions, then every host with its sessions, a dot on those
+in this window. It is a client like `delish`, to this machine's `delishd`. Not released yet; build and run it with
 
 ```sh
 cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [-- command...]
@@ -568,14 +568,21 @@ cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [--
 
 With no `--layout` the window opens this machine's layout that no window has, the one left last, else a new one. Each
 session named is put in it beside the others; a command after `--` is for the last session named, opened running it.
-Click a session to put it beside the focused pane, `+` beside a host for a new login shell there, a layout to open it
-instead, and `+` beside layouts for a new one. On a pane, `⇥` and `⇩` open a shell on its host beside it or under it,
-`+` in a tab with it, and `×` takes the pane out, its session left running. Drag the line between panes to share their
-room. A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view,
-cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the
-network for a while, says so and picks its session up again where it was. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text
-is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor,
-underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+Click a session to show its pane, or to open it in a tab when this layout has none, `+` beside a host for a new login
+shell there in a tab, a layout to open it instead, a pane in the outline to show it, and `+` beside layouts for a new
+one. Drag a session from the list, a pane by its title, or a tab, onto a pane: near a side it goes beside the pane
+there, in the middle in a tab with it. Right-click a layout or a session in the list to open, rename or close it, a tab
+to close it, and a pane to split it, rename or close its session, or take it out of the layout. Closing a session ends
+its programs everywhere, so it is asked first; closing a layout closes it in every window, its sessions running on. On a
+pane, `→` and `↓` open a shell on its host beside it or under it, `+` in a tab with it, and `×` takes the pane out, its
+session left running. A right click in a program that asked for the mouse is the program's, unless Shift is held. Drag
+the line between panes to share their room, and the edge of the list to widen it. The menus (the menu bar on macOS, the
+window's own on Linux and Windows) have the same, and hide the list. A tab with a dot has had output since it was last
+shown. A layout whose host is out of reach keeps its last view, cannot be changed, and is joined again when the host is
+back. A pane whose stream is lost, as when a host drops off the network for a while, says so and picks its session up
+again where it was. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME
+(Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it
+needs Wayland or X11 and Vulkan.
 
 | Keys (Cmd on macOS) | Do                                                  |
 | ------------------- | --------------------------------------------------- |
