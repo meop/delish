@@ -1189,7 +1189,10 @@ impl Render for Workspace {
                 w.sidebar_shown = !w.sidebar_shown;
                 cx.notify();
             }))
-            .when_some(self.bar.clone(), |d, bar| d.child(bar))
+            .when_some(self.bar.clone(), |d, bar| {
+                // the bar fills what it is given: a row of its own
+                d.child(div().flex_none().h(px(28.)).overflow_hidden().child(bar))
+            })
             .child(main)
     }
 }
@@ -1473,6 +1476,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             cx.on_action(|_: &menus::Quit, cx| cx.quit());
             if cfg!(target_os = "macos") {
                 cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
