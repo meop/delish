@@ -1474,6 +1474,9 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             cx.on_action(|_: &menus::Quit, cx| cx.quit());
+            if cfg!(target_os = "macos") {
+                cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
+            }
             gpui_kit::base::GlobalState::global_mut(cx)
                 .set_app_menus(menus::menus().into_iter().map(Menu::owned).collect());
             cx.set_menus(menus::menus());
