@@ -155,11 +155,12 @@ dropped so nothing a client names can forge a line.
   are sent as a kitty keyboard terminal sends them, for the hub to fit to each program. On macOS keys with Cmd are the
   app's.
 - **The list is by view:** this window's layout as it is laid out, the other layouts with their sessions, then each
-  host's sessions. Renames and closes are `delishd`'s own requests (`Rename`, `Close`, `LayoutRename`, `LayoutClose`),
-  asked from the list, a pane or the menus; a pane's session is closed through its own stream.
+  host's sessions. Renames are `delishd`'s `Rename` and `LayoutRename`, a layout's close its `LayoutClose`. A session is
+  closed through a stream to it by sid, its pane's or one joined for the close at the largest size (the session is as
+  small as its smallest client), never by `Close`'s name, which finds this machine's session of that name first.
 - **Drops are edits:** a session or pane dropped on a pane is a `Split` beside it on the side it was dropped near, or a
-  `Tab` in the middle. A pane moved is added at its new place first and then removed, two edits, as the tree has no
-  move: the window joins it there anew.
+  `Tab` in the middle. The tree has no move: a pane moved is added at its new place, and taken from its old one only
+  once a view has its session in one more pane, so a refused add leaves it where it was.
 - **Menus and dialogs** are gpui-component's: the app's menus are the platform's on macOS and drawn in the window on
   Linux and Windows, from one list of actions. Keys stay the window's own, caught before the pane, so the menus show
   none.

@@ -28,6 +28,8 @@ pub enum Heard {
     Ended(String),
     /// output came while the pane was hidden
     Activity,
+    /// the session is called this now
+    Renamed(String),
 }
 
 /// what a pane joins: a session by name, or a new login shell on a host
@@ -428,7 +430,14 @@ impl Session {
             }
             let now = Instant::now();
             let mut end = None;
-            for step in inc.handle(m, now) {
+            let was = inc.name().to_string();
+            let steps = inc.handle(m, now);
+            if inc.name() != was {
+                let _ = self
+                    .tx
+                    .send_blocking(Heard::Renamed(inc.name().to_string()));
+            }
+            for step in steps {
                 match step {
                     Step::Stdout(data) | Step::Stderr(data) => {
                         if self.tx.send_blocking(Heard::Output(data)).is_err() {
@@ -803,6 +812,7 @@ mod tests {
                 Heard::Down => "down".into(),
                 Heard::Back => "back".into(),
                 Heard::Activity => "activity".into(),
+                Heard::Renamed(name) => format!("renamed {name}"),
                 Heard::Ended(why) => format!("ended: {why}"),
             });
             if heard.last().is_some_and(|l| l.starts_with("ended")) {

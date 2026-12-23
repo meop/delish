@@ -194,6 +194,41 @@ struct Workspace {
     focus_handle: FocusHandle,
     /// the menu bar Linux and Windows draw in the window
     bar: Option<Entity<AppMenuBar>>,
+    /// panes being moved: each is taken out of its place once a view has its session in one more pane
+    moving: Vec<Moving>,
+}
+
+/// a pane dragged to a new place, waiting for the owner to put it there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Moving {
+    sid: Sid,
+    from: NodeId,
+    /// the panes on the session when it was dropped
+    panes: usize,
+}
+
+/// what a view means for a pane being moved: taken out of where it was, still waited for, or let be as the place it
+/// was taken from is gone
+#[derive(Debug, PartialEq, Eq)]
+enum Moved {
+    TakeOut(NodeId),
+    Wait,
+    Gone,
+}
+
+fn moved(m: &Moving, root: Option<&Node>) -> Moved {
+    let Some(root) = root else {
+        return Moved::Gone;
+    };
+    if root.find(m.from).is_none() {
+        return Moved::Gone;
+    }
+    let panes = root.leaves().iter().filter(|(_, l)| l.sid == m.sid).count();
+    if panes > m.panes {
+        Moved::TakeOut(m.from)
+    } else {
+        Moved::Wait
+    }
 }
 
 impl Workspace {
@@ -228,6 +263,7 @@ impl Workspace {
             zone: None,
             focus_handle: cx.focus_handle(),
             bar: (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx)),
+            moving: Vec::new(),
         }
     }
 
@@ -318,6 +354,7 @@ impl Workspace {
             pane.update(cx, |p, _| p.leave());
         }
         self.focused = None;
+        self.moving.clear();
     }
 
     fn held_layout(
@@ -361,6 +398,9 @@ impl Workspace {
                     let a = self.adopt.remove(i);
                     a.pane
                         .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
+                }
+                if let Some(sid) = placed_sid(&edit) {
+                    self.moving.retain(|m| m.sid != sid);
                 }
                 self.said = Some(why);
                 false
@@ -468,6 +508,17 @@ impl Workspace {
                 .collect()
         });
         let hidden = view.root.as_ref().map_or_else(HashSet::new, hidden_leaves);
+        for m in std::mem::take(&mut self.moving) {
+            match moved(&m, view.root.as_ref()) {
+                Moved::TakeOut(node) => {
+                    if let Some(h) = &self.held {
+                        h.edit(Edit::Remove { node });
+                    }
+                }
+                Moved::Wait => self.moving.push(m),
+                Moved::Gone => {}
+            }
+        }
         self.view = Some(view);
         self.dragged.clear();
         let ids: HashSet<NodeId> = leaves.iter().map(|(id, _)| *id).collect();
@@ -621,8 +672,19 @@ impl Workspace {
             Carried::Session(leaf) => self.edit(dropped(zone, at, leaf)),
             Carried::Pane { node, .. } if node == at => {}
             Carried::Pane { node, leaf } => {
+                let panes = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.root.as_ref())
+                    .map_or(0, |r| {
+                        r.leaves().iter().filter(|(_, l)| l.sid == leaf.sid).count()
+                    });
+                self.moving.push(Moving {
+                    sid: leaf.sid,
+                    from: node,
+                    panes,
+                });
                 self.edit(dropped(zone, at, leaf));
-                self.edit(Edit::Remove { node });
             }
         }
         cx.notify();
@@ -644,7 +706,7 @@ impl Workspace {
         if let Some(f) = self.focused
             && let Some((name, host)) = self.pane_session(f, cx)
         {
-            self.close_session(name, host, Some(f), window, cx);
+            self.close_session(name, host, side::Closing::Pane(f), window, cx);
         }
     }
 
@@ -789,7 +851,10 @@ impl Workspace {
                     let shown = i == *active;
                     let stirred = !shown && self.stirred(t, cx);
                     let tab = t.id;
-                    let title = tab_title(t);
+                    let title = match (&t.kind, self.panes.get(&tab)) {
+                        (Kind::Pane(_), Some(p)) => p.read(cx).name.clone(),
+                        _ => tab_title(t),
+                    };
                     let carried = match &t.kind {
                         Kind::Pane(leaf) => Some(Carried::Pane {
                             node: tab,
@@ -1003,7 +1068,7 @@ impl Workspace {
                 }))
                 .item(item("Close session", &ws, move |w, window, cx| {
                     if let Some((name, host)) = w.pane_session(id, cx) {
-                        w.close_session(name, host, Some(id), window, cx)
+                        w.close_session(name, host, side::Closing::Pane(id), window, cx)
                     }
                 }))
             })
@@ -1637,6 +1702,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_moved_pane_leaves_its_place_only_once_its_new_one_is_in_a_view() {
+        use super::{Moved, Moving, moved};
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        t.apply(placed(Place::Across, None, leaf(2))).unwrap();
+        let (s1, s2) = (t.leaves()[0].0, t.leaves()[1].0);
+        let m = Moving {
+            sid: [1; 16],
+            from: s1,
+            panes: 1,
+        };
+        assert_eq!(
+            moved(&m, t.root.as_ref()),
+            Moved::Wait,
+            "refused, or not yet"
+        );
+        t.apply(dropped(Zone::Middle, s2, leaf(1))).unwrap();
+        assert_eq!(moved(&m, t.root.as_ref()), Moved::TakeOut(s1));
+        t.apply(Edit::Remove { node: s1 }).unwrap();
+        assert_eq!(moved(&m, t.root.as_ref()), Moved::Gone);
+        assert_eq!(moved(&m, None), Moved::Gone);
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub struct TerminalView {
     origin: Point<Pixels>,
     /// the mouse button held, for drags
     held: Option<u8>,
+    /// the buttons whose press the program was sent, a bit each, so it is sent each one's release
+    pressed: u8,
     /// the wheel's turn not yet a whole notch
     scrolled: f32,
     /// what an input method is composing, shown at the cursor until it is committed, and its selection in UTF-16
@@ -168,6 +170,7 @@ impl TerminalView {
             ime_at: None,
             stirred: false,
             held: None,
+            pressed: 0,
             scrolled: 0.,
         }
     }
@@ -197,6 +200,7 @@ impl TerminalView {
                 self.ended = Some(why);
             }
             Heard::Activity => self.stirred = true,
+            Heard::Renamed(name) => self.name = name,
         }
         cx.notify();
     }
@@ -295,9 +299,12 @@ impl TerminalView {
 
     fn up(&mut self, e: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         if let Some(b) = button_code(e.button)
-            && self.held == Some(b)
+            && self.pressed & (1 << b) != 0
         {
-            self.held = None;
+            self.pressed &= !(1 << b);
+            if self.held == Some(b) {
+                self.held = None;
+            }
             self.mouse(b, &e.modifiers, e.position, false);
         }
     }
@@ -601,6 +608,7 @@ impl Render for TerminalView {
                 cx.listener(|v, e: &MouseDownEvent, w, cx| {
                     w.focus(&v.focus, cx);
                     v.held = Some(0);
+                    v.pressed |= 1;
                     v.mouse(0, &e.modifiers, e.position, true);
                 }),
             )
@@ -610,6 +618,7 @@ impl Render for TerminalView {
                     // the program's, if it asked for the mouse; else the pane's menu, as with Shift
                     if wants_right(v.term.mode(), &e.modifiers) {
                         v.held = Some(2);
+                        v.pressed |= 1 << 2;
                         v.mouse(2, &e.modifiers, e.position, true);
                         cx.stop_propagation();
                     }
@@ -619,6 +628,7 @@ impl Render for TerminalView {
                 MouseButton::Middle,
                 cx.listener(|v, e: &MouseDownEvent, _, _| {
                     v.held = Some(1);
+                    v.pressed |= 1 << 1;
                     v.mouse(1, &e.modifiers, e.position, true);
                 }),
             )

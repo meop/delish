@@ -2,7 +2,7 @@
 //! session by its host, each to be opened, dragged into the layout, renamed or closed.
 
 use delish::layout::{Kind, Node, NodeId};
-use delish::msg::{Msg, Sid};
+use delish::msg::{Key, Msg, Sid, Size};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,6 +19,13 @@ pub const WIDTH: (f32, f32) = (160., 640.);
 /// what the list's edge carries while it is dragged
 #[derive(Clone, Copy)]
 pub struct SideDrag;
+
+/// how a session is closed: through its pane, or by its sid on its host
+#[derive(Clone, Copy)]
+pub enum Closing {
+    Pane(NodeId),
+    Listed(Sid, Key),
+}
 
 /// a line of a layout's outline
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,6 +305,10 @@ impl Workspace {
                 shown,
             } => {
                 let focused = self.focused == Some(id);
+                let label = self
+                    .panes
+                    .get(&id)
+                    .map_or(label, |p| p.read(cx).name.clone());
                 div()
                     .id(SharedString::from(format!("outline-pane-{id}")))
                     .pl(px(12. + 12. * depth as f32))
@@ -372,7 +383,8 @@ impl Workspace {
                         w.rename_session(r.name.clone(), Some(r.host.clone()), window, cx)
                     }))
                     .item(item("Close session", &ws, move |w, window, cx| {
-                        w.close_session(c.name.clone(), c.host.clone(), None, window, cx)
+                        let how = Closing::Listed(c.sid, c.key);
+                        w.close_session(c.name.clone(), c.host.clone(), how, window, cx)
                     }))
             })
     }
@@ -436,12 +448,13 @@ impl Workspace {
         );
     }
 
-    /// a session ended, for every client, once asked: through its pane when there is one
+    /// a session ended, for every client, once asked: through its pane when there is one, else through a stream of
+    /// its own to it by sid, which no other session's name can mistake
     pub fn close_session(
         &mut self,
         name: String,
         host: String,
-        pane: Option<NodeId>,
+        how: Closing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -451,19 +464,42 @@ impl Workspace {
             "Its programs are ended, in every window and terminal that has it.".into(),
             "Close",
             move |cx| {
-                let _ = ws.update(cx, |w, cx| match pane.and_then(|id| w.panes.get(&id)) {
-                    Some(p) => p.update(cx, |p, _| p.close()),
-                    None => w.request(
-                        Msg::Close {
-                            names: vec![name.clone()],
-                        },
-                        cx,
-                    ),
+                let label = name.clone();
+                let _ = ws.update(cx, |w, cx| match how {
+                    Closing::Pane(id) => {
+                        if let Some(p) = w.panes.get(&id) {
+                            p.update(cx, |p, _| p.close())
+                        }
+                    }
+                    Closing::Listed(sid, host) => w.close_listed(sid, host, label, cx),
                 });
             },
             window,
             cx,
         );
+    }
+
+    fn close_listed(&mut self, sid: Sid, host: Key, label: String, cx: &mut Context<Self>) {
+        // as large as a terminal gets: the session is as small as its smallest client, and this one must not shrink it
+        let size = Size {
+            rows: 1000,
+            cols: 1000,
+        };
+        cx.spawn(async move |this, cx| {
+            let target = Target::Sid { sid, host, label };
+            let got = cx
+                .background_executor()
+                .spawn(async move { crate::link::join(target, size) })
+                .await;
+            let _ = this.update(cx, |w, cx| {
+                match got {
+                    Ok(joined) => joined.link.close(),
+                    Err(why) => w.said = Some(why),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn rename_layout(
