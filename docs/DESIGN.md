@@ -212,7 +212,8 @@ dropped so nothing a client names can forge a line.
   Terminal's Ctrl+Alt and a digit for a tab by number (Alt and a digit is a shell's, as Ctrl+Shift+arrows are). Focus
   goes by direction, to the pane whose side faces the focused one and shares most of its span, as both terminals do, not
   round a list. Each is a name in `gui.toml`'s `[keys]`, so one is moved or turned off without a build, and the menu's
-  writes keep that table. Copy is the hub's (OSC 52), so only paste is the window's.
+  writes keep that table. Ctrl+Alt that types a character is AltGr, as Windows reports it, and is the pane's, as Windows
+  Terminal has it. Copy is the hub's (OSC 52), so only paste is the window's, and only into a pane that has the keys.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

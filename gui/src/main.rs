@@ -1320,7 +1320,8 @@ impl Workspace {
                 }
             }
             Action::Paste => {
-                if let Some(pane) = focused.and_then(|f| self.cur()?.panes.get(&f).cloned()) {
+                let pane = focused.and_then(|f| self.cur()?.panes.get(&f).cloned());
+                if let Some(pane) = pane.filter(|p| p.read(cx).focus_handle().is_focused(window)) {
                     pane.update(cx, |p, cx| p.paste_clipboard(cx));
                 }
             }

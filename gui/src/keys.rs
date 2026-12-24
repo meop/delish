@@ -137,6 +137,10 @@ fn unshifted(key: &str) -> &str {
 impl Chord {
     fn matches(&self, k: &Keystroke) -> bool {
         let m = &k.modifiers;
+        // Ctrl+Alt that types a character is AltGr, as Windows and some Linux layouts report it: the text is the pane's
+        if m.control && m.alt && k.key_char.as_deref().is_some_and(|c| !c.is_empty()) {
+            return false;
+        }
         m.control == self.ctrl
             && m.shift == self.shift
             && m.alt == self.alt
@@ -299,6 +303,11 @@ mod tests {
             None,
             "Alt with a digit is a shell's"
         );
+        let altgr = Keystroke {
+            key_char: Some("{".into()),
+            ..ks("7", true, false, true, false)
+        };
+        assert_eq!(k.action(&altgr), None, "AltGr+7 types a brace");
     }
 
     #[test]
