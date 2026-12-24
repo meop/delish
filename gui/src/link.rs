@@ -680,6 +680,10 @@ mod shown {
     }
 }
 
+/// held while `DELISH_SOCKET` is a test's own
+#[cfg(all(test, unix))]
+pub static SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -687,7 +691,7 @@ mod tests {
     use std::sync::MutexGuard;
 
     /// `DELISH_SOCKET` is the process's: one test at a time listens on it
-    static SOCKET: Mutex<()> = Mutex::new(());
+    use super::SOCKET;
 
     struct Fake {
         _one: MutexGuard<'static, ()>,

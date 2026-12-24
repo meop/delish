@@ -107,6 +107,7 @@ impl Workspace {
                     bar = bar.child(
                         div()
                             .id(("tab", tab))
+                            .test_support()
                             .flex()
                             .items_center()
                             .h_full()
@@ -192,6 +193,7 @@ impl Workspace {
         let header = (!in_tab).then(|| {
             div()
                 .id(("header", id))
+                .test_support()
                 .flex()
                 .flex_none()
                 .h(px(BAR))
@@ -213,6 +215,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         div()
             .id(("pane", id))
+            .test_support()
             .relative()
             .size_full()
             .flex()
@@ -277,6 +280,7 @@ impl Workspace {
             bar = bar.child(
                 div()
                     .id(("layout-tab", id as usize))
+                    .test_support()
                     .flex()
                     .items_center()
                     .h_full()

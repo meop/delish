@@ -210,6 +210,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let row = self
             .row(key, 0, Some((folded, false)), p, cx)
+            .test_support()
             .mt_2()
             .text_color(rgb(p.heading))
             .child(div().flex_1().child(key))

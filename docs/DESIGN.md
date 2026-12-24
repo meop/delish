@@ -214,6 +214,8 @@ dropped so nothing a client names can forge a line.
   round a list. Each is a name in `gui.toml`'s `[keys]`, so one is moved or turned off without a build, and the menu's
   writes keep that table. Ctrl+Alt that types a character is AltGr, as Windows reports it, and is the pane's, as Windows
   Terminal has it. Copy is the hub's (OSC 52), so only paste is the window's, and only into a pane that has the keys.
+  Keys reach only what has focus, and a pane in a tab not shown is not drawn, so a view that hides the focused pane
+  gives focus to the pane shown in its place: the shown tab's in the same group, else the first shown.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

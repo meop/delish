@@ -919,13 +919,20 @@ impl Workspace {
             join.push((node, leaf));
         }
         let hidden = o.root().map_or_else(HashSet::new, hidden_leaves);
-        if o.focused.is_none_or(|f| !ids.contains(&f)) {
-            o.focused = o
-                .root()
-                .map(|r| r.leaves().into_iter().map(|(id, _)| id).collect::<Vec<_>>())
-                .unwrap_or_default()
-                .into_iter()
-                .find(|id| !hidden.contains(id));
+        if let Some(r) = o.root() {
+            match o.focused {
+                Some(f) if ids.contains(&f) && !hidden.contains(&f) => {}
+                Some(f) if ids.contains(&f) => o.focused = focus_instead(r, f),
+                _ => {
+                    o.focused = r
+                        .leaves()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .find(|id| !hidden.contains(id))
+                }
+            }
+        } else {
+            o.focused = None;
         }
         let focused = o.focused;
         for (node, leaf) in join {
@@ -1589,6 +1596,49 @@ fn hidden_leaves(root: &Node) -> HashSet<NodeId> {
     out
 }
 
+/// the pane to focus in place of `at`, hidden in a tab not shown: the first shown pane of the tab shown in its
+/// nearest group, else the first shown anywhere
+fn focus_instead(root: &Node, at: NodeId) -> Option<NodeId> {
+    let hidden = hidden_leaves(root);
+    let first = |n: &Node| {
+        n.leaves()
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| !hidden.contains(id))
+    };
+    // the nearest group holding `at` in a tab not shown whose shown tab has a pane shown; Err while `at` is
+    // below and none has
+    fn group(
+        n: &Node,
+        at: NodeId,
+        first: &dyn Fn(&Node) -> Option<NodeId>,
+    ) -> Result<Option<NodeId>, ()> {
+        if n.id == at {
+            return Err(());
+        }
+        for c in n.children() {
+            match group(c, at, first) {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(()) => {
+                    if let Kind::Tabs { active, tabs } = &n.kind
+                        && tabs[*active].id != c.id
+                        && let Some(id) = first(&tabs[*active])
+                    {
+                        return Ok(Some(id));
+                    }
+                    return Err(());
+                }
+            }
+        }
+        Ok(None)
+    }
+    group(root, at, &first)
+        .ok()
+        .flatten()
+        .or_else(|| first(root))
+}
+
 /// what the command line asks for: a layout to open, and sessions to put in it
 #[derive(Default)]
 struct Asked {
@@ -1674,52 +1724,7 @@ fn main() {
                 cx,
                 |window, cx| {
                     look::system(window.appearance(), cx);
-                    cx.new(|cx| {
-                        cx.observe_window_appearance(window, |_, window, cx| {
-                            look::system(window.appearance(), cx)
-                        })
-                        .detach();
-                        cx.observe_window_bounds(window, |w: &mut Workspace, window, cx| {
-                            w.placed(window, cx)
-                        })
-                        .detach();
-                        let mut w = Workspace::new(cx);
-                        match asked(std::env::args().skip(1).collect()) {
-                            Ok(Asked {
-                                layout: Some(want),
-                                targets,
-                            }) => w.open_layout(want, targets, window, cx),
-                            Ok(Asked {
-                                layout: None,
-                                targets,
-                            }) => {
-                                // the layout to open is chosen from the listing
-                                cx.spawn_in(window, async move |this, cx| {
-                                    let got = cx
-                                        .background_executor()
-                                        .spawn(async { link::list() })
-                                        .await;
-                                    let want = match got {
-                                        Ok(g) => default_layout(&g.layouts, &g.names, &g.here),
-                                        Err(_) => Want::New {
-                                            name: None,
-                                            host: None,
-                                            root: None,
-                                        },
-                                    };
-                                    let _ = this.update_in(cx, |w, window, cx| {
-                                        w.open_layout(want, targets, window, cx)
-                                    });
-                                })
-                                .detach();
-                            }
-                            Err(why) => {
-                                log(&format!("the command line: {why}"));
-                                w.said = Some(why);
-                            }
-                        }
-                        w
-                    })
+                    workspace(asked(std::env::args().skip(1).collect()), window, cx)
                 },
             )
             .detach_and_log_err(cx);
@@ -1727,15 +1732,62 @@ fn main() {
         });
 }
 
+/// the window's content: a workspace that opens what the command line asked, or a layout the listing picks
+fn workspace(asked: Result<Asked, String>, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
+    cx.new(|cx| {
+        cx.observe_window_appearance(window, |_, window, cx| {
+            look::system(window.appearance(), cx)
+        })
+        .detach();
+        cx.observe_window_bounds(window, |w: &mut Workspace, window, cx| w.placed(window, cx))
+            .detach();
+        let mut w = Workspace::new(cx);
+        match asked {
+            Ok(Asked {
+                layout: Some(want),
+                targets,
+            }) => w.open_layout(want, targets, window, cx),
+            Ok(Asked {
+                layout: None,
+                targets,
+            }) => {
+                // the layout to open is chosen from the listing
+                cx.spawn_in(window, async move |this, cx| {
+                    let got = cx.background_executor().spawn(async { link::list() }).await;
+                    let want = match got {
+                        Ok(g) => default_layout(&g.layouts, &g.names, &g.here),
+                        Err(_) => Want::New {
+                            name: None,
+                            host: None,
+                            root: None,
+                        },
+                    };
+                    let _ = this
+                        .update_in(cx, |w, window, cx| w.open_layout(want, targets, window, cx));
+                })
+                .detach();
+            }
+            Err(why) => {
+                log(&format!("the command line: {why}"));
+                w.said = Some(why);
+            }
+        }
+        w
+    })
+}
+
+#[cfg(all(test, unix))]
+mod e2e;
+
 #[cfg(test)]
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, TabPick, Target, Want, Zone, asked,
-        default_layout, dragged, filled, focus_toward, hidden_leaves, joined, listed_layouts,
-        moved, outline, placed, placed_sid, put_in, reorder, tab_pick, zone_at,
+        default_layout, dragged, filled, focus_instead, focus_toward, hidden_leaves, joined,
+        listed_layouts, moved, outline, placed, placed_sid, put_in, reorder, tab_pick, zone_at,
     };
     use crate::keys::Dir;
-    use delish::layout::{Edit, Put, Tree, WHOLE};
+    use delish::layout::{Edit, NodeId, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
 
     fn shown(args: &[&str]) -> Vec<String> {
@@ -2247,6 +2299,54 @@ mod tests {
             assert_eq!(placed_sid(&placed(place, None, leaf(5))), Some([5; 16]));
         }
         assert_eq!(placed_sid(&Edit::Remove { node: 1 }), None);
+    }
+
+    #[test]
+    fn a_focused_pane_hidden_by_its_tabs_gives_focus_to_the_tab_shown_there() {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let one = t.leaves()[0].0;
+        t.apply(placed(Place::Across, Some(one), leaf(2))).unwrap();
+        let two = t.leaves()[1].0;
+        t.apply(placed(Place::Tab, Some(two), leaf(3))).unwrap();
+        let three = t.leaves()[2].0;
+        let root = t.root.clone().unwrap();
+        assert_eq!(focus_instead(&root, two), Some(three));
+        let Kind::Split { parts, .. } = &root.kind else {
+            panic!("{root:?}")
+        };
+        t.apply(Edit::Show {
+            tabs: parts[1].id,
+            index: 0,
+        })
+        .unwrap();
+        assert_eq!(focus_instead(t.root.as_ref().unwrap(), three), Some(two));
+
+        let pane = |id: NodeId| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Pane(leaf(id as u8)),
+        };
+        let tabs = |id: NodeId, active: usize, tabs: Vec<Node>| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Tabs { active, tabs },
+        };
+        let inner = tabs(20, 1, vec![pane(3), pane(4)]);
+        let root = Node {
+            name: String::new(),
+            id: 10,
+            kind: Kind::Split {
+                across: true,
+                parts: vec![pane(1), tabs(30, 0, vec![pane(2), inner])],
+                sizes: vec![WHOLE / 2; 2],
+            },
+        };
+        assert_eq!(
+            focus_instead(&root, 3),
+            Some(2),
+            "the inner group is hidden too"
+        );
     }
 
     #[test]

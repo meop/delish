@@ -243,6 +243,22 @@ impl TerminalView {
         }
     }
 
+    /// the screen's rows as text, trailing blanks dropped
+    #[cfg(all(test, unix))]
+    pub fn text(&self) -> String {
+        use alacritty_terminal::index::{Column, Line};
+        let grid = self.term.grid();
+        (0..self.term.screen_lines() as i32)
+            .map(|l| {
+                let row: String = (0..self.term.columns())
+                    .map(|c| grid[Line(l)][Column(c)].c)
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// the clipboard's text typed into the session, as a paste
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         match cx.read_from_clipboard().and_then(|c| c.text()) {

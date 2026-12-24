@@ -85,3 +85,6 @@ and changes in the commit that changes them.
   up). A host given no anchor for another is reached only through the hosts between.
 - A test that reads a pty reads it while the command runs: macOS drops what a pty holds once its last user closes it.
 - CI runs the tests for every release target on its own platform and architecture.
+- The GUI's `e2e.rs` drives a headless window against a `delishd` run in the test process, with a temporary home. Each
+  test holds `link::SOCKET` while it runs, since `DELISH_SOCKET` is one per process, and opens a layout of its own name.
+  An element a test clicks needs `.test_support()`, which does nothing outside tests. Unix only: the shell is `/bin/sh`.
