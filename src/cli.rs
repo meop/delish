@@ -21,7 +21,7 @@ pub const GROUPS: &[(&str, &[Cmd])] = &[
             Cmd {
                 name: "join",
                 aliases: &["j", "jo"],
-                short: "Join a session, opening it when missing",
+                short: "Join a session or open a new one",
                 usage: &[
                     "join [-s] [name][@host]",
                     "join [-s] [name][@host] -- <command...>",
@@ -33,7 +33,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                 flags: &[
                     (
                         "-s, --solo",
-                        "Detach every other client first, so the size is this one's",
+                        "Detach the other clients first",
                     ),
                 ],
             },
@@ -45,13 +45,13 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                 long: "A layout is a GUI's panes and tabs, kept by the host that owns it.",
                 flags: &[(
                     "--json",
-                    "One JSON object per session, or per layout with layouts",
+                    "One JSON object per line",
                 )],
             },
             Cmd {
                 name: "leave",
                 aliases: &["le", "lv"],
-                short: "Have every client leave sessions; they keep running",
+                short: "Leave sessions without ending them",
                 usage: &["leave name..."],
                 long: "",
                 flags: &[],
@@ -59,18 +59,18 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "rename",
                 aliases: &["rn", "ren", "mv"],
-                short: "Rename a session, or a layout",
+                short: "Rename a session or layout",
                 usage: &[
                     "rename name[@host] new-name",
                     "rename --layout name[@host] new-name",
                 ],
-                long: "A name a session on any host has already is refused; a layout's name is unique on its host.",
+                long: "Session names are unique across hosts. Layout names are unique per host.",
                 flags: &[("--layout", "Rename a layout")],
             },
             Cmd {
                 name: "close",
                 aliases: &["c", "kill"],
-                short: "Close sessions for every client",
+                short: "End sessions for every client",
                 usage: &[
                     "close name...",
                     "close --detached [@host...]",
@@ -82,9 +82,9 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                     ("--layout", "Close layouts"),
                     (
                         "--detached",
-                        "Every session with no client, on every host or those given",
+                        "Sessions with no client",
                     ),
-                    ("--all", "Every session, on every host or those given"),
+                    ("--all", "Every session"),
                 ],
             },
         ],
@@ -95,7 +95,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "run",
                 aliases: &["ru"],
-                short: "Run a program on this machine, its argv as given, with no shell",
+                short: "Run a program here without a shell",
                 usage: &["run [--] <command> [args...]"],
                 long: "",
                 flags: &[],
@@ -103,7 +103,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "status",
                 aliases: &["st", "stat"],
-                short: "Say whether delishd is listening, and its version",
+                short: "Show whether delishd runs and its version",
                 usage: &["status"],
                 long: "Exits 0 when delishd is this delish's version, 1 with none and 3 with another.",
                 flags: &[],
@@ -136,7 +136,7 @@ pub const HOST_OPS: &[Cmd] = &[
     Cmd {
         name: "add",
         aliases: &["a", "ad"],
-        short: "Trust a host, or change its line",
+        short: "Trust a host or change its address",
         usage: &["host add <name> <key> [address[:port]]"],
         long: "",
         flags: &[],
@@ -160,7 +160,7 @@ pub const HOST_OPS: &[Cmd] = &[
     Cmd {
         name: "ping",
         aliases: &["pi"],
-        short: "Connect to a host, both keys proved, and say how fast it answers",
+        short: "Time a verified connection to a host",
         usage: &["host ping <host>"],
         long: "",
         flags: &[],
@@ -168,7 +168,7 @@ pub const HOST_OPS: &[Cmd] = &[
     Cmd {
         name: "route",
         aliases: &["ro"],
-        short: "Show the path to a host, and each hop's round trip",
+        short: "Show the path to a host and each hop's time",
         usage: &["host route <host>"],
         long: "",
         flags: &[],
@@ -687,10 +687,7 @@ mod tests {
     #[test]
     fn a_commands_help_is_asked_after_it_or_of_help_and_names_its_aliases() {
         let h = help_of("join --help");
-        assert!(
-            h.starts_with("Join a session, opening it when missing\n"),
-            "{h}"
-        );
+        assert!(h.starts_with("Join a session or open a new one\n"), "{h}");
         assert!(h.contains("\nAliases:\n  join, j, jo\n"), "{h}");
         assert!(
             h.contains("\nUsage:\n  delish join [-s] [name][@host]\n"),

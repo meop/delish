@@ -246,8 +246,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// the layouts open in the window, a tab each, and + for a new one; a layout, section or session dropped on it is
-    /// opened in a tab of its own
+    /// the layouts open in the window, a tab each, dragged to reorder them; a layout, section or session dropped on
+    /// the bar is opened in a tab of its own
     fn layouts_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = look::palette(cx);
         let ws = cx.entity().downgrade();
@@ -266,6 +266,10 @@ impl Workspace {
             let id = o.id;
             let named = o.named();
             let ws = ws.clone();
+            let title = o.title();
+            let carried = named
+                .clone()
+                .map(|(name, host)| Carried::Layout { name, host });
             bar = bar.child(
                 div()
                     .id(("layout-tab", id as usize))
@@ -288,9 +292,31 @@ impl Workspace {
                         d.child(div().text_color(rgb(p.bad)).child("•"))
                     })
                     .on_click(cx.listener(move |w, _, window, cx| w.show_layout(i, window, cx)))
-                    .context_menu(move |menu, _, cx| match named.clone() {
+                    .when_some(carried, |d, c| {
+                        d.on_drag(c, move |_, _, _, cx| cx.new(|_| Carrying(title.clone())))
+                    })
+                    .drag_over::<Carried>(move |s, _, _, _| {
+                        s.border_l_2().border_color(rgb(p.accent))
+                    })
+                    .on_drop(cx.listener(move |w, c: &Carried, window, cx| {
+                        cx.stop_propagation();
+                        w.over_bar = false;
+                        let open = match c {
+                            Carried::Layout { name, host } => w
+                                .open
+                                .iter()
+                                .find(|o| o.named() == Some((name.clone(), host.clone())))
+                                .map(|o| o.id),
+                            _ => None,
+                        };
+                        match open {
+                            Some(oid) => w.move_layout(oid, i, cx),
+                            None => w.open_layout(c.wanted(), Vec::new(), window, cx),
+                        }
+                    }))
+                    .context_menu(move |menu, window, cx| match named.clone() {
                         Some((name, host)) => {
-                            menus::layout_menu(menu, &ws, &name, &host, Some(id), false, cx)
+                            menus::layout_menu(menu, &ws, &name, &host, Some(id), window, cx)
                         }
                         None => {
                             menus::opened(cx);
@@ -301,26 +327,18 @@ impl Workspace {
                     }),
             );
         }
-        bar.child(
-            side::icon_button("new-layout-tab", gpui_kit::component::IconName::Plus, p)
-                .mx_1()
-                .when(!menus::is_open(cx), |d| {
-                    d.tooltip(side::tip("New layout".into()))
-                })
-                .on_click(cx.listener(|w, _, window, cx| w.new_layout(window, cx))),
-        )
-        .child(self.drag_strip("drag-tabs", cx))
-        .on_drag_move(cx.listener(|w, e: &DragMoveEvent<Carried>, _, cx| {
-            let over = e.bounds.contains(&e.event.position);
-            if over != w.over_bar {
-                w.over_bar = over;
-                cx.notify();
-            }
-        }))
-        .on_drop(cx.listener(|w, c: &Carried, window, cx| {
-            w.over_bar = false;
-            w.open_layout(c.wanted(), Vec::new(), window, cx)
-        }))
+        bar.child(self.drag_strip("drag-tabs", cx))
+            .on_drag_move(cx.listener(|w, e: &DragMoveEvent<Carried>, _, cx| {
+                let over = e.bounds.contains(&e.event.position);
+                if over != w.over_bar {
+                    w.over_bar = over;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|w, c: &Carried, window, cx| {
+                w.over_bar = false;
+                w.open_layout(c.wanted(), Vec::new(), window, cx)
+            }))
     }
 
     /// what went wrong, last: a line under the layout, gone when clicked
@@ -403,8 +421,9 @@ impl Workspace {
             }))
     }
 
-    /// the list's buttons, as wide as the list when it is shown
-    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+    /// the side panel's buttons, as wide as the panel when it is shown on the left; on the right, they sit by the
+    /// window's own buttons
+    fn toolbar(&self, right: bool, cx: &mut Context<Self>) -> Div {
         let bar = div()
             .flex()
             .flex_none()
@@ -412,9 +431,9 @@ impl Workspace {
             .items_center()
             .gap_1()
             .px_1()
-            .when(cfg!(target_os = "macos"), |d| d.pl(px(LIGHTS)))
+            .when(cfg!(target_os = "macos") && !right, |d| d.pl(px(LIGHTS)))
             .children(self.list_buttons(cx));
-        if self.sidebar_shown {
+        if self.sidebar_shown && !right {
             bar.w(px(self.sidebar_w + 4.))
                 .border_r_1()
                 .border_color(rgb(look::palette(cx).line))
@@ -470,7 +489,9 @@ impl Render for Workspace {
         if !cx.has_active_drag() {
             self.zone = None;
             self.over_bar = false;
+            self.row_drop = None;
         }
+        let right = look::get(cx).side == look::Side::Right;
         if window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
@@ -488,11 +509,9 @@ impl Render for Workspace {
                 .justify_center()
                 .text_color(rgb(p.dim))
                 .child(match cur {
-                    Some(o) if o.view.is_some() => {
-                        "choose or drag in a session, or + beside a host for a new one"
-                    }
+                    Some(o) if o.view.is_some() => "drag a session here",
                     Some(_) => "joining a layout…",
-                    None => "no layout is open: + above opens a new one, or choose one in the list",
+                    None => "right-click layouts for a new one",
                 })
                 .on_drop(cx.listener(|w, c: &Carried, window, cx| w.drop_in_empty(c, window, cx)))
                 .into_any_element(),
@@ -506,13 +525,18 @@ impl Render for Workspace {
                 .bg(rgb(p.line))
                 .hover(|s| s.bg(rgb(p.accent)))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .on_drag(side::SideDrag, |_, _, _, cx| cx.new(|_| Dragging));
-            div()
-                .flex()
-                .flex_none()
-                .h_full()
-                .child(self.sidebar(window, cx))
-                .child(edge)
+                .on_drag(side::SideDrag, |_, _, _, cx| cx.new(|_| Dragging))
+                .on_double_click(cx.listener(|w, _, _, cx| {
+                    w.sidebar_w = look::WIDTH;
+                    look::keep(|st| st.width = None);
+                    cx.notify();
+                }));
+            let panel = div().flex().flex_none().h_full();
+            if right {
+                panel.child(edge).child(self.sidebar(window, cx))
+            } else {
+                panel.child(self.sidebar(window, cx)).child(edge)
+            }
         });
         let layout = div()
             .flex()
@@ -530,8 +554,12 @@ impl Render for Workspace {
             .bg(rgb(p.panel))
             .border_b_1()
             .border_color(rgb(p.line))
-            .child(self.toolbar(cx))
-            .child(self.layouts_bar(cx))
+            .when(!right, |d| d.child(self.toolbar(false, cx)))
+            .child(
+                self.layouts_bar(cx)
+                    .when(cfg!(target_os = "macos") && right, |d| d.pl(px(LIGHTS))),
+            )
+            .when(right, |d| d.child(self.toolbar(true, cx)))
             .children(window_controls());
         div()
             .id("workspace")
@@ -548,13 +576,27 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .on_drag_move(cx.listener(|w, e: &DragMoveEvent<side::SideDrag>, _, cx| {
-                let x = f32::from(e.event.position.x - e.bounds.origin.x);
-                w.sidebar_w = x.clamp(side::WIDTH.0, side::WIDTH.1);
-                cx.notify();
+            .on_drag_move(
+                cx.listener(move |w, e: &DragMoveEvent<side::SideDrag>, _, cx| {
+                    let (b, x) = (e.bounds, e.event.position.x);
+                    let width = if right {
+                        b.origin.x + b.size.width - x
+                    } else {
+                        x - b.origin.x
+                    };
+                    w.sidebar_w = f32::from(width).clamp(side::WIDTH.0, side::WIDTH.1);
+                    cx.notify();
+                }),
+            )
+            .on_drop(cx.listener(|w, _: &side::SideDrag, _, _| {
+                let width = w.sidebar_w;
+                look::keep(|st| st.width = Some(width))
             }))
-            .on_drop(cx.listener(|w, _: &side::SideDrag, _, _| look::keep_width(w.sidebar_w)))
             .child(top)
-            .child(div().flex().flex_1().min_h_0().children(side).child(layout))
+            .child(if right {
+                div().flex().flex_1().min_h_0().child(layout).children(side)
+            } else {
+                div().flex().flex_1().min_h_0().children(side).child(layout)
+            })
     }
 }

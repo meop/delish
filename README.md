@@ -31,7 +31,7 @@ restarted. A release that changes only the client leaves `delishd` as it was, an
 stays the same across such releases. `delish --version` prints the client's.
 
 A client and its server speak a numbered protocol, and the server says its own and its version first: a pair that do not
-match stops at once and says which side to update, rather than misreading each other. This version is protocol 11.
+match stops at once and says which side to update, rather than misreading each other. This version is protocol 12.
 
 ## Commands
 
@@ -39,24 +39,24 @@ match stops at once and says which side to update, rather than misreading each o
 delish join [name][@host]                # a name is joined wherever it is, else opened there (or here);
                                          #   @host alone opens a new one there; none, here
        -- <command...>                   #   a new session running it, by the login shell; a name in use refused
-       -s, --solo                        #   detach every other client first, so the size is this one's
+       -s, --solo                        #   detach the other clients first
 delish <host> [command...]               # `join @host -- [command...]`, as ssh reads
 delish list [sessions|layouts] [@host...] [--json]
                                          # every session (name, host, command, cwd, age, clients, layouts)
                                          #   and every layout (host, apps joined, tab groups, panes, sessions)
-delish leave name...                     # every client leaves it; it keeps running
+delish leave name...                     # leave it without ending it
 delish rename name[@host] new-name       # a new name, refused when a session on any host has it
 delish rename --layout name[@host] new   # a layout's, unique on its host
 delish close name...                     # end it for everyone: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
-delish close --layout name[@host]...     # a layout gone; its sessions keep running
+delish close --layout name[@host]...     # a layout gone, its sessions kept
 
-delish run [--] <cmd> [args...]          # this machine, argv as given, no shell
+delish run [--] <cmd> [args...]          # here without a shell
 delish status | --version
 delish host [list | add | remove | key]  # the hosts this one trusts: see Keys and hosts
-delish host ping <host>                  # connect, both keys proved, and say how fast it answers
-delish host route <host>                 # the path to a host, and each hop's round trip
+delish host ping <host>                  # time a verified connection to a host
+delish host route <host>                 # the path to a host and each hop's time
 ```
 
 `delish --help` lists the commands; `delish <command> --help` (or `delish help <command>`, and `delish host <op>
@@ -111,19 +111,19 @@ by who is attached to them right then, and `--detached` never closes a session o
 session's name, host and size (`ramen on stone · 120x40`), and it lists every session in the graph but those on pipes,
 with this client's marked `*`.
 
-| key                    | what it does                                                                 |
-| ---------------------- | ---------------------------------------------------------------------------- |
-| up, down, `k`, `j`     | choose a session                                                             |
-| Enter                  | join it: this client shows it, the one it was on left running                |
-| `n`                    | join a new login shell on the chosen session's host                          |
-| `l`                    | leave: this client ends, its session keeps running                           |
-| `s`                    | solo: detach every other client from this session, so the size is this one's |
-| `r`                    | rename the chosen session: type the name, Enter; Esc lets it go              |
-| `c` `c`                | close the chosen session for every client                                    |
-| `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears        |
-| `[` `]`                | the prompt before the view's top, or after it, brought to the top            |
-| `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it                  |
-| Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                                   |
+| key                    | what it does                                                          |
+| ---------------------- | --------------------------------------------------------------------- |
+| up, down, `k`, `j`     | choose a session                                                      |
+| Enter                  | join it: this client shows it, the one it was on left running         |
+| `n`                    | join a new login shell on the chosen session's host                   |
+| `l`                    | leave: this client ends, its session keeps running                    |
+| `s`                    | solo: detach the other clients from this session                      |
+| `r`                    | rename the chosen session: type the name, Enter; Esc lets it go       |
+| `c` `c`                | close the chosen session for every client                             |
+| `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears |
+| `[` `]`                | the prompt before the view's top, or after it, brought to the top     |
+| `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it           |
+| Esc, `q`, `` Ctrl+` `` | close the pane (Esc clears a filter first)                            |
 
 The pane asks for the sessions again every 2 s while it is open, and its keys wrap onto more lines when they do not fit
 on one. A new name is refused when a session on any host has it already, as a new session's name is. Keys are drawn in
@@ -209,7 +209,7 @@ delish host key                                 # this machine's public key, to 
 delish host add <name> <key> [address[:port]]   # trust that machine; again, with the same name or key, to change the line
 delish host remove <name or key>
 delish host list                                # what `hosts` holds, one a line; `host` alone too
-delish host ping <host>                         # connect, both keys proved, and say how fast it answers
+delish host ping <host>                         # time a verified connection to a host
 ```
 
 `host ping` is a request to this machine's `delishd`, and prints `<name> answered in <n> ms`; the others read and write
@@ -568,52 +568,64 @@ cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [--
 With no `--layout` the window opens this machine's layout that no window has, the one left last, else a new one. Each
 session named is put in it beside the others; a command after `--` is for the last session named, opened running it.
 
-The window draws its own title bar: the top row holds the list's button, which hides it and shows it again, then `☰`,
-then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights there).
-Drag the row's empty room to move the window; click it twice to maximize. `☰` has New layout, Font (this machine's
-monospaced families), Font size (in points, as other terminals count them), Theme (Tokyo Night, Day, Moon and Storm) and
-About.
+The window draws its own title bar: the top row holds the side panel's button, which hides it and shows it again, then
+`☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
+there). With the panel on the right, its two buttons go to the right, the other way round. Drag the row's empty room to
+move the window; click it twice to maximize. `☰` has Font (this machine's monospaced families), Font size (in points, as
+other terminals count them), Theme (Tokyo Night, Moon and Storm, then Day), Appearance (System, Light or Dark), Side
+panel (Left or Right) and About.
 
 The settings are `~/.delish/gui`, a setting a line, which `☰` writes and which may be written by anything else, as a
-dotfile: the window takes an edit to it within two seconds. A line it does not know is let go.
+dotfile: the window takes an edit to it within two seconds. A line it does not know is let go. `dark` and `light` are
+the themes drawn in each appearance; with `appearance system` the window follows the system's. Choosing a theme sets its
+appearance's, and switches to it unless the window follows the system.
 
 ```text
-theme Tokyo Night Moon
+appearance system
+dark Tokyo Night Moon
+light Tokyo Night Day
 font Hack Nerd Font Mono
 size 10
+side left
 ```
 
-The list's width as last dragged is kept apart, in `~/.delish/gui-state`. On Linux the window writes its icon and a
-desktop entry (`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves them
-be), so a Wayland desktop shows it with its icon.
+The window keeps its place, its size, whether it is maximized and the side panel's width as last dragged apart, in
+`~/.delish/gui-state`, and opens there again (centered, when that place is on no display now). Double-click the side
+panel's edge to give it its first width again. On Linux the window writes its icon and a desktop entry (`delish-gui`)
+under `~/.local/share` when they differ (a build run from its `target` folder leaves them be), so a Wayland desktop
+shows it with its icon.
 
-On the left is the list, two trees alike, each row folding what it holds. `layouts` has every layout on every host: one
-open in the window as it is laid out, its panes side by side, stacked or in tabs, and any other by its sessions.
-`sessions` has every host with its sessions, a dot on those in the layout shown, each session's command cut to its row
-and whole when the pointer rests on it.
+The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
+the window as it is laid out, its groups of tabs or panes (an arrow says which way the panes go) top to bottom as they
+are left to right, and any other by its sessions. `sessions` has every host with its sessions, a dot on those in the
+layout shown, each session's command cut to its row and whole when the pointer rests on it. A session or pane is named
+`name@host` everywhere.
 
 Click a layout to open it in a tab, or show it when it is open; a pane in a tree to show it; a session to show its pane,
-or to join it in a tab when the layout shown has none; `+` beside the tabs for a new layout. Drag onto a pane a session,
-a pane by its title or tab, or a group from a tree or its tab: near a side it goes beside the pane there, in the middle
-in a tab with it, and a group's other sessions follow in tabs after its first. Drag a tab onto another tab of its group
-to put it there. Drag a layout, a group or a session onto the tabs across the top to open it there, a group or session
-as a new layout of its own. Within the layout shown a pane or group dragged is moved; from elsewhere its sessions are
-joined, and stay where they were.
+or to join it in a tab when the layout shown has none. Drag onto a pane a session, a pane by its title or tab, or a
+group from a tree or its tab: near a side it goes beside the pane there, in the middle in a tab with it, and a group's
+other sessions follow in tabs after its first. Drag onto a row of the shown layout's tree and it goes before or after
+that row's node, as the top or bottom half of the row is under the pointer. Drag a tab onto another tab of its group, or
+a layout's tab onto another, to put it there. Drag a layout, a group or a session onto the empty room of the top row to
+open it there, a group or session as a new layout of its own. Within the layout shown a pane or group dragged is moved,
+its panes as they were; from elsewhere its sessions are joined, and stay where they were.
 
-Right-click for what can be done there, in delish's words: a session is renamed, left (its pane goes, the session runs
-on) or closed (its programs end everywhere, so it is asked first); a layout is renamed, left (the window's tab goes) or
-closed (it is gone from every window, its sessions running on). A pane's menu has New tab, New pane down and New pane
-right (a login shell on its host), Size (Even, for the splits holding it, and a height or width of 1/2, 2/3 or 3/4 of
-its split's room), Rename, Leave and Close. A group's has Even, Rename when a tab shows its name, Leave and Close; a
-layout's has Even, Rename, Leave and Close; a session's in the list has Join in tab, Join in pane down and Join in pane
-right; a host's opens a shell there.A right click in a program that asked for the mouse is the program's, unless Shift
-is held. Drag the line between panes to share their room, and the list's edge to widen it. A tab with a dot has had
-output since it was last shown. A layout whose host is out of reach keeps its last view, cannot be changed, and is
-joined again when the host is back. A pane whose stream is lost, as when a host drops off the network for a while, says
-so and picks its session up again where it was. What went wrong last shows on a line under the layout until it is
-clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME (Japanese,
-Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it needs Wayland
-or X11 and Vulkan.
+Right-click for what can be done there, in delish's words, the same menu in the tree as on the layout: a session is
+renamed, left (its pane goes, the session runs on) or closed (its programs end everywhere, so it is asked first); a
+layout is renamed, left (the window's tab goes) or closed (it is gone from every window, its sessions running on, asked
+first). `layouts` has New layout; `sessions` and a host have New tab, New pane down and New pane right, a login shell
+there. A pane's menu has New tab, New pane down and New pane right on its host, Size (Auto, sharing the splits holding
+it evenly, and a height or width of 1/2, 2/3 or 3/4 of its split's room; each greyed when it is so already), Arrange
+(its group made Tabs, Panes right or Panes down), Rename, Leave and Close. A group's has Arrange, Size (Auto), Rename
+when a tab shows its name, Leave and Close; a layout's has Size (Auto), Rename, Leave and Close; a session's in the list
+has Join in tab, Join in pane down and Join in pane right. A right click in a program that asked for the mouse is the
+program's, unless Shift is held. Drag the line between panes to share their room, and the side panel's edge to widen it.
+A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view, cannot
+be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the network
+for a while, says so and picks its session up again where it was. What went wrong last shows on a line under the layout
+until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME
+(Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it
+needs Wayland or X11 and Vulkan.
 
 | Keys (Cmd on macOS) | Do                                               |
 | ------------------- | ------------------------------------------------ |

@@ -16,7 +16,7 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
+use delish::layout::{Edit, Kind, Leaf, Node, NodeId, Put, WHOLE};
 use delish::msg::{Key, LayoutEntry, Sid, Size};
 use gpui_kit::*;
 
@@ -153,23 +153,6 @@ fn zone_at(x: f32, y: f32) -> Zone {
         .map_or(Zone::Middle, |(_, z)| z)
 }
 
-/// the edit that puts a dropped pane in a zone of the pane `at`
-fn dropped(zone: Zone, at: NodeId, leaf: Leaf) -> Edit {
-    let split = |across, after| Edit::Split {
-        at: Some(at),
-        across,
-        after,
-        leaf: leaf.clone(),
-    };
-    match zone {
-        Zone::Left => split(true, false),
-        Zone::Right => split(true, true),
-        Zone::Top => split(false, false),
-        Zone::Bottom => split(false, true),
-        Zone::Middle => Edit::Tab { at: Some(at), leaf },
-    }
-}
-
 /// a session joined for a pane whose edit is not yet in a view
 struct Adopted {
     sid: Sid,
@@ -220,8 +203,6 @@ struct Open {
     focused: Option<NodeId>,
     /// a split's shares as a drag left them, until the owner's view has them
     dragged: HashMap<NodeId, Vec<u16>>,
-    /// panes and sections being moved: each is taken out of its place once a view has its session in one more pane
-    moving: Vec<Moving>,
     /// sessions to put in tabs beside a pane once a view has it
     following: Vec<Following>,
 }
@@ -238,7 +219,6 @@ impl Open {
             adopt: Vec::new(),
             focused: None,
             dragged: HashMap::new(),
-            moving: Vec::new(),
             following: Vec::new(),
         }
     }
@@ -308,55 +288,6 @@ impl Open {
     }
 }
 
-/// a pane or section dragged to a new place, waiting for the owner to put it there
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Moving {
-    from: NodeId,
-    /// each session it holds, and the panes the session has once it is in its new place too
-    wants: Vec<(Sid, usize)>,
-}
-
-impl Moving {
-    /// what `from` holds, each session wanted in one more pane than `root` has it in for each of its panes there
-    fn of(from: NodeId, held: &Node, root: Option<&Node>) -> Moving {
-        let count = |sid: Sid, n: &Node| n.leaves().iter().filter(|(_, l)| l.sid == sid).count();
-        let mut wants: Vec<(Sid, usize)> = Vec::new();
-        for (_, l) in held.leaves() {
-            if !wants.iter().any(|(s, _)| *s == l.sid) {
-                let now = root.map_or(0, |r| count(l.sid, r));
-                wants.push((l.sid, now + count(l.sid, held)));
-            }
-        }
-        Moving { from, wants }
-    }
-}
-
-/// what a view means for a pane being moved: taken out of where it was, still waited for, or let be as the place it
-/// was taken from is gone
-#[derive(Debug, PartialEq, Eq)]
-enum Moved {
-    TakeOut(NodeId),
-    Wait,
-    Gone,
-}
-
-fn moved(m: &Moving, root: Option<&Node>) -> Moved {
-    let Some(root) = root else {
-        return Moved::Gone;
-    };
-    if root.find(m.from).is_none() {
-        return Moved::Gone;
-    }
-    let leaves = root.leaves();
-    let placed =
-        |&(sid, want): &(Sid, usize)| leaves.iter().filter(|(_, l)| l.sid == sid).count() >= want;
-    if m.wants.iter().all(placed) {
-        Moved::TakeOut(m.from)
-    } else {
-        Moved::Wait
-    }
-}
-
 /// the rest of a dropped section's sessions, waiting for its first to be in a view
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Following {
@@ -392,33 +323,58 @@ fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
     )
 }
 
-/// the edits that move a group's tab `from` to where its tab `to` is, each with the pane it leaves once a view has the
-/// new one: a pane goes in a new tab after the tab it lands after, and to go first, the tabs before it go after it.
-/// None when a tab to be moved is not a pane, or nothing moves
-fn reordered(
-    tabs: &[(NodeId, Option<Leaf>)],
-    from: usize,
-    to: usize,
-) -> Option<Vec<(Edit, NodeId)>> {
-    if from == to || from >= tabs.len() || to >= tabs.len() {
-        return None;
+/// where a node moved onto a pane's zone goes beside it
+fn put_in(zone: Zone) -> Put {
+    match zone {
+        Zone::Left => Put::Split {
+            across: true,
+            after: false,
+        },
+        Zone::Right => Put::Split {
+            across: true,
+            after: true,
+        },
+        Zone::Top => Put::Split {
+            across: false,
+            after: false,
+        },
+        Zone::Bottom => Put::Split {
+            across: false,
+            after: true,
+        },
+        Zone::Middle => Put::Tab { after: true },
     }
-    let moved = |i: usize, at: NodeId| {
-        let (node, leaf) = &tabs[i];
-        Some((
-            Edit::Tab {
-                at: Some(at),
-                leaf: leaf.clone()?,
-            },
-            *node,
-        ))
-    };
-    if from < to {
-        Some(vec![moved(from, tabs[to].0)?])
-    } else if to > 0 {
-        Some(vec![moved(from, tabs[to - 1].0)?])
-    } else {
-        (0..from).rev().map(|i| moved(i, tabs[from].0)).collect()
+}
+
+/// the edit that puts a session in a new pane where `put` says beside `at`. A tab goes after the tab before `at`
+/// when it is to go before it, as a tab is only ever opened after another; before the first, it goes after it
+fn joined(root: &Node, at: NodeId, put: Put, leaf: Leaf) -> Edit {
+    match put {
+        Put::Split { across, after } => Edit::Split {
+            at: Some(at),
+            across,
+            after,
+            leaf,
+        },
+        Put::Tab { after } => {
+            let before = side::parent_of(root, at)
+                .filter(|g| matches!(g.kind, Kind::Tabs { .. }))
+                .and_then(|g| {
+                    let kids = g.children();
+                    let i = kids.iter().position(|c| c.id == at)?;
+                    i.checked_sub(1).map(|i| kids[i].id)
+                });
+            let at = if after { at } else { before.unwrap_or(at) };
+            Edit::Tab { at: Some(at), leaf }
+        }
+    }
+}
+
+/// an item moved from one place in a row to where another is
+fn reorder<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from < v.len() && to < v.len() && from != to {
+        let x = v.remove(from);
+        v.insert(to, x);
     }
 }
 
@@ -440,6 +396,10 @@ struct Workspace {
     sidebar_shown: bool,
     /// the pane and zone a drag is over
     zone: Option<(NodeId, Zone)>,
+    /// the row of the tree a drag is over
+    row_drop: Option<side::RowDrop>,
+    /// the window's moves and resizes so far: one is kept once no other follows it for a moment
+    placed: u64,
     /// whether a drag is over the layouts' bar
     over_bar: bool,
     /// the window's own, for its keys while no pane has focus
@@ -469,14 +429,46 @@ impl Workspace {
             next: 0,
             said: None,
             unlisted: None,
-            sidebar_w: look::kept_width(),
+            sidebar_w: look::kept().width.unwrap_or(look::WIDTH),
             moving_window: false,
             sidebar_shown: true,
             zone: None,
+            row_drop: None,
+            placed: 0,
             over_bar: false,
             focus_handle: cx.focus_handle(),
             folded: HashMap::new(),
         }
+    }
+
+    /// the window moved or resized: its place kept once it rests, unless it is full screen
+    fn placed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.placed += 1;
+        let n = self.placed;
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |w, _| {
+                if w.placed == n {
+                    look::keep(|st| {
+                        st.window = Some([
+                            bounds.origin.x.into(),
+                            bounds.origin.y.into(),
+                            bounds.size.width.into(),
+                            bounds.size.height.into(),
+                        ]);
+                        st.maximized = maximized;
+                    })
+                }
+            });
+        })
+        .detach();
     }
 
     fn cur(&self) -> Option<&Open> {
@@ -703,7 +695,6 @@ impl Workspace {
                         a.pane
                             .update(cx, |p, _| if a.made { p.close() } else { p.leave() });
                     }
-                    o.moving.retain(|m| m.wants.iter().all(|(s, _)| *s != sid));
                     o.following.retain(|f| f.sid != sid);
                 }
                 self.said = Some(why);
@@ -825,15 +816,6 @@ impl Workspace {
                 None => {}
             }
         }
-        for m in std::mem::take(&mut o.moving) {
-            match moved(&m, view.root.as_ref()) {
-                Moved::TakeOut(node) => {
-                    let _ = o.edit(Edit::Remove { node });
-                }
-                Moved::Wait => o.moving.push(m),
-                Moved::Gone => {}
-            }
-        }
         o.view = Some(view);
         o.dragged.clear();
         let ids: HashSet<NodeId> = leaves.iter().map(|(id, _)| *id).collect();
@@ -933,14 +915,14 @@ impl Workspace {
         match self.cur().map(|o| o.edit(e)) {
             Some(Ok(())) => {}
             Some(Err(why)) => self.said = Some(why),
-            None => self.said = Some("no layout is open: + above opens one".into()),
+            None => self.said = Some("no layout is open".into()),
         }
     }
 
     /// a session joined, then put in a pane beside the focused one; the pane is this one once the owner's view has it
     fn add(&mut self, target: Target, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         let Some(o) = self.cur() else {
-            self.said = Some("no layout is open: + above opens one".into());
+            self.said = Some("no layout is open".into());
             cx.notify();
             return;
         };
@@ -994,20 +976,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// a section's sessions put in, the first by `first` and the rest in tabs after it once it is in a view; moved,
-    /// when `from` is its place in this layout
-    fn put_section(&mut self, node: &Node, from: Option<NodeId>, first: impl FnOnce(Leaf) -> Edit) {
+    /// another layout's section's sessions put in, the first by `first` and the rest in tabs after it once it is in a
+    /// view
+    fn put_section(&mut self, node: &Node, first: impl FnOnce(Leaf) -> Edit) {
         let leaves: Vec<Leaf> = node.leaves().into_iter().map(|(_, l)| l.clone()).collect();
         let Some((head, rest)) = leaves.split_first() else {
             return;
         };
         let Some(o) = self.cur_mut() else { return };
         let panes = o.on(head.sid);
-        // taken from its place only once every session in it has its new pane
-        if let Some(from) = from {
-            let m = Moving::of(from, node, o.root());
-            o.moving.push(m);
-        }
         if !rest.is_empty() {
             o.following.push(Following {
                 sid: head.sid,
@@ -1018,34 +995,67 @@ impl Workspace {
         self.edit(first(head.clone()));
     }
 
-    /// what a drag carried, dropped on the pane `at`, in the zone the drag was last over; a pane moved leaves where it
-    /// was once it is in its new place
+    /// a node of the layout shown moved beside `at`, its panes kept as they are; never into itself
+    fn move_to(&mut self, node: NodeId, at: NodeId, put: Put, cx: &mut Context<Self>) {
+        let inside = self
+            .shown_root()
+            .and_then(|r| r.find(node).map(|n| n.find(at).is_some()))
+            .unwrap_or(true);
+        if !inside {
+            self.edit(Edit::Move { node, at, put });
+        }
+        cx.notify();
+    }
+
+    /// what a drag carried put where `put` says beside `at`: moved when it is the shown layout's, else joined
+    fn put_at(
+        &mut self,
+        at: NodeId,
+        put: Put,
+        c: &Carried,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.shown_root() else {
+            return;
+        };
+        match c.clone() {
+            Carried::Session(leaf) => self.edit(joined(&root, at, put, leaf)),
+            Carried::Pane { node, .. }
+            | Carried::Section {
+                from: Some(node), ..
+            } => return self.move_to(node, at, put, cx),
+            Carried::Section { node, from: None } => {
+                self.put_section(&node, |leaf| joined(&root, at, put, leaf))
+            }
+            Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
+        }
+        cx.notify();
+    }
+
+    /// what a drag carried, dropped on the pane `at`, in the zone the drag was last over
     fn drop_on(&mut self, at: NodeId, c: &Carried, window: &mut Window, cx: &mut Context<Self>) {
         let zone = match self.zone.take() {
             Some((id, z)) if id == at => z,
             _ => Zone::Middle,
         };
-        match c.clone() {
-            Carried::Session(leaf) => self.edit(dropped(zone, at, leaf)),
-            Carried::Pane { node, .. } if node == at => {}
-            Carried::Pane { node, leaf } => {
-                if let Some(o) = self.cur_mut()
-                    && let Some(held) = o.root().and_then(|r| r.find(node))
-                {
-                    let m = Moving::of(node, held, o.root());
-                    o.moving.push(m);
-                }
-                self.edit(dropped(zone, at, leaf));
-            }
-            Carried::Section { node, from } => {
-                // never into itself; another layout's ids are of another tree
-                if from.is_none() || node.find(at).is_none() {
-                    self.put_section(&node, from, |leaf| dropped(zone, at, leaf));
-                }
-            }
-            Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
-        }
-        cx.notify();
+        self.put_at(at, put_in(zone), c, window, cx)
+    }
+
+    /// what a drag carried, dropped on a row of the shown layout's tree, before or after its node
+    fn drop_on_row(
+        &mut self,
+        at: NodeId,
+        after: bool,
+        c: &Carried,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.shown_root() else {
+            return;
+        };
+        let (at, put) = side::row_place(&root, at, after);
+        self.put_at(at, put, c, window, cx)
     }
 
     /// what a drag carried, dropped on the tab `to` of a group: a tab of the group takes its place, anything else goes
@@ -1059,17 +1069,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Carried::Pane { node, .. } = c
-            && let Some(from) = self
-                .shown_root()
-                .and_then(|r| r.find(group).cloned())
-                .and_then(|g| g.children().iter().position(|t| t.id == *node))
-            && self.reorder(group, from, to, cx)
-        {
+        let node = match c {
+            Carried::Pane { node, .. } => Some(*node),
+            Carried::Section { from, .. } => *from,
+            _ => None,
+        };
+        let from = node.and_then(|node| {
+            let g = self.shown_root()?.find(group)?.clone();
+            g.children().iter().position(|t| t.id == node)
+        });
+        if let (Some(node), Some(from)) = (node, from) {
+            if from != to {
+                let put = Put::Tab { after: from < to };
+                self.move_to(node, tab, put, cx);
+            }
             return;
         }
         self.zone = None;
         self.drop_on(tab, c, window, cx)
+    }
+
+    /// an open layout's tab moved to where the tab `to` is, the layout shown staying shown
+    fn move_layout(&mut self, oid: u64, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.open.iter().position(|o| o.id == oid) else {
+            return;
+        };
+        let shown = self.cur().map(|o| o.id);
+        reorder(&mut self.open, from, to);
+        self.shown = shown
+            .and_then(|id| self.open.iter().position(|o| o.id == id))
+            .unwrap_or(0);
+        cx.notify();
     }
 
     /// what a drag carried, dropped on a layout with no panes
@@ -1079,7 +1109,7 @@ impl Workspace {
                 self.edit(placed(Place::Tab, None, leaf))
             }
             Carried::Section { node, .. } => {
-                self.put_section(&node, None, |leaf| placed(Place::Tab, None, leaf))
+                self.put_section(&node, |leaf| placed(Place::Tab, None, leaf))
             }
             Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
         }
@@ -1134,44 +1164,6 @@ impl Workspace {
             }
         }
         cx.notify();
-    }
-
-    /// the tab `from` of a group moved to where its tab `to` is; false when the group cannot be reordered so
-    fn reorder(&mut self, group: NodeId, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
-        let Some(o) = self.cur_mut() else {
-            return false;
-        };
-        let Some(Kind::Tabs { tabs, .. }) = o.root().and_then(|r| r.find(group)).map(|n| &n.kind)
-        else {
-            return false;
-        };
-        let leaves: Vec<(NodeId, Option<Leaf>)> = tabs
-            .iter()
-            .map(|t| match &t.kind {
-                Kind::Pane(l) => (t.id, Some(l.clone())),
-                _ => (t.id, None),
-            })
-            .collect();
-        let Some(moves) = reordered(&leaves, from, to) else {
-            return false;
-        };
-        for (_, node) in &moves {
-            if let Some(held) = o.root().and_then(|r| r.find(*node)) {
-                let m = Moving::of(*node, held, o.root());
-                o.moving.push(m);
-            }
-        }
-        for (e, _) in moves {
-            self.edit(e);
-        }
-        if to == 0 && from > 0 {
-            self.edit(Edit::Show {
-                tabs: group,
-                index: from as u32,
-            });
-        }
-        cx.notify();
-        true
     }
 
     /// the part holding a pane given a share of its split across or down
@@ -1501,10 +1493,19 @@ fn main() {
                 cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
                 cx.set_menus(menus::menus());
             }
-            let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
+            let kept = look::kept();
+            let bounds = kept
+                .window
+                .map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))))
+                .filter(|b| cx.displays().iter().any(|d| d.bounds().intersects(b)))
+                .unwrap_or_else(|| Bounds::centered(None, size(px(1200.), px(760.)), cx));
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(if kept.maximized {
+                        WindowBounds::Maximized(bounds)
+                    } else {
+                        WindowBounds::Windowed(bounds)
+                    }),
                     // the top row is the title bar: it moves the window and holds its buttons
                     titlebar: Some(TitlebarOptions {
                         title: Some("delish".into()),
@@ -1519,7 +1520,16 @@ fn main() {
                 },
                 cx,
                 |window, cx| {
+                    look::system(window.appearance(), cx);
                     cx.new(|cx| {
+                        cx.observe_window_appearance(window, |_, window, cx| {
+                            look::system(window.appearance(), cx)
+                        })
+                        .detach();
+                        cx.observe_window_bounds(window, |w: &mut Workspace, window, cx| {
+                            w.placed(window, cx)
+                        })
+                        .detach();
                         let mut w = Workspace::new(cx);
                         match asked(std::env::args().skip(1).collect()) {
                             Ok(Asked {
@@ -1568,10 +1578,10 @@ fn main() {
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, Zone, asked,
-        default_layout, dragged, dropped, focus_step, hidden_leaves, listed_layouts, placed,
-        placed_sid, reordered, shortcut, tab_step, zone_at,
+        default_layout, dragged, focus_step, hidden_leaves, joined, listed_layouts, placed,
+        placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
     };
-    use delish::layout::{Edit, Tree, WHOLE};
+    use delish::layout::{Edit, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
     use gpui_kit::{Keystroke, Modifiers};
 
@@ -1736,54 +1746,6 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_pane_leaves_its_place_only_once_its_new_one_is_in_a_view() {
-        use super::{Moved, Moving, moved};
-        let mut t = Tree::default();
-        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
-        t.apply(placed(Place::Across, None, leaf(2))).unwrap();
-        let (s1, s2) = (t.leaves()[0].0, t.leaves()[1].0);
-        let m = Moving::of(
-            s1,
-            t.root.as_ref().unwrap().find(s1).unwrap(),
-            t.root.as_ref(),
-        );
-        assert_eq!(m.wants, [([1; 16], 2)]);
-        assert_eq!(
-            moved(&m, t.root.as_ref()),
-            Moved::Wait,
-            "refused, or not yet"
-        );
-        t.apply(dropped(Zone::Middle, s2, leaf(1))).unwrap();
-        assert_eq!(moved(&m, t.root.as_ref()), Moved::TakeOut(s1));
-        t.apply(Edit::Remove { node: s1 }).unwrap();
-        assert_eq!(moved(&m, t.root.as_ref()), Moved::Gone);
-        assert_eq!(moved(&m, None), Moved::Gone);
-    }
-
-    #[test]
-    fn a_moved_group_leaves_its_place_only_once_every_session_in_it_is_placed_again() {
-        use super::{Moved, Moving, moved};
-        let mut t = Tree::default();
-        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
-        let s1 = t.leaves()[0].0;
-        t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
-        let group = t.root.as_ref().unwrap().id;
-        t.apply(placed(Place::Across, Some(group), leaf(3)))
-            .unwrap();
-        let s3 = t.leaves()[2].0;
-        let root = t.root.clone().unwrap();
-        let m = Moving::of(group, root.find(group).unwrap(), Some(&root));
-        t.apply(dropped(Zone::Middle, s3, leaf(1))).unwrap();
-        assert_eq!(
-            moved(&m, t.root.as_ref()),
-            Moved::Wait,
-            "s2 not yet, or refused"
-        );
-        t.apply(dropped(Zone::Middle, s3, leaf(2))).unwrap();
-        assert_eq!(moved(&m, t.root.as_ref()), Moved::TakeOut(group));
-    }
-
-    #[test]
     fn a_sections_other_sessions_follow_its_first_in_tabs_after_its_new_pane_in_order() {
         use super::{Following, followed};
         let mut t = Tree::default();
@@ -1864,42 +1826,114 @@ mod tests {
         }
     }
 
-    /// the tabs s1 to s4 dragged from one place to another, in the order they end in
-    fn reorder(from: usize, to: usize) -> Vec<String> {
+    /// the edit a session dropped on a zone of the pane `at` makes; a zone never puts a tab before
+    fn dropped(zone: Zone, at: delish::layout::NodeId, l: Leaf) -> Edit {
+        let root = Node {
+            id: at,
+            name: String::new(),
+            kind: Kind::Pane(leaf(0)),
+        };
+        joined(&root, at, put_in(zone), l)
+    }
+
+    /// the tabs s1 to s4 dragged from one place onto another, in the order they end in
+    fn dragged_tab(from: usize, to: usize) -> Vec<String> {
         let mut t = Tree::default();
         t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
         for n in 2..=4 {
             let last = t.leaves().last().unwrap().0;
             t.apply(placed(Place::Tab, Some(last), leaf(n))).unwrap();
         }
-        let tabs: Vec<_> = t
-            .leaves()
-            .into_iter()
-            .map(|(id, l)| (id, Some(l.clone())))
-            .collect();
-        let moves = reordered(&tabs, from, to).unwrap();
-        for (e, _) in &moves {
-            t.apply(e.clone()).unwrap();
-        }
-        for (_, node) in moves {
-            t.apply(Edit::Remove { node }).unwrap();
-        }
+        let ids: Vec<_> = t.leaves().iter().map(|(id, _)| *id).collect();
+        let put = Put::Tab { after: from < to };
+        t.apply(Edit::Move {
+            node: ids[from],
+            at: ids[to],
+            put,
+        })
+        .unwrap();
         t.leaves().iter().map(|(_, l)| l.label.clone()).collect()
     }
 
     #[test]
     fn a_tab_dragged_onto_another_takes_its_place() {
-        assert_eq!(reorder(0, 2), ["s2", "s3", "s1", "s4"]);
-        assert_eq!(reorder(3, 1), ["s1", "s4", "s2", "s3"]);
-        assert_eq!(reorder(2, 0), ["s3", "s1", "s2", "s4"]);
-        assert_eq!(reorder(3, 0), ["s4", "s1", "s2", "s3"]);
-        assert_eq!(reorder(1, 0), ["s2", "s1", "s3", "s4"]);
-        let tabs = [(1, None), (2, Some(leaf(2)))];
-        assert!(
-            reordered(&tabs, 1, 0).is_none(),
-            "a group's tab is not moved so"
+        assert_eq!(dragged_tab(0, 2), ["s2", "s3", "s1", "s4"]);
+        assert_eq!(dragged_tab(3, 1), ["s1", "s4", "s2", "s3"]);
+        assert_eq!(dragged_tab(2, 0), ["s3", "s1", "s2", "s4"]);
+        assert_eq!(dragged_tab(3, 0), ["s4", "s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn a_layouts_tab_dragged_onto_another_takes_its_place() {
+        let mut v = vec![1, 2, 3, 4];
+        reorder(&mut v, 0, 2);
+        assert_eq!(v, [2, 3, 1, 4]);
+        reorder(&mut v, 3, 0);
+        assert_eq!(v, [4, 2, 3, 1]);
+        reorder(&mut v, 1, 9);
+        assert_eq!(v, [4, 2, 3, 1], "past the end, nothing");
+    }
+
+    #[test]
+    fn a_node_moved_onto_a_panes_side_goes_beside_it_that_way_and_in_its_middle_in_a_tab() {
+        assert_eq!(
+            put_in(Zone::Left),
+            Put::Split {
+                across: true,
+                after: false
+            }
         );
-        assert!(reordered(&tabs, 1, 1).is_none());
+        assert_eq!(
+            put_in(Zone::Bottom),
+            Put::Split {
+                across: false,
+                after: true
+            }
+        );
+        assert_eq!(put_in(Zone::Middle), Put::Tab { after: true });
+    }
+
+    #[test]
+    fn a_session_joined_before_a_tab_goes_after_the_one_before_it() {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
+        let s2 = t.leaves()[1].0;
+        let root = t.root.clone().unwrap();
+        let e = joined(&root, s2, Put::Tab { after: false }, leaf(3));
+        assert_eq!(
+            e,
+            Edit::Tab {
+                at: Some(s1),
+                leaf: leaf(3)
+            }
+        );
+        t.apply(e).unwrap();
+        let order: Vec<_> = t.leaves().iter().map(|(_, l)| l.label.clone()).collect();
+        assert_eq!(order, ["s1", "s3", "s2"]);
+        let root = t.root.clone().unwrap();
+        let first = joined(&root, s1, Put::Tab { after: false }, leaf(4));
+        assert_eq!(
+            first,
+            Edit::Tab {
+                at: Some(s1),
+                leaf: leaf(4)
+            },
+            "none before the first"
+        );
+        let split = Put::Split {
+            across: false,
+            after: true,
+        };
+        assert!(matches!(
+            joined(&root, s1, split, leaf(4)),
+            Edit::Split {
+                across: false,
+                after: true,
+                ..
+            }
+        ));
     }
 
     #[test]

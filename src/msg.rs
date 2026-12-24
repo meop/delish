@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::{Edit, Lid, Node};
 
-pub const PROTOCOL: u32 = 11;
+pub const PROTOCOL: u32 = 12;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// what delishd is built from, by build.rs: two releases with the same one have the same delishd
 pub const DAEMON: &str = env!("DELISH_DAEMON");
@@ -32,7 +32,7 @@ pub fn daemon(version: &str) -> &str {
 }
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/11";
+pub const ALPN: &[u8] = b"delish/12";
 
 const MAX_MESSAGE: u32 = 16 << 20;
 

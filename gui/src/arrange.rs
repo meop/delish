@@ -1,4 +1,5 @@
-//! Sizes chosen rather than dragged: splits even again, or a pane given a share of the room across or down.
+//! Sizes chosen rather than dragged: splits shared evenly again (Auto), or a pane given a share of the room across or
+//! down.
 
 use delish::layout::{Edit, Kind, Node, NodeId, WHOLE, fit};
 
@@ -72,6 +73,14 @@ pub fn can_share(root: &Node, pane: NodeId, across: bool) -> bool {
     holder(root, pane, across).is_some()
 }
 
+/// whether the part holding a pane has `share` of its split across (or down) already, as near as rounding leaves it
+pub fn has_share(root: &Node, pane: NodeId, across: bool, share: u16) -> bool {
+    holder(root, pane, across).is_some_and(|(split, i)| match &split.kind {
+        Kind::Split { sizes, .. } => sizes[i].abs_diff(share) <= 2,
+        _ => false,
+    })
+}
+
 /// the edit giving the part that holds `pane` `share` of its split across (or down), the other parts sharing what is
 /// left as they did before
 pub fn share(root: &Node, pane: NodeId, across: bool, share: u16) -> Option<Edit> {
@@ -108,7 +117,7 @@ pub fn share(root: &Node, pane: NodeId, across: bool, share: u16) -> Option<Edit
 
 #[cfg(test)]
 mod tests {
-    use super::{can_share, even, even_around, share};
+    use super::{can_share, even, even_around, has_share, share};
     use crate::{Place, placed};
     use delish::layout::{Edit, Kind, Leaf, Tree, WHOLE};
 
@@ -206,5 +215,20 @@ mod tests {
             t.apply(e).unwrap();
         }
         assert!(even_around(t.root.as_ref().unwrap(), ids[1]).is_empty());
+    }
+
+    #[test]
+    fn a_share_a_pane_has_already_is_known_as_near_as_rounding_leaves_it() {
+        let mut t = tree();
+        let ids: Vec<_> = t.leaves().iter().map(|(id, _)| *id).collect();
+        let root = t.root.clone().unwrap();
+        let third = WHOLE * 2 / 3;
+        assert!(!has_share(&root, ids[0], true, third));
+        t.apply(share(&root, ids[0], true, third).unwrap()).unwrap();
+        let root = t.root.clone().unwrap();
+        assert!(has_share(&root, ids[0], true, third));
+        assert!(!has_share(&root, ids[0], true, WHOLE / 2));
+        assert!(!has_share(&root, ids[0], false, WHOLE / 2), "no split down");
+        assert!(has_share(&root, ids[2], false, WHOLE / 2), "even down");
     }
 }

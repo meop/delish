@@ -1,5 +1,6 @@
-//! How the window looks: a theme for it and its terminals, and the terminals' font and size. They are settings, in
-//! `~/.delish/gui`, which the menu writes and anything else may: the window takes an edit to the file as it comes.
+//! How the window looks: a theme for it and its terminals, light, dark or as the system is, the terminals' font and
+//! size, and the side panel's side. They are settings, in `~/.delish/gui`, which the menu writes and anything else
+//! may: the window takes an edit to the file as it comes.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -142,14 +143,51 @@ const FONTS: &[&str] = &[
     "Consolas",
 ];
 
+/// which theme is drawn: the light one, the dark one, or whichever the system is in
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [(Appearance, &str); 3] = [
+        (Appearance::System, "System"),
+        (Appearance::Light, "Light"),
+        (Appearance::Dark, "Dark"),
+    ];
+
+    fn word(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+}
+
+/// which side of the window the side panel is on
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
 /// the look as chosen, the settings in `~/.delish/gui`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
-    pub theme: usize,
+    pub appearance: Appearance,
+    /// the themes drawn in dark and in light, each an index in `THEMES`
+    pub dark: usize,
+    pub light: usize,
     /// the family chosen, which may not be on this machine
     pub font: Option<String>,
     /// in points
     pub size: u32,
+    pub side: Side,
     /// the family drawn: the chosen one if this machine has it, else the first of `FONTS` it has
     pub family: SharedString,
 }
@@ -159,9 +197,12 @@ impl Global for Look {}
 impl Default for Look {
     fn default() -> Self {
         Look {
-            theme: 0,
+            appearance: Appearance::System,
+            dark: 0,
+            light: 1,
             font: None,
             size: if cfg!(target_os = "macos") { 14 } else { 10 },
+            side: Side::Left,
             family: "monospace".into(),
         }
     }
@@ -175,9 +216,45 @@ impl Look {
 
     /// the same settings, whatever family each machine draws them in
     fn same(&self, other: &Look) -> bool {
-        (self.theme, &self.font, self.size) == (other.theme, &other.font, other.size)
+        Look {
+            family: other.family.clone(),
+            ..self.clone()
+        } == *other
+    }
+
+    /// the theme drawn, the system being dark or not
+    pub fn theme(&self, system_dark: bool) -> usize {
+        match self.appearance {
+            Appearance::Dark => self.dark,
+            Appearance::Light => self.light,
+            Appearance::System if system_dark => self.dark,
+            Appearance::System => self.light,
+        }
+    }
+
+    /// a theme chosen: drawn in its own appearance, or the system's when it follows the system
+    pub fn choose(&mut self, theme: usize) {
+        let dark = THEMES[theme].dark;
+        if dark {
+            self.dark = theme;
+        } else {
+            self.light = theme;
+        }
+        if self.appearance != Appearance::System {
+            self.appearance = if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+        }
     }
 }
+
+/// whether the system draws its windows dark
+#[derive(Clone, Copy, Default)]
+pub struct SystemDark(pub bool);
+
+impl Global for SystemDark {}
 
 /// the monospaced families on this machine, found once the window is up
 #[derive(Default)]
@@ -185,14 +262,28 @@ pub struct Fonts(pub Vec<String>);
 
 impl Global for Fonts {}
 
+fn theme_named(name: &str) -> Option<usize> {
+    THEMES.iter().position(|t| t.name == name)
+}
+
 /// `key value` lines; a line that is not one, or a value out of bounds, is let go
 pub fn parse(text: &str) -> Look {
     let mut l = Look::default();
     for (k, v) in lines(text) {
         match k {
-            "theme" => {
-                if let Some(i) = THEMES.iter().position(|t| t.name == v) {
-                    l.theme = i;
+            "appearance" => {
+                if let Some((a, _)) = Appearance::ALL.iter().find(|(a, _)| a.word() == v) {
+                    l.appearance = *a;
+                }
+            }
+            "dark" => {
+                if let Some(i) = theme_named(v).filter(|&i| THEMES[i].dark) {
+                    l.dark = i;
+                }
+            }
+            "light" => {
+                if let Some(i) = theme_named(v).filter(|&i| !THEMES[i].dark) {
+                    l.light = i;
                 }
             }
             "font" if !v.is_empty() => l.font = Some(v.to_string()),
@@ -203,6 +294,11 @@ pub fn parse(text: &str) -> Look {
                     l.size = s;
                 }
             }
+            "side" => match v {
+                "left" => l.side = Side::Left,
+                "right" => l.side = Side::Right,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -216,20 +312,80 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 pub fn shown(l: &Look) -> String {
-    let mut out = format!("theme {}\n", THEMES[l.theme].name);
+    let mut out = format!(
+        "appearance {}\ndark {}\nlight {}\n",
+        l.appearance.word(),
+        THEMES[l.dark].name,
+        THEMES[l.light].name
+    );
     if let Some(f) = &l.font {
         out.push_str(&format!("font {f}\n"));
     }
     out.push_str(&format!("size {}\n", l.size));
+    if l.side == Side::Right {
+        out.push_str("side right\n");
+    }
     out
 }
 
-/// the list's width as last dragged, kept apart from the settings so a drag never rewrites them
-pub fn width(text: &str) -> Option<f32> {
-    lines(text)
-        .find(|(k, _)| *k == "width")
-        .and_then(|(_, v)| v.parse::<f32>().ok())
-        .filter(|w| (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(w))
+/// what the window keeps of itself between runs, in `~/.delish/gui-state`, apart from the settings so that moving
+/// the window never rewrites them
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// the side panel's width as last dragged
+    pub width: Option<f32>,
+    /// the window's place and size when it is not maximized: x, y, width, height
+    pub window: Option<[f32; 4]>,
+    pub maximized: bool,
+}
+
+/// the side panel's width when none is kept
+pub const WIDTH: f32 = 320.;
+
+pub fn parse_state(text: &str) -> State {
+    let mut st = State::default();
+    for (k, v) in lines(text) {
+        match k {
+            "width" => {
+                st.width = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|w| (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(w))
+            }
+            "window" => {
+                let n: Vec<f32> = v.split(' ').filter_map(|n| n.parse().ok()).collect();
+                if let [x, y, w, h] = n[..]
+                    && w >= 200.
+                    && h >= 150.
+                {
+                    st.window = Some([x, y, w, h]);
+                }
+            }
+            "maximized" => st.maximized = v == "yes",
+            _ => {}
+        }
+    }
+    st
+}
+
+pub fn shown_state(st: &State) -> String {
+    let mut out = String::new();
+    if let Some(w) = st.width {
+        out.push_str(&format!("width {}\n", w.round()));
+    }
+    if let Some([x, y, w, h]) = st.window {
+        out.push_str(&format!(
+            "window {} {} {} {}\n",
+            x.round(),
+            y.round(),
+            w.round(),
+            h.round()
+        ));
+    }
+    if st.maximized {
+        out.push_str("maximized yes\n");
+    }
+    out
 }
 
 fn path() -> PathBuf {
@@ -240,19 +396,25 @@ fn state_path() -> PathBuf {
     delish::sock::dir().join("gui-state")
 }
 
-/// the list's width kept, or the first one
-pub fn kept_width() -> f32 {
+/// what the window kept of itself last
+pub fn kept() -> State {
     std::fs::read_to_string(state_path())
-        .ok()
-        .and_then(|t| width(&t))
-        .unwrap_or(320.)
+        .map(|t| parse_state(&t))
+        .unwrap_or_default()
 }
 
-pub fn keep_width(w: f32) {
+/// what the window keeps of itself changed, and written when it differs
+pub fn keep(f: impl FnOnce(&mut State)) {
+    let was = kept();
+    let mut st = was.clone();
+    f(&mut st);
+    if st == was {
+        return;
+    }
     let kept = std::fs::create_dir_all(delish::sock::dir())
-        .and_then(|_| std::fs::write(state_path(), format!("width {}\n", w.round())));
+        .and_then(|_| std::fs::write(state_path(), shown_state(&st)));
     if let Err(e) = kept {
-        log(&format!("the list's width is not kept: {e}"));
+        log(&format!("the window's place is not kept: {e}"));
     }
 }
 
@@ -312,8 +474,27 @@ pub fn get(cx: &App) -> &Look {
     cx.global::<Look>()
 }
 
+fn drawn(cx: &App) -> usize {
+    let dark = cx.try_global::<SystemDark>().is_some_and(|d| d.0);
+    get(cx).theme(dark)
+}
+
 pub fn palette(cx: &App) -> &'static Palette {
-    &THEMES[get(cx).theme]
+    &THEMES[drawn(cx)]
+}
+
+/// the system's appearance, as a window has it; one following it is themed again when it changes
+pub fn system(a: WindowAppearance, cx: &mut App) {
+    let dark = matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    if cx.try_global::<SystemDark>().is_some_and(|d| d.0 == dark) {
+        return;
+    }
+    let was = drawn(cx);
+    cx.set_global(SystemDark(dark));
+    if drawn(cx) != was {
+        themed(cx);
+        cx.refresh_windows();
+    }
 }
 
 /// a setting changed, kept, and every window drawn again with it
@@ -337,9 +518,9 @@ fn apply(cx: &mut App, mut l: Look) {
         return;
     }
     l.family = family(l.font.as_deref(), &cx.text_system().all_font_names());
-    let retheme = l.theme != get(cx).theme;
+    let was = drawn(cx);
     cx.set_global(l);
-    if retheme {
+    if drawn(cx) != was {
         themed(cx);
     }
     cx.refresh_windows();
@@ -408,31 +589,71 @@ fn monospaced(ts: &TextSystem) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, THEMES, family, parse, shown, width};
+    use super::{
+        Appearance, Look, Side, State, THEMES, family, parse, parse_state, shown, shown_state,
+    };
 
     #[test]
     fn the_settings_kept_are_read_back_and_what_is_out_of_bounds_let_go() {
         let l = Look {
-            theme: 2,
+            appearance: Appearance::Dark,
+            dark: 2,
+            light: 1,
             font: Some("Hack Nerd Font Mono".into()),
             size: 16,
+            side: Side::Right,
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
-        let odd = parse("theme Paisley\nsize 99\nfont \nnonsense\nwidth 300\n");
+        let odd =
+            parse("appearance dim\ndark Paisley\nsize 99\nfont \nnonsense\nwidth 300\nside up\n");
         assert_eq!(odd, Look::default());
+        let crossed = parse("dark Tokyo Night Day\nlight Tokyo Night Moon\n");
         assert_eq!(
-            parse("theme Tomorrow Night\n").theme,
-            0,
-            "a theme gone is the first"
+            (crossed.dark, crossed.light),
+            (0, 1),
+            "a light theme is never the dark one"
         );
     }
 
     #[test]
-    fn the_lists_width_is_kept_apart_and_only_within_bounds() {
-        assert_eq!(width("width 300\n"), Some(300.));
-        assert_eq!(width("width 5\n"), None);
-        assert_eq!(width("theme Tokyo Night\n"), None);
+    fn the_theme_drawn_is_the_appearances_or_the_systems() {
+        let mut l = Look {
+            dark: 3,
+            light: 1,
+            ..Look::default()
+        };
+        assert_eq!(l.theme(true), 3);
+        assert_eq!(l.theme(false), 1, "the system is light");
+        l.appearance = Appearance::Light;
+        assert_eq!(l.theme(true), 1);
+        l.appearance = Appearance::Dark;
+        assert_eq!(l.theme(false), 3);
+    }
+
+    #[test]
+    fn a_theme_chosen_takes_its_appearances_place_and_switches_to_it_unless_following_the_system() {
+        let mut l = Look::default();
+        l.choose(2);
+        assert_eq!((l.dark, l.appearance), (2, Appearance::System));
+        l.appearance = Appearance::Dark;
+        l.choose(1);
+        assert_eq!((l.light, l.dark, l.appearance), (1, 2, Appearance::Light));
+    }
+
+    #[test]
+    fn the_windows_state_is_kept_apart_and_only_within_bounds() {
+        let st = State {
+            width: Some(300.),
+            window: Some([-40., 20., 1200., 760.]),
+            maximized: true,
+        };
+        assert_eq!(parse_state(&shown_state(&st)), st);
+        assert_eq!(parse_state("width 5\nwindow 1 2 3 4\n"), State::default());
+        assert_eq!(
+            parse_state("theme Tokyo Night\nwindow 1 2\n"),
+            State::default()
+        );
     }
 
     #[test]
@@ -457,6 +678,8 @@ mod tests {
                 "Tokyo Night Storm"
             ]
         );
+        let l = Look::default();
+        assert!(THEMES[l.dark].dark && !THEMES[l.light].dark);
     }
 
     #[test]

@@ -59,9 +59,9 @@ One format everywhere: each message a u32 LE length and a postcard `Msg`, on the
 socket; on a QUIC stream the opener writes its request first, because a stream reaches the other end with its first
 bytes, and `Hello` comes back after.
 
-`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/11`), so `delishd`s on different
+`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/12`), so `delishd`s on different
 protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11
-brought the layout store, attaching a session by its sid, and hidden panes.
+brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits `Move` and `Reshape`.
 
 ## The graph
 
@@ -157,44 +157,62 @@ dropped so nothing a client names can forge a line.
   must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys
   are sent as a kitty keyboard terminal sends them, for the hub to fit to each program. On macOS keys with Cmd are the
   app's.
-- **The list is two trees alike:** `layouts`, each open layout as its tree and each other one by its sids (the listing
-  has no tree, and joining one to see it would count it as open in a window), then `sessions` by host. A group's row
-  says how it holds its parts (side by side, stacked, tabs) and its name only when it is a tab, the one place its name
-  shows; groups are named after the pane they began from, so the name elsewhere only repeated a row below. Renames are
-  `delishd`'s `Rename` and `LayoutRename` (a split's or group's, the edit `Rename`), a layout's close its `LayoutClose`.
-  A session is closed through a stream to it by sid, its pane's or one joined for the close at the largest size (the
-  session is as small as its smallest client), never by `Close`'s name, which finds this machine's session of that name
-  first.
+- **The side panel is two trees alike:** `layouts`, each open layout as its tree and each other one by its sids (the
+  listing has no tree, and joining one to see it would count it as open in a window), then `sessions` by host. A group's
+  row says `tabs` or `panes`, an arrow for the way panes go ("stacked" reads as windows in depth to a GUI user, and
+  "side by side" was long), and its name only when it is a tab, the one place its name shows; groups are named after the
+  pane they began from, so the name elsewhere only repeated a row below. Sessions and panes are `name@host` there as on
+  the tabs: a session's name is unique across hosts, but the host is what tells a reader where it runs. A row's right
+  click is the same menu as on the layout; on a layout not shown it shows that layout first, as the menus act on the
+  layout shown. Renames are `delishd`'s `Rename` and `LayoutRename` (a split's or group's, the edit `Rename`), a
+  layout's close its `LayoutClose`. A session is closed through a stream to it by sid, its pane's or one joined for the
+  close at the largest size (the session is as small as its smallest client), never by `Close`'s name, which finds this
+  machine's session of that name first.
 - **Words are delish's:** a pane, tab, group or layout is left (`Leave`), its sessions running on; a session is closed
-  (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which.
-- **Drops are edits:** a session or pane dropped on a pane is a `Split` beside it on the side it was dropped near, or a
-  `Tab` in the middle. The tree has no move and no edit adding a subtree: a pane moved is added at its new place, and
-  taken from its old one only once a view has its session in one more pane, so a refused add leaves it where it was. A
-  group dropped puts its first session as a pane would go, and once a view has that pane (the newest on the session, as
-  node ids only grow) the others in tabs after it, last first so they keep their order; from the layout shown, the group
-  is then left where it was. A group dropped on the layouts' tabs is a new layout holding it (`LayoutNew` with a root),
-  as it is; a layout dropped there is opened. A tab dropped on another of its group takes its place: it is added after
-  that tab (or the one before it, when it came from the right), and to go first, the tabs before it are moved after it
-  instead, as `Tab` cannot put a pane first. A `Move` edit would say it in one, at the cost of a protocol.
-- **Sizes chosen** (`arrange.rs`): Even is a `Sizes` edit for each split not already even, under what was right-clicked:
+  (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which. Help and
+  dialog lines are short and the same in the CLI, the pane and the GUI: one clause where one does.
+- **Drops are edits:** a session dropped on a pane is a `Split` beside it on the side it was dropped near, or a `Tab` in
+  the middle. A pane or group of the layout shown dropped anywhere in it is one `Move` (protocol 12), its node ids and
+  so its panes kept, never into itself. It was an add at the new place and a removal of the old once a view had it, by
+  sid: a session in two panes made the count ambiguous and left doubles behind, and a group took a join per pane. A
+  group from another layout puts its first session as a pane would go, and once a view has that pane (the newest on the
+  session, as node ids only grow) the others in tabs after it, last first so they keep their order. A drop on a row of
+  the tree goes before or after that row's node, the way its group goes (a part of a split, or a tab); on the root's
+  row, first or last in it, so the tree top to bottom is the tabs left to right. A session joined before a tab goes
+  after the tab before it, as `Tab` only opens after; before the first tab it goes after it. A tab dropped on another of
+  its group takes its place. A group dropped on the top row's empty room is a new layout holding it (`LayoutNew` with a
+  root), as it is; a layout dropped there is opened, and a layout's tab dropped on another moves there, an order of the
+  window's own.
+- **Arrange** is `Reshape`: a group made tabs, or panes across or down, its parts kept, and its shares kept from a split
+  to a split; a pane's menu arranges the group it is in.
+- **Sizes chosen** (`arrange.rs`): Auto is a `Sizes` edit for each split not already even, under what was right-clicked:
   a layout, a group, or for a pane the splits its height and width change. A pane's height or width is a share (1/2,
-  2/3, 3/4) of its nearest split down or across, the other parts sharing the rest as they did.
-- **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` holds what has no place to right-click (a
-  new layout, the look, About), and a right click holds the rest. macOS keeps its own bar, with Quit. Keys stay the
-  window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws tooltips above everything):
-  a menu's builder marks it open until it is dismissed.
+  2/3, 3/4) of its nearest split down or across, the other parts sharing the rest as they did. Each is greyed when the
+  tree's shares say it is so already (within rounding), or when there is no such split: the shares are the owner's
+  numbers, not pixels measured.
+- **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` holds what has no place to right-click
+  (the look, the side panel's side, About), and a right click holds the rest: a new layout on the `layouts` heading, new
+  shells on `sessions` and on a host. There is no `+`: a second way to the same thing. Only a close asks first; a leave
+  loses nothing, so it does not. A dialog says what happens in one short sentence. macOS keeps its own bar, with Quit.
+  Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws tooltips
+  above everything): a menu's builder marks it open until it is dismissed.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
-  top row is the list's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
+  top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its
-  traffic lights over the row's start.
-- **The look** (`look.rs`): a theme colors the window, gpui-component's theme and the terminal's sixteen colors alike; a
-  font is one of this machine's families whose `i` and `M` are as wide, found off the main thread once the window is up,
-  as gpui panics on a family it cannot find. A size is in points, as other terminals take it (96 pixels to the inch but
-  on macOS), so one dotfile sizes every terminal alike. The settings are `key value` lines in `~/.delish/gui`, as
-  delish's other files are lines, a dotfile wut-config may own: the window reads it again when its time changes, polled
-  every 2 s (no watcher crate), and a write of its own reads back as what it has. What the window remembers rather than
-  is told, the list's width, is `~/.delish/gui-state`, so a drag never rewrites the dotfile. A family missing on this
-  machine falls back to the first known.
+  traffic lights over the row's start. With the panel on the right its buttons sit before the window's, reversed, the
+  toggle nearer the panel.
+- **The look** (`look.rs`): a theme colors the window, gpui-component's theme and the terminal's sixteen colors alike. A
+  dark theme and a light one are chosen, and `appearance` draws one of them or follows the system's (gpui's window
+  appearance, watched), as browsers and editors do; choosing a theme sets its appearance's, and switches to it unless
+  following the system. A font is one of this machine's families whose `i` and `M` are as wide, found off the main
+  thread once the window is up, as gpui panics on a family it cannot find. A size is in points, as other terminals take
+  it (96 pixels to the inch but on macOS), so one dotfile sizes every terminal alike. The settings are `key value` lines
+  in `~/.delish/gui`, as delish's other files are lines, a dotfile wut-config may own: the window reads it again when
+  its time changes, polled every 2 s (no watcher crate), and a write of its own reads back as what it has. What the
+  window remembers rather than is told, its place, size and maximized state and the side panel's width, is
+  `~/.delish/gui-state`, so a drag never rewrites the dotfile; the place is kept once the window rests half a second,
+  and a place on no display now is let go for the center. A double click on the panel's edge forgets its width. A family
+  missing on this machine falls back to the first known.
 - **The icon** (`gui/assets`, drawn as `icon.svg`): resource 1 of the Windows program, which gpui loads for its windows;
   X11's window icon; on Linux written with a desktop entry to `~/.local/share` for Wayland, which finds a window's icon
   only by its app id. A program run bare on macOS has none: that needs an app bundle.
@@ -227,7 +245,7 @@ dropped so nothing a client names can forge a line.
 ## Layouts
 
 A layout is the GUI's panes and tabs: a tree of splits (across or down, each part a share of 1000), tab groups and
-panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in protocol 11.
+panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in protocol 11; `Move` and `Reshape` in 12.
 
 - **Owned, not synced.** A layout lives on one host's `delishd`, its owner, chosen as a session's host is, and apps join
   it from anywhere (`LayoutJoin`, passed on to the owner as a session's attach is). The owner applies each app's

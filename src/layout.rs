@@ -134,6 +134,27 @@ pub enum Edit {
     Show { tabs: NodeId, index: u32 },
     /// every pane on the session out: it ended
     Ended { sid: Sid },
+    /// a node, and what is in it, moved beside `at`, its ids kept; never into itself
+    Move { node: NodeId, at: NodeId, put: Put },
+    /// a group made a split across or down, or tabs, its parts kept
+    Reshape { node: NodeId, shape: Shape },
+}
+
+/// where a moved node goes beside the node it is put at
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Put {
+    /// a part before or after it, splitting it across or down
+    Split { across: bool, after: bool },
+    /// a tab before or after it; in it, first or last, when it is a tab group not in tabs itself
+    Tab { after: bool },
+}
+
+/// what a group is made by `Reshape`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    Across,
+    Down,
+    Tabs,
 }
 
 /// a layout's tree, as its owner keeps it
@@ -212,7 +233,7 @@ impl Tree {
     pub fn apply(&mut self, edit: Edit) -> Result<(), String> {
         let full = self.root.as_ref().map_or(0, Node::count) + 2 > MAX_NODES;
         match edit {
-            Edit::Split { .. } | Edit::Tab { .. } if full => {
+            Edit::Split { .. } | Edit::Tab { .. } | Edit::Move { .. } if full => {
                 Err(format!("a layout holds at most {MAX_NODES} nodes"))
             }
             Edit::Split {
@@ -253,7 +274,66 @@ impl Tree {
                 }
                 Ok(())
             }
+            Edit::Move { node, at, put } => self.move_node(node, at, put),
+            Edit::Reshape { node, shape } => self.reshape(node, shape),
         }
+    }
+
+    fn move_node(&mut self, node: NodeId, at: NodeId, put: Put) -> Result<(), String> {
+        let held = self.find(node).ok_or_else(|| gone(node))?.clone();
+        if self.find(at).is_none() {
+            return Err(gone(at));
+        }
+        if held.find(at).is_some() {
+            return Err("a node cannot go inside itself".into());
+        }
+        let before = self.collapsed.len();
+        self.remove(node)?;
+        // the group it left may have become `at`'s part, or `at` itself its one part
+        let at = self.collapsed[before..].iter().fold(
+            at,
+            |at, (group, only)| if *group == at { *only } else { at },
+        );
+        match put {
+            Put::Split { across, after } => self.split_with(at, across, after, held),
+            Put::Tab { after } => {
+                let in_tabs = matches!(
+                    self.parent_mut(at).map(|p| &p.kind),
+                    Some(Kind::Tabs { .. })
+                );
+                if in_tabs {
+                    self.tab_beside(at, after, held)
+                } else {
+                    self.tab_with(at, after, held)
+                }
+            }
+        }
+    }
+
+    fn reshape(&mut self, id: NodeId, shape: Shape) -> Result<(), String> {
+        let n = self.node_mut(id).ok_or_else(|| gone(id))?;
+        let kids = match &mut n.kind {
+            Kind::Pane(_) => return Err("a pane is no group".into()),
+            Kind::Split { across, .. } if shape != Shape::Tabs => {
+                *across = shape == Shape::Across;
+                return Ok(());
+            }
+            Kind::Tabs { .. } if shape == Shape::Tabs => return Ok(()),
+            Kind::Split { parts, .. } => std::mem::take(parts),
+            Kind::Tabs { tabs, .. } => std::mem::take(tabs),
+        };
+        n.kind = match shape {
+            Shape::Tabs => Kind::Tabs {
+                active: 0,
+                tabs: kids,
+            },
+            _ => Kind::Split {
+                across: shape == Shape::Across,
+                sizes: fit(&[], kids.len()),
+                parts: kids,
+            },
+        };
+        Ok(())
     }
 
     fn pane(&mut self, leaf: Leaf) -> Node {
@@ -277,6 +357,16 @@ impl Tree {
             return Ok(());
         };
         let at = at.unwrap_or(root.id);
+        self.split_with(at, across, after, pane)
+    }
+
+    fn split_with(
+        &mut self,
+        at: NodeId,
+        across: bool,
+        after: bool,
+        pane: Node,
+    ) -> Result<(), String> {
         // beside a part of a split the same way: one more part, sharing the part's room
         if let Some(Node {
             kind:
@@ -326,24 +416,44 @@ impl Tree {
             return Ok(());
         };
         let at = at.unwrap_or(root.id);
+        let is_tabs = matches!(self.find(at).map(|n| &n.kind), Some(Kind::Tabs { .. }));
+        let in_tabs = matches!(
+            self.parent_mut(at).map(|p| &p.kind),
+            Some(Kind::Tabs { .. })
+        );
+        if in_tabs && !is_tabs {
+            self.tab_beside(at, true, pane)
+        } else {
+            self.tab_with(at, true, pane)
+        }
+    }
+
+    /// a tab before or after `at`, which is a tab, shown
+    fn tab_beside(&mut self, at: NodeId, after: bool, node: Node) -> Result<(), String> {
+        let Some(Node {
+            kind: Kind::Tabs { active, tabs },
+            ..
+        }) = self.parent_mut(at)
+        else {
+            return Err(gone(at));
+        };
+        let i = tabs.iter().position(|t| t.id == at).expect("a child") + after as usize;
+        let name = unique(tabs, &node.name);
+        tabs.insert(i, Node { name, ..node });
+        *active = i;
+        Ok(())
+    }
+
+    /// a tab in `at` when it is a tab group, first or last, else `at` and it made tabs; shown
+    fn tab_with(&mut self, at: NodeId, after: bool, node: Node) -> Result<(), String> {
         if let Some(Node {
             kind: Kind::Tabs { active, tabs },
             ..
         }) = self.node_mut(at)
         {
-            let name = unique(tabs, &pane.name);
-            tabs.push(Node { name, ..pane });
-            *active = tabs.len() - 1;
-            return Ok(());
-        }
-        if let Some(Node {
-            kind: Kind::Tabs { active, tabs },
-            ..
-        }) = self.parent_mut(at)
-        {
-            let i = tabs.iter().position(|t| t.id == at).expect("a child") + 1;
-            let name = unique(tabs, &pane.name);
-            tabs.insert(i, Node { name, ..pane });
+            let i = if after { tabs.len() } else { 0 };
+            let name = unique(tabs, &node.name);
+            tabs.insert(i, Node { name, ..node });
             *active = i;
             return Ok(());
         }
@@ -351,15 +461,16 @@ impl Tree {
         self.replace(at, |old| {
             let old_name = old.name.clone();
             let mut tabs = vec![old];
-            let pane = Node {
-                name: unique(&tabs, &pane.name),
-                ..pane
+            let node = Node {
+                name: unique(&tabs, &node.name),
+                ..node
             };
-            tabs.push(pane);
+            let i = after as usize;
+            tabs.insert(i, node);
             Node {
                 id,
                 name: old_name,
-                kind: Kind::Tabs { active: 1, tabs },
+                kind: Kind::Tabs { active: i, tabs },
             }
         })
     }
@@ -627,6 +738,187 @@ mod tests {
         t.apply(Edit::Show { tabs, index: 0 }).unwrap();
         assert_eq!(shape(&t), "[s1* s3 s2 s4]");
         assert!(t.apply(Edit::Show { tabs, index: 9 }).is_err());
+    }
+
+    fn tabs_of(t: &mut Tree, n: u8) {
+        for i in 1..=n {
+            let at = (i > 1).then(|| id_of(t, &format!("s{}", i - 1)));
+            t.apply(Edit::Tab { at, leaf: leaf(i) }).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tab_moved_goes_before_or_after_another_keeping_its_id() {
+        let mut t = Tree::default();
+        tabs_of(&mut t, 3);
+        assert_eq!(shape(&t), "[s1 s2 s3*]");
+        let s3 = id_of(&t, "s3");
+        let s1 = id_of(&t, "s1");
+        let put = Put::Tab { after: false };
+        t.apply(Edit::Move {
+            node: s3,
+            at: s1,
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s3* s1 s2]");
+        assert_eq!(id_of(&t, "s3"), s3, "the same node");
+        let put = Put::Tab { after: true };
+        t.apply(Edit::Move {
+            node: s3,
+            at: id_of(&t, "s2"),
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s1 s2 s3*]");
+    }
+
+    #[test]
+    fn a_pane_moved_out_of_a_group_of_two_leaves_the_other_in_its_place() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), true, 2);
+        split(&mut t, Some("s2"), false, 3);
+        assert_eq!(shape(&t), "|(s1 -(s2 s3))");
+        let down = t.root.as_ref().unwrap().children()[1].id;
+        let put = Put::Split {
+            across: true,
+            after: false,
+        };
+        t.apply(Edit::Move {
+            node: id_of(&t, "s3"),
+            at: id_of(&t, "s1"),
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|(s3 s1 s2)");
+        assert!(t.find(down).is_none(), "the group of one is its one part");
+    }
+
+    #[test]
+    fn a_node_moved_beside_the_group_it_leaves_goes_beside_what_took_the_groups_place() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), false, 2);
+        split(&mut t, None, true, 3);
+        assert_eq!(shape(&t), "|(-(s1 s2) s3)");
+        let down = t.root.as_ref().unwrap().children()[0].id;
+        let put = Put::Tab { after: true };
+        t.apply(Edit::Move {
+            node: id_of(&t, "s2"),
+            at: down,
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|([s1 s2*] s3)");
+    }
+
+    #[test]
+    fn a_group_moved_takes_what_is_in_it_and_never_goes_inside_itself() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), false, 2);
+        split(&mut t, None, true, 3);
+        split(&mut t, Some("s3"), true, 4);
+        assert_eq!(shape(&t), "|(-(s1 s2) s3 s4)");
+        let down = t.root.as_ref().unwrap().children()[0].id;
+        let put = Put::Split {
+            across: true,
+            after: true,
+        };
+        let inside = Edit::Move {
+            node: down,
+            at: id_of(&t, "s2"),
+            put,
+        };
+        assert!(t.apply(inside).is_err());
+        let root = t.root.as_ref().unwrap().id;
+        let whole = Edit::Move {
+            node: root,
+            at: id_of(&t, "s4"),
+            put,
+        };
+        assert!(t.apply(whole).is_err(), "the root holds every node");
+        t.apply(Edit::Move {
+            node: down,
+            at: id_of(&t, "s4"),
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|(s3 s4 -(s1 s2))");
+        assert!(
+            t.apply(Edit::Move {
+                node: 99,
+                at: down,
+                put
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_tab_group_given_takes_a_moved_node_first_or_last() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), true, 2);
+        t.apply(Edit::Tab {
+            at: Some(id_of(&t, "s2")),
+            leaf: leaf(3),
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|(s1 [s2 s3*])");
+        let tabs = t.root.as_ref().unwrap().children()[1].id;
+        t.apply(Edit::Move {
+            node: id_of(&t, "s1"),
+            at: tabs,
+            put: Put::Tab { after: false },
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s1* s2 s3]");
+    }
+
+    #[test]
+    fn a_group_reshaped_keeps_its_parts_and_shares_when_it_stays_a_split() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), true, 2);
+        let root = t.root.as_ref().unwrap().id;
+        t.apply(Edit::Sizes {
+            split: root,
+            sizes: vec![300, 700],
+        })
+        .unwrap();
+        t.apply(Edit::Reshape {
+            node: root,
+            shape: Shape::Down,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "-(s1 s2)");
+        let Some(Kind::Split { sizes, .. }) = t.root.as_ref().map(|r| &r.kind) else {
+            panic!()
+        };
+        assert_eq!(sizes, &[300, 700]);
+        t.apply(Edit::Reshape {
+            node: root,
+            shape: Shape::Tabs,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s1* s2]");
+        t.apply(Edit::Reshape {
+            node: root,
+            shape: Shape::Across,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|(s1 s2)");
+        let Some(Kind::Split { sizes, .. }) = t.root.as_ref().map(|r| &r.kind) else {
+            panic!()
+        };
+        assert_eq!(sizes, &[500, 500], "tabs had no shares");
+        let pane = Edit::Reshape {
+            node: id_of(&t, "s1"),
+            shape: Shape::Tabs,
+        };
+        assert!(t.apply(pane).is_err());
     }
 
     #[test]
