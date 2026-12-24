@@ -260,12 +260,12 @@ pub fn parse(text: &str) -> Look {
                 }
             }
             "dark" => {
-                if let Some(i) = theme_named(v).filter(|&i| THEMES[i].dark) {
+                if let Some(i) = theme_named(v) {
                     l.dark = i;
                 }
             }
             "light" => {
-                if let Some(i) = theme_named(v).filter(|&i| !THEMES[i].dark) {
+                if let Some(i) = theme_named(v) {
                     l.light = i;
                 }
             }
@@ -591,10 +591,11 @@ mod tests {
         let odd = parse("theme dim\ndark Paisley\nsize 99\nfont \nnonsense\nwidth 300\nside up\n");
         assert_eq!(odd, Look::default());
         let crossed = parse("dark Tokyo Night Day\nlight Tokyo Night Moon\n");
+        let named = |i: usize| THEMES[i].name;
         assert_eq!(
-            (crossed.dark, crossed.light),
-            (0, 1),
-            "a light theme is never the dark one"
+            (named(crossed.dark), named(crossed.light)),
+            ("Tokyo Night Day", "Tokyo Night Moon"),
+            "either slot takes any color"
         );
     }
 

@@ -341,8 +341,8 @@ fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
     )
 }
 
-/// a node moved where `put` says beside `at`. When `at` is in it, as a tab dropped on its own pane, it goes beside its
-/// own group instead; it is already a tab there, and the whole layout goes nowhere
+/// a node moved where `put` says beside `at`. A tab dropped on a pane of its own goes beside its tab group instead;
+/// anything else dropped on itself stays where it is
 fn moved(root: &Node, node: NodeId, at: NodeId, put: Put) -> Result<Edit, String> {
     let Some(n) = root.find(node) else {
         return Err("what was dragged is no longer in the layout".into());
@@ -354,12 +354,12 @@ fn moved(root: &Node, node: NodeId, at: NodeId, put: Put) -> Result<Edit, String
         return Err("it is there already".into());
     }
     match side::parent_of(root, node) {
-        Some(group) => Ok(Edit::Move {
+        Some(group) if matches!(group.kind, Kind::Tabs { .. }) => Ok(Edit::Move {
             node,
             at: group.id,
             put,
         }),
-        None => Err("the whole layout cannot move beside itself".into()),
+        _ => Err("it is there already".into()),
     }
 }
 
@@ -2038,6 +2038,15 @@ mod tests {
         assert!(moved(&root, s2, s2, put_in(Zone::Middle)).is_err());
         assert!(moved(&root, root.id, s2, put_in(Zone::Left)).is_err());
         assert!(moved(&root, 999, s2, put_in(Zone::Left)).is_err());
+        let mut t = Tree::default();
+        t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Across, Some(s1), leaf(2))).unwrap();
+        let root = t.root.clone().unwrap();
+        assert!(
+            moved(&root, s1, s1, put_in(Zone::Right)).is_err(),
+            "a part of a split dropped on itself"
+        );
     }
 
     #[test]

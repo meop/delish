@@ -175,22 +175,22 @@ dropped so nothing a client names can forge a line.
   dialog lines are short and the same in the CLI, the pane and the GUI: one clause where one does.
 - **Drops are edits:** a session dropped on a pane is a `Split` beside it on the side it was dropped near, or a `Tab` in
   the middle. A pane or group of the layout shown dropped anywhere in it is one `Move` (protocol 12), its node ids and
-  so its panes kept. Dropped on a pane inside itself, as a tab on its own pane (the only pane a layout of tabs shows),
-  it goes beside its own group, so two tabs dragged down become two panes; once that was refused without a word, and
-  which tab dragged seemed to decide it. Each drop and the move it made, or why none, is logged with the tree on one
-  line, as is each edit `delishd` refuses. Beside another part of its own group, the way the group goes, it is reordered
-  in place, the group and its shares kept: taken out first, a group of two would collapse and be made anew. A drag
-  carries the open layout it came from; dropped in another, it is its sessions, joined. It was an add at the new place
-  and a removal of the old once a view had it, by sid: a session in two panes made the count ambiguous and left doubles
-  behind, and a group took a join per pane. A group from another layout puts its first session as a pane would go, and
-  once a view has that pane (the newest on the session, as node ids only grow) the others in tabs after it, last first
-  so they keep their order. A drop on a row of the tree goes before or after that row's node, the way its group goes (a
-  part of a split, or a tab); on the root's row, first or last in it, so the tree top to bottom is the tabs left to
-  right. A session joined before a tab goes after the tab before it, as `Tab` only opens after; before the first tab it
-  goes after it. `Tab` at a tab group that is itself a tab goes beside it, not in it; only a group that is no tab takes
-  it last. A tab dropped on another of its group takes its place. A group dropped on the top row's empty room is a new
-  layout holding it (`LayoutNew` with a root), as it is; a layout dropped there is opened, and a layout's tab dropped on
-  another moves there, an order of the window's own.
+  so its panes kept. A tab dropped on a pane of its own (the only pane a layout of tabs shows) goes beside its tab
+  group, so two tabs dragged down become two panes; once that was refused without a word, and which tab was dragged
+  seemed to decide it. Anything else dropped on itself stays. Each drop and the move it made, or why none, is logged
+  with the tree on one line, as is each edit `delishd` refuses. Beside another part of its own group, the way the group
+  goes, it is reordered in place, the group and its shares kept: taken out first, a group of two would collapse and be
+  made anew. A drag carries the open layout it came from; dropped in another, it is its sessions, joined. It was an add
+  at the new place and a removal of the old once a view had it, by sid: a session in two panes made the count ambiguous
+  and left doubles behind, and a group took a join per pane. A group from another layout puts its first session as a
+  pane would go, and once a view has that pane (the newest on the session, as node ids only grow) the others in tabs
+  after it, last first so they keep their order. A drop on a row of the tree goes before or after that row's node, the
+  way its group goes (a part of a split, or a tab); on the root's row, first or last in it, so the tree top to bottom is
+  the tabs left to right. A session joined before a tab goes after the tab before it, as `Tab` only opens after; before
+  the first tab it goes after it. `Tab` at a tab group that is itself a tab goes beside it, not in it; only a group that
+  is no tab takes it last. A tab dropped on another of its group takes its place. A group dropped on the top row's empty
+  room is a new layout holding it (`LayoutNew` with a root), as it is; a layout dropped there is opened, and a layout's
+  tab dropped on another moves there, an order of the window's own.
 - **Arrange** is `Reshape`: a group made tabs, or panes across or down, its parts kept, and its shares kept from a split
   to a split; a pane's menu arranges the group it is in.
 - **Sizes chosen** (`arrange.rs`): Auto is a `Sizes` edit for each split not already even, under what was right-clicked:
