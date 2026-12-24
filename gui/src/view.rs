@@ -8,9 +8,7 @@ use gpui_kit::*;
 
 use crate::look::{self, Palette};
 use crate::menus::{self, item};
-use crate::{
-    Carried, Carrying, Dragging, Open, SplitDrag, Workspace, Zone, shortcut, side, zone_at,
-};
+use crate::{Carried, Carrying, Dragging, Open, SplitDrag, Workspace, Zone, side, zone_at};
 
 /// the height of a tab bar's row, and of a pane's header
 const BAR: f32 = 24.;
@@ -596,8 +594,8 @@ impl Render for Workspace {
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
             .capture_key_down(cx.listener(|w, e: &KeyDownEvent, window, cx| {
-                if let Some(s) = shortcut(&e.keystroke, cfg!(target_os = "macos")) {
-                    w.shortcut(s, window, cx);
+                if let Some(a) = look::get(cx).keys.action(&e.keystroke) {
+                    w.shortcut(a, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }

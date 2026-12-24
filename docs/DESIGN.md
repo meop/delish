@@ -208,6 +208,11 @@ dropped so nothing a client names can forge a line.
   slip: the user knows what close does after once, and being told each time is noise. macOS keeps its own bar, with
   Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws
   tooltips above everything): a menu's builder marks it open until it is dismissed.
+- **Keys** (`keys.rs`) are caught before the pane: ghostty's defaults, as the terminals beside it are, with Windows
+  Terminal's Ctrl+Alt and a digit for a tab by number (Alt and a digit is a shell's, as Ctrl+Shift+arrows are). Focus
+  goes by direction, to the pane whose side faces the focused one and shares most of its span, as both terminals do, not
+  round a list. Each is a name in `gui.toml`'s `[keys]`, so one is moved or turned off without a build, and the menu's
+  writes keep that table. Copy is the hub's (OSC 52), so only paste is the window's.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

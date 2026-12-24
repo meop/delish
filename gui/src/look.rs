@@ -2,12 +2,15 @@
 //! size, and the side panel's side. They are settings, in `~/.delish/gui.toml`, which the menu writes and anything else
 //! may: the window takes an edit to the file as it comes.
 
+use std::collections::BTreeMap;
+
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+use crate::keys::{self, Keys};
 use crate::log::log;
 
 /// a theme: the window's colors and the terminal's sixteen
@@ -188,6 +191,10 @@ pub struct Look {
     /// in points
     pub size: u32,
     pub side: Side,
+    /// the keys `[keys]` changes from their defaults, as written there
+    pub changed: BTreeMap<String, Vec<String>>,
+    /// the keys in force
+    pub keys: Keys,
     /// the family drawn: the chosen one if this machine has it, else the first of `FONTS` it has
     pub family: SharedString,
 }
@@ -203,6 +210,8 @@ impl Default for Look {
             font: None,
             size: if cfg!(target_os = "macos") { 14 } else { 10 },
             side: Side::Left,
+            changed: BTreeMap::new(),
+            keys: Keys::new(&BTreeMap::new(), cfg!(target_os = "macos")),
             family: "monospace".into(),
         }
     }
@@ -282,6 +291,8 @@ pub fn parse(text: &str) -> Look {
         Some("right") => l.side = Side::Right,
         _ => {}
     }
+    l.changed = keys::changed(t.get("keys"));
+    l.keys = Keys::new(&l.changed, cfg!(target_os = "macos"));
     l
 }
 
@@ -304,7 +315,26 @@ pub fn shown(l: &Look) -> String {
     }
     kv.push(("size", i64::from(l.size).into()));
     kv.push(("side", side.into()));
-    lines_of(kv)
+    let mut out = lines_of(kv);
+    if !l.changed.is_empty() {
+        let keys = l
+            .changed
+            .iter()
+            .map(|(k, v)| {
+                let v: toml::Value = match &v[..] {
+                    [one] => one.as_str().into(),
+                    _ => v
+                        .iter()
+                        .map(|k| toml::Value::from(k.as_str()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                };
+                (k.as_str(), v)
+            })
+            .collect();
+        out.push_str(&format!("\n[keys]\n{}", lines_of(keys)));
+    }
+    out
 }
 
 /// `key = value` lines in the order given, each value quoted as TOML has it
@@ -624,6 +654,20 @@ mod tests {
         assert_eq!(l.theme(true), 1);
         l.appearance = Appearance::Dark;
         assert_eq!(l.theme(false), 3);
+    }
+
+    #[test]
+    fn the_keys_changed_are_kept_when_the_menu_writes_the_file() {
+        let l = parse(
+            "size = 12\n\n[keys]\nnew_tab = \"ctrl+alt+n\"\nleave_pane = []\npaste = [\"ctrl+v\", \"shift+insert\"]\n",
+        );
+        let again = parse(&shown(&l));
+        assert_eq!(again.changed, l.changed);
+        assert_eq!(again.changed.len(), 3);
+        assert!(
+            shown(&Look::default()).find("[keys]").is_none(),
+            "nothing changed, no table"
+        );
     }
 
     #[test]

@@ -223,26 +223,6 @@ impl TerminalView {
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        let paste = if cfg!(target_os = "macos") {
-            k.modifiers.platform && k.key == "v"
-        } else {
-            k.modifiers.control && k.modifiers.shift && k.key == "v"
-        };
-        if paste {
-            match cx.read_from_clipboard().and_then(|c| c.text()) {
-                Some(text) => {
-                    log(&format!(
-                        "{}@{}: {} characters pasted",
-                        self.name,
-                        self.host,
-                        text.chars().count()
-                    ));
-                    self.paste(&text);
-                }
-                None => log(&format!("{}@{}: no text to paste", self.name, self.host)),
-            }
-            return;
-        }
         if is_text(k) {
             // a held key repeats: macOS would otherwise offer its accents in place of the repeats
             if let Some(text) = repeated(e, self.marked.is_some()) {
@@ -260,6 +240,22 @@ impl TerminalView {
             self.link.input(&bytes);
             window.prevent_default();
             cx.stop_propagation();
+        }
+    }
+
+    /// the clipboard's text typed into the session, as a paste
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        match cx.read_from_clipboard().and_then(|c| c.text()) {
+            Some(text) => {
+                log(&format!(
+                    "{}@{}: {} characters pasted",
+                    self.name,
+                    self.host,
+                    text.chars().count()
+                ));
+                self.paste(&text);
+            }
+            None => log(&format!("{}@{}: no text to paste", self.name, self.host)),
         }
     }
 

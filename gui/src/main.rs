@@ -4,6 +4,7 @@
 
 mod arrange;
 mod icon;
+mod keys;
 mod link;
 mod log;
 mod look;
@@ -20,6 +21,7 @@ use delish::layout::{Edit, Kind, Leaf, Node, NodeId, Put, WHOLE};
 use delish::msg::{Key, LayoutEntry, Sid, Size};
 use gpui_kit::*;
 
+use keys::Action;
 use link::Target;
 use log::log;
 use owner::Want;
@@ -1276,32 +1278,53 @@ impl Workspace {
         }
     }
 
-    fn shortcut(&mut self, s: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+    fn shortcut(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.shown_root();
         let focused = self.cur().and_then(|o| o.focused);
-        match s {
-            Shortcut::Place(place) => match focused {
+        let place = match a {
+            Action::NewTab => Some(Place::Tab),
+            Action::NewPaneRight => Some(Place::Across),
+            Action::NewPaneDown => Some(Place::Down),
+            _ => None,
+        };
+        if let Some(place) = place {
+            match focused {
                 Some(f) if self.cur().is_some_and(|o| o.panes.contains_key(&f)) => {
                     self.beside(f, place, window, cx)
                 }
                 _ => self.add(Target::New { host: None }, place, window, cx),
-            },
-            Shortcut::Remove => {
+            }
+            return cx.notify();
+        }
+        let tab = |pick: TabPick| root.as_ref().and_then(|r| tab_pick(r, focused?, pick));
+        match a {
+            Action::LeavePane => {
                 if let Some(node) = focused {
                     self.edit(Edit::Remove { node });
                 }
             }
-            Shortcut::Tab(step) => {
-                if let Some((tabs, index)) = root.as_ref().and_then(|r| tab_step(r, focused?, step))
-                {
+            Action::NextTab | Action::PreviousTab | Action::Tab(_) | Action::LastTab => {
+                let pick = match a {
+                    Action::NextTab => TabPick::Step(1),
+                    Action::PreviousTab => TabPick::Step(-1),
+                    Action::Tab(n) => TabPick::Nth(usize::from(n) - 1),
+                    _ => TabPick::Last,
+                };
+                if let Some((tabs, index)) = tab(pick) {
                     self.edit(Edit::Show { tabs, index });
                 }
             }
-            Shortcut::Focus(step) => {
-                if let Some(id) = root.as_ref().and_then(|r| focus_step(r, focused, step)) {
+            Action::Focus(dir) => {
+                if let Some(id) = root.as_ref().and_then(|r| focus_toward(r, focused, dir)) {
                     self.focus(id, window, cx);
                 }
             }
+            Action::Paste => {
+                if let Some(pane) = focused.and_then(|f| self.cur()?.panes.get(&f).cloned()) {
+                    pane.update(cx, |p, cx| p.paste_clipboard(cx));
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -1410,59 +1433,36 @@ fn placed(place: Place, at: Option<NodeId>, leaf: Leaf) -> Edit {
     }
 }
 
-/// what a shortcut does: a new shell beside the focused pane, that pane taken out, the tab beside the shown one in the
-/// focused pane's group shown, or the pane beside it focused
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shortcut {
-    Place(Place),
-    Remove,
-    Tab(isize),
-    Focus(isize),
+/// which tab of a group: one some steps from the shown one, round; one by its place; or the last
+#[derive(Clone, Copy)]
+enum TabPick {
+    Step(isize),
+    Nth(usize),
+    Last,
 }
 
-/// Ctrl+Shift with a key, Cmd on macOS: E a pane across, O one down, T a tab, W the pane out, [ and ] the tab before
-/// and after, the arrows the pane before and after
-fn shortcut(k: &Keystroke, mac: bool) -> Option<Shortcut> {
-    let m = &k.modifiers;
-    let primary = if mac {
-        m.platform && !m.control
-    } else {
-        m.control && m.shift && !m.platform
-    };
-    if !primary || m.alt {
-        return None;
-    }
-    Some(match k.key.as_str() {
-        "e" => Shortcut::Place(Place::Across),
-        "o" => Shortcut::Place(Place::Down),
-        "t" => Shortcut::Place(Place::Tab),
-        "w" => Shortcut::Remove,
-        "[" | "{" => Shortcut::Tab(-1),
-        "]" | "}" => Shortcut::Tab(1),
-        "left" | "up" => Shortcut::Focus(-1),
-        "right" | "down" => Shortcut::Focus(1),
-        _ => return None,
-    })
-}
-
-/// the tab group nearest above `at`, and the index of its tab `step` from the shown one, round
-fn tab_step(root: &Node, at: NodeId, step: isize) -> Option<(NodeId, u32)> {
-    fn go(n: &Node, at: NodeId, step: isize) -> Result<Option<(NodeId, u32)>, ()> {
+/// the tab group nearest above `at`, and the index of the tab `pick` gives; none past its last tab
+fn tab_pick(root: &Node, at: NodeId, pick: TabPick) -> Option<(NodeId, u32)> {
+    fn go(n: &Node, at: NodeId, pick: TabPick) -> Result<Option<(NodeId, u32)>, ()> {
         if n.id == at {
             return Err(());
         }
         for c in n.children() {
-            match go(c, at, step) {
+            match go(c, at, pick) {
                 Ok(None) => {}
                 Ok(found) => return Ok(found),
                 Err(()) => {
                     return match &n.kind {
                         Kind::Tabs { active, tabs } => {
-                            let len = tabs.len() as isize;
-                            Ok(Some((
-                                n.id,
-                                (*active as isize + step).rem_euclid(len) as u32,
-                            )))
+                            let len = tabs.len();
+                            let i = match pick {
+                                TabPick::Step(step) => {
+                                    Some((*active as isize + step).rem_euclid(len as isize) as usize)
+                                }
+                                TabPick::Nth(i) => (i < len).then_some(i),
+                                TabPick::Last => len.checked_sub(1),
+                            };
+                            Ok(i.map(|i| (n.id, i as u32)))
                         }
                         _ => Err(()),
                     };
@@ -1471,25 +1471,78 @@ fn tab_step(root: &Node, at: NodeId, step: isize) -> Option<(NodeId, u32)> {
         }
         Ok(None)
     }
-    go(root, at, step).ok().flatten()
+    go(root, at, pick).ok().flatten()
 }
 
-/// the pane shown `step` from the focused one, in the tree's order, round; the first with none focused
-fn focus_step(root: &Node, focused: Option<NodeId>, step: isize) -> Option<NodeId> {
-    let hidden = hidden_leaves(root);
-    let shown: Vec<NodeId> = root
-        .leaves()
-        .into_iter()
-        .map(|(id, _)| id)
-        .filter(|id| !hidden.contains(id))
-        .collect();
-    let len = shown.len() as isize;
-    match focused.and_then(|f| shown.iter().position(|&id| id == f)) {
-        Some(i) => shown
-            .get((i as isize + step).rem_euclid(len) as usize)
-            .copied(),
-        None => shown.first().copied(),
+/// each pane shown and where it is in the layout, as fractions of its width and height: x, y, width, height
+fn panes_at(root: &Node) -> Vec<(NodeId, [f32; 4])> {
+    fn go(n: &Node, r: [f32; 4], out: &mut Vec<(NodeId, [f32; 4])>) {
+        match &n.kind {
+            Kind::Pane(_) => out.push((n.id, r)),
+            Kind::Tabs { active, tabs } => {
+                if let Some(t) = tabs.get(*active) {
+                    go(t, r, out)
+                }
+            }
+            Kind::Split {
+                across,
+                parts,
+                sizes,
+            } => {
+                let total: f32 = sizes.iter().map(|&s| f32::from(s)).sum::<f32>().max(1.);
+                let mut at = 0.;
+                for (p, &s) in parts.iter().zip(sizes) {
+                    let share = f32::from(s) / total;
+                    let part = if *across {
+                        [r[0] + at * r[2], r[1], share * r[2], r[3]]
+                    } else {
+                        [r[0], r[1] + at * r[3], r[2], share * r[3]]
+                    };
+                    go(p, part, out);
+                    at += share;
+                }
+            }
+        }
     }
+    let mut out = Vec::new();
+    go(root, [0., 0., 1., 1.], &mut out);
+    out
+}
+
+/// the pane shown next to the focused one the way `dir` points: the nearest whose side faces it and that shares some
+/// of its span, the one sharing most of it first; none past the edge. The first pane with none focused
+fn focus_toward(root: &Node, focused: Option<NodeId>, dir: keys::Dir) -> Option<NodeId> {
+    const EPS: f32 = 1e-4;
+    let panes = panes_at(root);
+    let Some(&(_, f)) = focused.and_then(|id| panes.iter().find(|(p, _)| *p == id)) else {
+        return panes.first().map(|(id, _)| *id);
+    };
+    let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.);
+    panes
+        .iter()
+        .filter_map(|&(id, c)| {
+            let (gap, shared) = match dir {
+                keys::Dir::Left => (
+                    f[0] - (c[0] + c[2]),
+                    overlap(f[1], f[1] + f[3], c[1], c[1] + c[3]),
+                ),
+                keys::Dir::Right => (
+                    c[0] - (f[0] + f[2]),
+                    overlap(f[1], f[1] + f[3], c[1], c[1] + c[3]),
+                ),
+                keys::Dir::Up => (
+                    f[1] - (c[1] + c[3]),
+                    overlap(f[0], f[0] + f[2], c[0], c[0] + c[2]),
+                ),
+                keys::Dir::Down => (
+                    c[1] - (f[1] + f[3]),
+                    overlap(f[0], f[0] + f[2], c[0], c[0] + c[2]),
+                ),
+            };
+            (gap > -EPS && shared > EPS).then_some((id, gap, shared))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))
+        .map(|(id, _, _)| id)
 }
 
 /// the session an edit would put in a pane
@@ -1676,13 +1729,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, Zone, asked,
-        default_layout, dragged, filled, focus_step, hidden_leaves, joined, listed_layouts, moved,
-        outline, placed, placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
+        Asked, Kind, Leaf, ListedLayout, Node, Place, TabPick, Target, Want, Zone, asked,
+        default_layout, dragged, filled, focus_toward, hidden_leaves, joined, listed_layouts,
+        moved, outline, placed, placed_sid, put_in, reorder, tab_pick, zone_at,
     };
+    use crate::keys::Dir;
     use delish::layout::{Edit, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
-    use gpui_kit::{Keystroke, Modifiers};
 
     fn shown(args: &[&str]) -> Vec<String> {
         asked(args.iter().map(|a| a.to_string()).collect())
@@ -2212,72 +2265,6 @@ mod tests {
         assert_eq!(hidden, [ids[1], ids[2]].into_iter().collect());
     }
 
-    fn keyed(key: &str, m: Modifiers) -> Keystroke {
-        Keystroke {
-            modifiers: m,
-            key: key.into(),
-            key_char: None,
-        }
-    }
-
-    #[test]
-    fn shortcuts_are_ctrl_shift_and_a_key_or_cmd_and_a_key_on_macos() {
-        let ctrl_shift = Modifiers {
-            control: true,
-            shift: true,
-            ..Default::default()
-        };
-        let cmd = Modifiers {
-            platform: true,
-            ..Default::default()
-        };
-        let cmd_shift = Modifiers {
-            platform: true,
-            shift: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            shortcut(&keyed("e", ctrl_shift), false),
-            Some(Shortcut::Place(Place::Across))
-        );
-        assert_eq!(
-            shortcut(&keyed("t", cmd), true),
-            Some(Shortcut::Place(Place::Tab))
-        );
-        assert_eq!(
-            shortcut(&keyed("}", cmd_shift), true),
-            Some(Shortcut::Tab(1))
-        );
-        assert_eq!(
-            shortcut(&keyed("left", ctrl_shift), false),
-            Some(Shortcut::Focus(-1))
-        );
-        assert_eq!(
-            shortcut(&keyed("e", cmd), false),
-            None,
-            "Cmd is not Linux's"
-        );
-        assert_eq!(
-            shortcut(&keyed("e", ctrl_shift), true),
-            None,
-            "Ctrl is the program's on macOS"
-        );
-        let ctrl = Modifiers {
-            control: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            shortcut(&keyed("w", ctrl), false),
-            None,
-            "Ctrl+W is the shell's"
-        );
-        assert_eq!(
-            shortcut(&keyed("v", ctrl_shift), false),
-            None,
-            "paste is the pane's"
-        );
-    }
-
     #[test]
     fn tab_and_focus_steps_go_round_and_skip_what_is_hidden() {
         let mut t = Tree::default();
@@ -2293,19 +2280,57 @@ mod tests {
             panic!("{root:?}")
         };
         let active = *active as u32;
+        let step = |at, n| tab_pick(&root, at, TabPick::Step(n));
         assert_eq!(
-            tab_step(&root, ids[active as usize], 1),
+            step(ids[active as usize], 1),
             Some((tabs, (active + 1) % 3))
         );
-        assert_eq!(tab_step(&root, ids[0], -1), Some((tabs, (active + 2) % 3)));
-        assert_eq!(tab_step(&root, ids[3], 1), None, "not in a tab group");
-        let shown = ids[active as usize];
-        assert_eq!(focus_step(&root, Some(shown), 1), Some(ids[3]));
+        assert_eq!(step(ids[0], -1), Some((tabs, (active + 2) % 3)));
+        assert_eq!(step(ids[3], 1), None, "not in a tab group");
+        assert_eq!(tab_pick(&root, ids[0], TabPick::Nth(1)), Some((tabs, 1)));
         assert_eq!(
-            focus_step(&root, Some(ids[3]), 1),
-            Some(shown),
-            "round, past the hidden"
+            tab_pick(&root, ids[0], TabPick::Nth(5)),
+            None,
+            "no sixth tab"
         );
-        assert_eq!(focus_step(&root, None, 1), Some(shown));
+        assert_eq!(tab_pick(&root, ids[0], TabPick::Last), Some((tabs, 2)));
+        let shown = ids[active as usize];
+        assert_eq!(focus_toward(&root, Some(shown), Dir::Right), Some(ids[3]));
+        assert_eq!(
+            focus_toward(&root, Some(ids[3]), Dir::Left),
+            Some(shown),
+            "the tab shown"
+        );
+        assert_eq!(
+            focus_toward(&root, Some(ids[3]), Dir::Right),
+            None,
+            "the edge"
+        );
+        assert_eq!(focus_toward(&root, None, Dir::Right), Some(shown));
+    }
+
+    #[test]
+    fn focus_goes_by_direction_in_a_grid_of_four() {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Across, None, leaf(1))).unwrap();
+        let tl = t.leaves()[0].0;
+        t.apply(placed(Place::Across, Some(tl), leaf(2))).unwrap();
+        let tr = t.leaves()[1].0;
+        t.apply(placed(Place::Down, Some(tl), leaf(3))).unwrap();
+        t.apply(placed(Place::Down, Some(tr), leaf(4))).unwrap();
+        let root = t.root.clone().unwrap();
+        let id = |n: u8| {
+            root.leaves()
+                .iter()
+                .find(|(_, l)| l.sid == [n; 16])
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+        let (tl, tr, bl, br) = (id(1), id(2), id(3), id(4));
+        assert_eq!(focus_toward(&root, Some(tl), Dir::Right), Some(tr));
+        assert_eq!(focus_toward(&root, Some(tl), Dir::Down), Some(bl));
+        assert_eq!(focus_toward(&root, Some(br), Dir::Up), Some(tr));
+        assert_eq!(focus_toward(&root, Some(br), Dir::Left), Some(bl));
+        assert_eq!(focus_toward(&root, Some(bl), Dir::Down), None);
     }
 }

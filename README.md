@@ -624,18 +624,34 @@ that asked for the mouse is the program's, unless Shift is held. Drag the line b
 the side panel's edge to widen it. A tab with a dot has had output since it was last shown. A layout whose host is out
 of reach keeps its last view, cannot be changed, and is joined again when the host is back. A pane whose stream is lost,
 as when a host drops off the network for a while, says so and picks its session up again where it was. What went wrong
-last shows on a line under the layout until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through
-the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what
-it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+last shows on a line under the layout until it is clicked. Text is typed through the system's input method, so an IME
+(Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it
+needs Wayland or X11 and Vulkan.
 
-| Keys (Cmd on macOS) | Do                                               |
-| ------------------- | ------------------------------------------------ |
-| Ctrl+Shift+E        | a shell on the focused pane's host, beside it    |
-| Ctrl+Shift+O        | the same, under it                               |
-| Ctrl+Shift+T        | the same, in a tab with it                       |
-| Ctrl+Shift+W        | leave the focused pane, its session left running |
-| Ctrl+Shift+[ and ]  | show the tab before or after                     |
-| Ctrl+Shift+arrows   | focus the pane before or after                   |
+The keys are ghostty's, with Windows Terminal's for a tab by its number (Alt and a digit is a shell's):
+
+| `[keys]` name                          | Linux and Windows                 | macOS                       | Do                                 |
+| -------------------------------------- | --------------------------------- | --------------------------- | ---------------------------------- |
+| `new_tab`                              | Ctrl+Shift+T                      | Cmd+T                       | a shell on the focused pane's host |
+| `new_pane_right`                       | Ctrl+Shift+O                      | Cmd+D                       | the same, to its right             |
+| `new_pane_down`                        | Ctrl+Shift+E                      | Cmd+Shift+D                 | the same, under it                 |
+| `leave_pane`                           | Ctrl+Shift+W                      | Cmd+W                       | leave the focused pane             |
+| `next_tab`, `previous_tab`             | Ctrl+Tab, Ctrl+Shift+Tab, PgDn/Up | Cmd+Shift+] and [, Ctrl+Tab | the tab after or before, round     |
+| `tab_1` to `tab_8`                     | Ctrl+Alt+1 to 8                   | Cmd+1 to 8                  | that tab                           |
+| `last_tab`                             | Ctrl+Alt+9                        | Cmd+9                       | the last tab                       |
+| `focus_left`, `_right`, `_up`, `_down` | Ctrl+Alt+arrows                   | Cmd+Opt+arrows              | the pane that way                  |
+| `paste`                                | Ctrl+Shift+V, Shift+Insert        | Cmd+V                       | the clipboard typed into the pane  |
+
+A tab here is one of the tab group holding the focused pane. Any of them can be changed in a `[keys]` table at the end
+of `gui.toml`, a key or a list of them, as ghostty and Windows Terminal write keys (`ctrl`, `shift`, `alt`, `cmd`, then
+the key: a letter, a digit, `tab`, `pageup`, `left`, `[`); `[]` turns one off. A name or key it cannot read is let go.
+
+```toml
+[keys]
+new_tab = "ctrl+alt+n"
+paste = ["ctrl+shift+v", "ctrl+v"]
+leave_pane = []
+```
 
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
 the window that wrote it: each layout opened, lost, back or closed, each pane's join and why one failed, a lost stream
