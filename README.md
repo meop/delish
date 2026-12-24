@@ -44,10 +44,10 @@ delish <host> [command...]               # `join @host -- [command...]`, as ssh 
 delish list [sessions|layouts] [@host...] [--json]
                                          # every session (name, host, command, cwd, age, clients, layouts)
                                          #   and every layout (host, apps joined, tab groups, panes, sessions)
-delish leave name...                     # leave it without ending it
+delish leave name...                     # leave it; it keeps running
 delish rename name[@host] new-name       # a new name, refused when a session on any host has it
 delish rename --layout name[@host] new   # a layout's, unique on its host
-delish close name...                     # end it for everyone: the command gets a hangup, every client exits
+delish close name...                     # end it: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
 delish close --layout name[@host]...     # a layout gone, its sessions kept
@@ -119,7 +119,7 @@ with this client's marked `*`.
 | `l`                    | leave: this client ends, its session keeps running                    |
 | `s`                    | solo: detach the other clients from this session                      |
 | `r`                    | rename the chosen session: type the name, Enter; Esc lets it go       |
-| `c` `c`                | close the chosen session for every client                             |
+| `c` `c`                | end the chosen session                                                |
 | `/`                    | filter the sessions by name or host: type, Enter keeps it, Esc clears |
 | `[` `]`                | the prompt before the view's top, or after it, brought to the top     |
 | `` ` ``                | send `` Ctrl+` `` on to the session, for a delish inside it           |

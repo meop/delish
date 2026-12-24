@@ -706,7 +706,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         confirm(
             format!("Close {name}@{host}?"),
-            "This ends its programs everywhere.".into(),
+            "The session ends.".into(),
             "Close",
             move |cx| {
                 let label = name.clone();
@@ -738,7 +738,7 @@ impl Workspace {
         let count = panes.len();
         confirm(
             format!("Close {count} sessions?"),
-            "This ends their programs everywhere.".into(),
+            "The sessions end.".into(),
             "Close",
             move |cx| {
                 for p in &panes {
@@ -806,7 +806,7 @@ impl Workspace {
     ) {
         let ws = cx.entity().downgrade();
         confirm(
-            format!("Close the layout {name}@{host}?"),
+            format!("Close layout {name}@{host}?"),
             "Its sessions keep running.".into(),
             "Close",
             move |cx| {
