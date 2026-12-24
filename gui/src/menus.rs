@@ -454,10 +454,9 @@ pub fn ask_name(
     });
 }
 
-/// a dialog asking whether to go on with what cannot be undone
+/// a dialog asking whether to go on with what cannot be undone: its title alone, a guard against a slip
 pub fn confirm(
     title: String,
-    what: String,
     ok: &'static str,
     then: impl Fn(&mut App) + 'static,
     window: &mut Window,
@@ -468,7 +467,6 @@ pub fn confirm(
         let then = then.clone();
         alert
             .title(title.clone())
-            .description(what.clone())
             .confirm()
             .ok_text(ok)
             .on_ok(move |_, _, cx| {

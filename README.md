@@ -44,7 +44,7 @@ delish <host> [command...]               # `join @host -- [command...]`, as ssh 
 delish list [sessions|layouts] [@host...] [--json]
                                          # every session (name, host, command, cwd, age, clients, layouts)
                                          #   and every layout (host, apps joined, tab groups, panes, sessions)
-delish leave name...                     # leave it; it keeps running
+delish leave name...                     # leave it running
 delish rename name[@host] new-name       # a new name, refused when a session on any host has it
 delish rename --layout name[@host] new   # a layout's, unique on its host
 delish close name...                     # end it: the command gets a hangup, every client exits
@@ -611,22 +611,21 @@ session as a new layout of its own. Within the layout shown a pane or group drag
 from elsewhere its sessions are joined, and stay where they were.
 
 Right-click for what can be done there, in delish's words, the same menu in the tree as on the layout: a session is
-renamed, left (its pane goes, the session runs on) or closed (its programs end everywhere, so it is asked first); a
-layout is renamed, left (the window's tab goes) or closed (it is gone from every window, its sessions running on, asked
-first). `layouts` has New layout; `sessions` and a host have New tab, New pane down and New pane right, a login shell
-there, as has the empty room of a layout with no pane (or New layout, with none open). A pane's menu has New tab, New
-pane down and New pane right on its host, Arrange (its group made Tabs, Panes right or Panes down), Size (Auto, sharing
-the splits holding it evenly, and a height or width of 1/2, 2/3 or 3/4 of its split's room; each greyed when it is so
-already), Rename, Leave and Close. A group's has Arrange, Size (Auto), Leave and Close; an open layout's has New tab,
-New pane down, New pane right and Size (Auto), and any layout's Rename, Leave when open, and Close; a session's in the
-list has Join in tab, Join in pane down and Join in pane right. A right click in a program that asked for the mouse is
-the program's, unless Shift is held. Drag the line between panes to share their room, and the side panel's edge to widen
-it. A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view,
-cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the
-network for a while, says so and picks its session up again where it was. What went wrong last shows on a line under the
-layout until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so
-an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux
-it needs Wayland or X11 and Vulkan.
+renamed, left (it keeps running) or closed (it ends); a layout is renamed, left (it keeps running) or closed (it ends,
+and its sessions are left running). Only a close asks first. `layouts` has New layout; `sessions` and a host have New
+tab, New pane down and New pane right, a login shell there, as has the empty room of a layout with no pane (or New
+layout, with none open). A pane's menu has New tab, New pane down and New pane right on its host, Arrange (its group
+made Tabs, Panes right or Panes down), Size (Auto, sharing the splits holding it evenly, and a height or width of 1/2,
+2/3 or 3/4 of its split's room; each greyed when it is so already), Rename, Leave and Close. A group's has Arrange, Size
+(Auto), Leave and Close; an open layout's has New tab, New pane down, New pane right and Size (Auto), and any layout's
+Rename, Leave when open, and Close; a session's in the list has Join in tab, Join in pane down and Join in pane right. A
+right click in a program that asked for the mouse is the program's, unless Shift is held. Drag the line between panes to
+share their room, and the side panel's edge to widen it. A tab with a dot has had output since it was last shown. A
+layout whose host is out of reach keeps its last view, cannot be changed, and is joined again when the host is back. A
+pane whose stream is lost, as when a host drops off the network for a while, says so and picks its session up again
+where it was. What went wrong last shows on a line under the layout until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on
+macOS). Text is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at
+the cursor, underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 | Keys (Cmd on macOS) | Do                                               |
 | ------------------- | ------------------------------------------------ |

@@ -446,7 +446,7 @@ impl Menu {
                     out.push(Choice::Close(self.at));
                 }
                 K::Char(b'c') if has => {
-                    self.line = format!("c again to end {}", self.items[self.at].name);
+                    self.line = format!("c again to close {}", self.items[self.at].name);
                     self.ending = Some(self.at);
                 }
                 K::Char(b's') => out.push(Choice::Solo),

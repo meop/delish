@@ -51,7 +51,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
             Cmd {
                 name: "leave",
                 aliases: &["le", "lv"],
-                short: "Leave sessions; they keep running",
+                short: "Leave sessions running",
                 usage: &["leave name..."],
                 long: "",
                 flags: &[],
@@ -77,7 +77,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                     "close --all [@host...]",
                     "close --layout name[@host]...",
                 ],
-                long: "A closed layout's sessions keep running.",
+                long: "",
                 flags: &[
                     ("--layout", "Close layouts"),
                     (

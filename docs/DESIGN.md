@@ -171,8 +171,9 @@ dropped so nothing a client names can forge a line.
   largest size (the session is as small as its smallest client), never by `Close`'s name, which finds this machine's
   session of that name first.
 - **Words are delish's:** a pane, tab, group or layout is left (`Leave`), its sessions running on; a session is closed
-  (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which. Help and
-  dialog lines are short and the same in the CLI, the pane and the GUI: one clause where one does.
+  (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which. Help
+  lines are one short clause, with no comma or semicolon, and the same in the CLI, the pane and the GUI. Close means it
+  ends, leave means it keeps running; no line says both.
 - **Drops are edits:** a session dropped on a pane is a `Split` beside it on the side it was dropped near, or a `Tab` in
   the middle. A pane or group of the layout shown dropped anywhere in it is one `Move` (protocol 12), its node ids and
   so its panes kept. A tab dropped on a pane of its own (the only pane a layout of tabs shows) goes beside its tab
@@ -202,9 +203,10 @@ dropped so nothing a client names can forge a line.
   (the theme, its two colors, the font, the panel's side, About), and a right click holds the rest: a new layout on the
   `layouts` heading, new shells on `sessions`, on a host, on an open layout's row and on an empty layout's room, which
   has no pane to ask; with no layout open, that room has New layout. There is no `+`: a second way to the same thing.
-  Only a close asks first; a leave loses nothing, so it does not. A dialog says what happens in one short sentence.
-  macOS keeps its own bar, with Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a
-  menu is open (gpui draws tooltips above everything): a menu's builder marks it open until it is dismissed.
+  Only a close asks first; a leave loses nothing, so it does not. A close's dialog is its title alone, a guard against a
+  slip: the user knows what close does after once, and being told each time is noise. macOS keeps its own bar, with
+  Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws
+  tooltips above everything): a menu's builder marks it open until it is dismissed.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its
