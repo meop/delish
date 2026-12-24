@@ -575,24 +575,24 @@ move the window; click it twice to maximize. `☰` has Theme (System, Dark or Li
 colors drawn in each: Tokyo Night Day, Moon, Night and Storm), Font (this machine's monospaced families), Font size (in
 points, as other terminals count them), Panel (Left or Right) and About.
 
-The settings are `~/.delish/gui`, a setting a line, which `☰` writes and which may be written by anything else, as a
-dotfile: the window takes an edit to it within two seconds. A line it does not know is let go. `dark` and `light` are
-the colors drawn in each theme; with `theme system` the window follows the system's.
+The settings are `~/.delish/gui.toml`, which `☰` writes and which may be written by anything else, as a dotfile: the
+window takes an edit to it within two seconds. A key it does not know, or a value it cannot use, is let go. `dark` and
+`light` are the colors drawn in each theme; with `theme = "system"` the window follows the system's.
 
-```text
-theme system
-dark Tokyo Night Moon
-light Tokyo Night Day
-font Hack Nerd Font Mono
-size 10
-side left
+```toml
+theme = "system"
+dark = "Tokyo Night Moon"
+light = "Tokyo Night Day"
+font = "Hack Nerd Font Mono"
+size = 10
+side = "left"
 ```
 
 The window keeps its place, its size, whether it is maximized and the side panel's width as last dragged apart, in
-`~/.delish/gui-state`, and opens there again (centered, when that place is on no display now). Double-click the side
-panel's edge to give it its first width again. On Linux the window writes its icon and a desktop entry (`delish-gui`)
-under `~/.local/share` when they differ (a build run from its `target` folder leaves them be), so a Wayland desktop
-shows it with its icon.
+`~/.delish/gui-state.toml`, and opens there again (centered, when that place is on no display now). Double-click the
+side panel's edge to give it its first width again. On Linux the window writes its icon and a desktop entry
+(`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves them be), so a
+Wayland desktop shows it with its icon.
 
 The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
 the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and

@@ -218,12 +218,13 @@ dropped so nothing a client names can forge a line.
   of them or follows the system's (gpui's window appearance, watched), as browsers and editors do. A font is one of this
   machine's families whose `i` and `M` are as wide, found off the main thread once the window is up, as gpui panics on a
   family it cannot find. A size is in points, as other terminals take it (96 pixels to the inch but on macOS), so one
-  dotfile sizes every terminal alike. The settings are `key value` lines in `~/.delish/gui`, as delish's other files are
-  lines, a dotfile wut-config may own: the window reads it again when its time changes, polled every 2 s (no watcher
-  crate), and a write of its own reads back as what it has. What the window remembers rather than is told, its place,
-  size and maximized state and the side panel's width, is `~/.delish/gui-state`, so a drag never rewrites the dotfile;
-  the place is kept once the window rests half a second, and a place on no display now is let go for the center. A
-  double click on the panel's edge forgets its width. A family missing on this machine falls back to the first known.
+  dotfile sizes every terminal alike. The settings are a TOML table in `~/.delish/gui.toml`, a dotfile wut-config may
+  own, TOML so that an editor and wut-config know its format (delish's own `hosts` stays lines, written only by delish):
+  the window reads it again when its time changes, polled every 2 s (no watcher crate), and a write of its own reads
+  back as what it has. What the window remembers rather than is told, its place, size and maximized state and the side
+  panel's width, is `~/.delish/gui-state.toml`, so a drag never rewrites the dotfile; the place is kept once the window
+  rests half a second, and a place on no display now is let go for the center. A double click on the panel's edge
+  forgets its width. A family missing on this machine falls back to the first known.
 - **The icon** (`gui/assets`, drawn as `icon.svg`): resource 1 of the Windows program, which gpui loads for its windows;
   X11's window icon; on Linux written with a desktop entry to `~/.local/share` for Wayland, which finds a window's icon
   only by its app id. A program run bare on macOS has none: that needs an app bundle.

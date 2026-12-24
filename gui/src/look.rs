@@ -1,5 +1,5 @@
 //! How the window looks: a theme for it and its terminals, light, dark or as the system is, the terminals' font and
-//! size, and the side panel's side. They are settings, in `~/.delish/gui`, which the menu writes and anything else
+//! size, and the side panel's side. They are settings, in `~/.delish/gui.toml`, which the menu writes and anything else
 //! may: the window takes an edit to the file as it comes.
 
 use std::path::PathBuf;
@@ -176,7 +176,7 @@ pub enum Side {
     Right,
 }
 
-/// the look as chosen, the settings in `~/.delish/gui`
+/// the look as chosen, the settings in `~/.delish/gui.toml`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub appearance: Appearance,
@@ -249,69 +249,72 @@ fn theme_named(name: &str) -> Option<usize> {
     THEMES.iter().position(|t| t.name == name)
 }
 
-/// `key value` lines; a line that is not one, or a value out of bounds, is let go
+/// a TOML table; a key it does not know, or a value of the wrong kind or out of bounds, is let go, as is a file that
+/// is no TOML
 pub fn parse(text: &str) -> Look {
     let mut l = Look::default();
-    for (k, v) in lines(text) {
-        match k {
-            "theme" => {
-                if let Some((a, _)) = Appearance::ALL.iter().find(|(a, _)| a.word() == v) {
-                    l.appearance = *a;
-                }
-            }
-            "dark" => {
-                if let Some(i) = theme_named(v) {
-                    l.dark = i;
-                }
-            }
-            "light" => {
-                if let Some(i) = theme_named(v) {
-                    l.light = i;
-                }
-            }
-            "font" if !v.is_empty() => l.font = Some(v.to_string()),
-            "size" => {
-                if let Ok(s) = v.parse::<u32>()
-                    && SIZES.contains(&s)
-                {
-                    l.size = s;
-                }
-            }
-            "side" => match v {
-                "left" => l.side = Side::Left,
-                "right" => l.side = Side::Right,
-                _ => {}
-            },
-            _ => {}
-        }
+    let t = table(text);
+    let text_of = |k: &str| t.get(k).and_then(|v| v.as_str());
+    if let Some((a, _)) =
+        text_of("theme").and_then(|v| Appearance::ALL.iter().find(|(a, _)| a.word() == v))
+    {
+        l.appearance = *a;
+    }
+    if let Some(i) = text_of("dark").and_then(theme_named) {
+        l.dark = i;
+    }
+    if let Some(i) = text_of("light").and_then(theme_named) {
+        l.light = i;
+    }
+    if let Some(f) = text_of("font").filter(|f| !f.is_empty()) {
+        l.font = Some(f.to_string());
+    }
+    if let Some(s) = t
+        .get("size")
+        .and_then(|v| v.as_integer())
+        .and_then(|s| u32::try_from(s).ok())
+        .filter(|s| SIZES.contains(s))
+    {
+        l.size = s;
+    }
+    match text_of("side") {
+        Some("left") => l.side = Side::Left,
+        Some("right") => l.side = Side::Right,
+        _ => {}
     }
     l
 }
 
-fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    text.lines()
-        .filter_map(|line| line.trim().split_once(' '))
-        .map(|(k, v)| (k, v.trim()))
+fn table(text: &str) -> toml::Table {
+    text.parse().unwrap_or_default()
 }
 
 pub fn shown(l: &Look) -> String {
-    let mut out = format!(
-        "theme {}\ndark {}\nlight {}\n",
-        l.appearance.word(),
-        THEMES[l.dark].name,
-        THEMES[l.light].name
-    );
+    let side = match l.side {
+        Side::Left => "left",
+        Side::Right => "right",
+    };
+    let mut kv: Vec<(&str, toml::Value)> = vec![
+        ("theme", l.appearance.word().into()),
+        ("dark", THEMES[l.dark].name.into()),
+        ("light", THEMES[l.light].name.into()),
+    ];
     if let Some(f) = &l.font {
-        out.push_str(&format!("font {f}\n"));
+        kv.push(("font", f.as_str().into()));
     }
-    out.push_str(&format!("size {}\n", l.size));
-    if l.side == Side::Right {
-        out.push_str("side right\n");
-    }
-    out
+    kv.push(("size", i64::from(l.size).into()));
+    kv.push(("side", side.into()));
+    lines_of(kv)
 }
 
-/// what the window keeps of itself between runs, in `~/.delish/gui-state`, apart from the settings so that moving
+/// `key = value` lines in the order given, each value quoted as TOML has it
+fn lines_of(kv: Vec<(&str, toml::Value)>) -> String {
+    kv.into_iter()
+        .map(|(k, v)| format!("{k} = {v}\n"))
+        .collect()
+}
+
+/// what the window keeps of itself between runs, in `~/.delish/gui-state.toml`, apart from the settings so that moving
 /// the window never rewrites them
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -326,57 +329,58 @@ pub struct State {
 pub const WIDTH: f32 = 320.;
 
 pub fn parse_state(text: &str) -> State {
-    let mut st = State::default();
-    for (k, v) in lines(text) {
-        match k {
-            "width" => {
-                st.width = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|w| (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(w))
-            }
-            "window" => {
-                let n: Vec<f32> = v.split(' ').filter_map(|n| n.parse().ok()).collect();
-                if let [x, y, w, h] = n[..]
-                    && w >= 200.
-                    && h >= 150.
-                {
-                    st.window = Some([x, y, w, h]);
-                }
-            }
-            "maximized" => st.maximized = v == "yes",
-            _ => {}
-        }
+    let t = table(text);
+    let number = |v: &toml::Value| v.as_float().or_else(|| v.as_integer().map(|i| i as f64));
+    let width = t
+        .get("width")
+        .and_then(number)
+        .map(|w| w as f32)
+        .filter(|w| (crate::side::WIDTH.0..=crate::side::WIDTH.1).contains(w));
+    let window = t
+        .get("window")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(number)
+                .map(|n| n as f32)
+                .collect::<Vec<_>>()
+        })
+        .and_then(|n| match n[..] {
+            [x, y, w, h] if w >= 200. && h >= 150. => Some([x, y, w, h]),
+            _ => None,
+        });
+    let maximized = t.get("maximized").and_then(|v| v.as_bool()) == Some(true);
+    State {
+        width,
+        window,
+        maximized,
     }
-    st
 }
 
 pub fn shown_state(st: &State) -> String {
-    let mut out = String::new();
+    let mut kv: Vec<(&str, toml::Value)> = Vec::new();
     if let Some(w) = st.width {
-        out.push_str(&format!("width {}\n", w.round()));
+        kv.push(("width", i64::from(w.round() as i32).into()));
     }
-    if let Some([x, y, w, h]) = st.window {
-        out.push_str(&format!(
-            "window {} {} {} {}\n",
-            x.round(),
-            y.round(),
-            w.round(),
-            h.round()
-        ));
+    if let Some(win) = st.window {
+        let n: Vec<toml::Value> = win
+            .iter()
+            .map(|n| i64::from(n.round() as i32).into())
+            .collect();
+        kv.push(("window", n.into()));
     }
     if st.maximized {
-        out.push_str("maximized yes\n");
+        kv.push(("maximized", true.into()));
     }
-    out
+    lines_of(kv)
 }
 
 fn path() -> PathBuf {
-    delish::sock::dir().join("gui")
+    delish::sock::dir().join("gui.toml")
 }
 
 fn state_path() -> PathBuf {
-    delish::sock::dir().join("gui-state")
+    delish::sock::dir().join("gui-state.toml")
 }
 
 /// what the window kept of itself last
@@ -588,9 +592,17 @@ mod tests {
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
-        let odd = parse("theme dim\ndark Paisley\nsize 99\nfont \nnonsense\nwidth 300\nside up\n");
+        let odd = parse(
+            "theme = \"dim\"\ndark = \"Paisley\"\nsize = 99\nfont = \"\"\nnonsense = 1\nside = \"up\"\n",
+        );
         assert_eq!(odd, Look::default());
-        let crossed = parse("dark Tokyo Night Day\nlight Tokyo Night Moon\n");
+        assert_eq!(
+            parse("size = \"12\"\n"),
+            Look::default(),
+            "a number as text"
+        );
+        assert_eq!(parse("theme dark\n"), Look::default(), "no TOML");
+        let crossed = parse("dark = \"Tokyo Night Day\"\nlight = \"Tokyo Night Moon\"\n");
         let named = |i: usize| THEMES[i].name;
         assert_eq!(
             (named(crossed.dark), named(crossed.light)),
@@ -615,6 +627,18 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_are_written_as_toml() {
+        assert_eq!(
+            shown(&Look {
+                font: Some("Hack Nerd Font Mono".into()),
+                size: 10,
+                ..Look::default()
+            }),
+            "theme = \"system\"\ndark = \"Tokyo Night Night\"\nlight = \"Tokyo Night Day\"\nfont = \"Hack Nerd Font Mono\"\nsize = 10\nside = \"left\"\n"
+        );
+    }
+
+    #[test]
     fn the_windows_state_is_kept_apart_and_only_within_bounds() {
         let st = State {
             width: Some(300.),
@@ -622,10 +646,18 @@ mod tests {
             maximized: true,
         };
         assert_eq!(parse_state(&shown_state(&st)), st);
-        assert_eq!(parse_state("width 5\nwindow 1 2 3 4\n"), State::default());
         assert_eq!(
-            parse_state("theme Tokyo Night\nwindow 1 2\n"),
+            parse_state("width = 5\nwindow = [1, 2, 3, 4]\n"),
             State::default()
+        );
+        assert_eq!(parse_state("window = [1, 2]\n"), State::default());
+        assert_eq!(
+            parse_state("width = 300.5\nmaximized = true\n"),
+            State {
+                width: Some(300.5),
+                window: None,
+                maximized: true
+            }
         );
     }
 
