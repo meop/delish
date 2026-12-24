@@ -572,7 +572,7 @@ The window draws its own title bar: the top row holds the side panel's button, w
 `☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
 there). With the panel on the right, its two buttons go to the right, the other way round. Drag the row's empty room to
 move the window; click it twice to maximize. `☰` has Theme (System, Dark or Light), Color dark and Color light (the
-colors drawn in each: Tokyo Night, Day, Moon and Storm), Font (this machine's monospaced families), Font size (in
+colors drawn in each: Tokyo Night Day, Moon, Night and Storm), Font (this machine's monospaced families), Font size (in
 points, as other terminals count them), Panel (Left or Right) and About.
 
 The settings are `~/.delish/gui`, a setting a line, which `☰` writes and which may be written by anything else, as a

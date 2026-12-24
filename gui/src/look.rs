@@ -39,26 +39,6 @@ pub struct Palette {
 
 pub const THEMES: &[Palette] = &[
     Palette {
-        name: "Tokyo Night",
-        dark: true,
-        bg: 0x1a1b26,
-        panel: 0x16161e,
-        raised: 0x292e42,
-        hover: 0x232433,
-        line: 0x292e42,
-        fg: 0xc0caf5,
-        dim: 0x565f89,
-        accent: 0x7aa2f7,
-        heading: 0xbb9af7,
-        good: 0x9ece6a,
-        bad: 0xf7768e,
-        stirred: 0xff9e64,
-        ansi: [
-            0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-            0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
-        ],
-    },
-    Palette {
         name: "Tokyo Night Day",
         dark: false,
         bg: 0xe1e2e7,
@@ -96,6 +76,26 @@ pub const THEMES: &[Palette] = &[
         ansi: [
             0x1b1d2b, 0xff757f, 0xc3e88d, 0xffc777, 0x82aaff, 0xc099ff, 0x86e1fc, 0x828bb8,
             0x444a73, 0xff8d94, 0xc7fb6d, 0xffd8ab, 0x9ab8ff, 0xcaabff, 0xb2ebff, 0xc8d3f5,
+        ],
+    },
+    Palette {
+        name: "Tokyo Night Night",
+        dark: true,
+        bg: 0x1a1b26,
+        panel: 0x16161e,
+        raised: 0x292e42,
+        hover: 0x232433,
+        line: 0x292e42,
+        fg: 0xc0caf5,
+        dim: 0x565f89,
+        accent: 0x7aa2f7,
+        heading: 0xbb9af7,
+        good: 0x9ece6a,
+        bad: 0xf7768e,
+        stirred: 0xff9e64,
+        ansi: [
+            0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+            0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
         ],
     },
     Palette {
@@ -198,8 +198,8 @@ impl Default for Look {
     fn default() -> Self {
         Look {
             appearance: Appearance::System,
-            dark: 0,
-            light: 1,
+            dark: 2,
+            light: 0,
             font: None,
             size: if cfg!(target_os = "macos") { 14 } else { 10 },
             side: Side::Left,
@@ -640,17 +640,18 @@ mod tests {
     }
 
     #[test]
-    fn the_themes_are_tokyo_night_and_its_day_moon_and_storm_in_that_order() {
+    fn the_themes_are_tokyo_nights_four_styles_by_name() {
         let names: Vec<_> = THEMES.iter().map(|t| t.name).collect();
         assert_eq!(
             names,
             [
-                "Tokyo Night",
                 "Tokyo Night Day",
                 "Tokyo Night Moon",
+                "Tokyo Night Night",
                 "Tokyo Night Storm"
             ]
         );
+        assert_eq!(THEMES[Look::default().dark].name, "Tokyo Night Night");
         let l = Look::default();
         assert!(THEMES[l.dark].dark && !THEMES[l.light].dark);
     }
