@@ -55,7 +55,7 @@ pub fn item(
     })
 }
 
-/// the ☰ menu: the look, the side panel's side, and About
+/// the ☰ menu: the theme and its colors, the font, the panel's side, and About
 pub fn main_menu(
     menu: PopupMenu,
     _: &WeakEntity<Workspace>,
@@ -67,7 +67,24 @@ pub fn main_menu(
     let fonts = cx.global::<look::Fonts>().0.clone();
     let (size, family) = (l.size, l.family.to_string());
     let (dark, light, appearance, side) = (l.dark, l.light, l.appearance, l.side);
-    menu.submenu("Font", window, cx, move |mut m, _, _| {
+    menu.submenu("Theme", window, cx, move |mut m, _, _| {
+        for (a, label) in look::Appearance::ALL {
+            m = m.item(
+                PopupMenuItem::new(label)
+                    .checked(a == appearance)
+                    .on_click(move |_, _, cx| look::set(cx, |l| l.appearance = a)),
+            );
+        }
+        m
+    })
+    .submenu("Color dark", window, cx, move |m, _, _| {
+        colors(m, dark, |l, i| l.dark = i)
+    })
+    .submenu("Color light", window, cx, move |m, _, _| {
+        colors(m, light, |l, i| l.light = i)
+    })
+    .separator()
+    .submenu("Font", window, cx, move |mut m, _, _| {
         m = m.max_h(px(420.)).scrollable(true);
         if fonts.is_empty() {
             return m.item(PopupMenuItem::new("finding the fonts…").disabled(true));
@@ -93,36 +110,7 @@ pub fn main_menu(
         }
         m
     })
-    .submenu("Theme", window, cx, move |mut m, _, _| {
-        for want_dark in [true, false] {
-            if !want_dark {
-                m = m.separator();
-            }
-            for (i, t) in THEMES
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.dark == want_dark)
-            {
-                m = m.item(
-                    PopupMenuItem::new(t.name)
-                        .checked(i == dark || i == light)
-                        .on_click(move |_, _, cx| look::set(cx, |l| l.choose(i))),
-                );
-            }
-        }
-        m
-    })
-    .submenu("Appearance", window, cx, move |mut m, _, _| {
-        for (a, label) in look::Appearance::ALL {
-            m = m.item(
-                PopupMenuItem::new(label)
-                    .checked(a == appearance)
-                    .on_click(move |_, _, cx| look::set(cx, |l| l.appearance = a)),
-            );
-        }
-        m
-    })
-    .submenu("Side panel", window, cx, move |mut m, _, _| {
+    .submenu("Panel", window, cx, move |mut m, _, _| {
         for (s, label) in [(look::Side::Left, "Left"), (look::Side::Right, "Right")] {
             m = m.item(
                 PopupMenuItem::new(label)
@@ -134,6 +122,18 @@ pub fn main_menu(
     })
     .separator()
     .item(PopupMenuItem::new("About").on_click(|_, window, cx| about(window, cx)))
+}
+
+/// every color, the one in this slot checked
+fn colors(mut m: PopupMenu, now: usize, slot: fn(&mut look::Look, usize)) -> PopupMenu {
+    for (i, t) in THEMES.iter().enumerate() {
+        m = m.item(
+            PopupMenuItem::new(t.name)
+                .checked(i == now)
+                .on_click(move |_, _, cx| look::set(cx, |l| slot(l, i))),
+        );
+    }
+    m
 }
 
 /// the `layouts` heading's menu
@@ -156,15 +156,41 @@ pub fn new_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     opened(cx);
-    let mut menu = menu;
+    new_items(menu, ws, host, None)
+}
+
+/// New tab, New pane down and New pane right, in the layout `oid` shown first when it is given
+fn new_items(
+    mut menu: PopupMenu,
+    ws: &WeakEntity<Workspace>,
+    host: Option<String>,
+    oid: Option<u64>,
+) -> PopupMenu {
     for (label, place) in NEW {
         let host = host.clone();
         menu = menu.item(item(label, ws, move |w, window, cx| {
+            if let Some(oid) = oid {
+                w.show_open(oid, window, cx);
+            }
             let target = Target::New { host: host.clone() };
             w.add(target, place, window, cx)
         }));
     }
     menu
+}
+
+/// the menu of the room where no layout or no pane is: a new shell, or a new layout when none is open
+pub fn empty_menu(
+    menu: PopupMenu,
+    ws: &WeakEntity<Workspace>,
+    open: bool,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if open {
+        new_menu(menu, ws, None, cx)
+    } else {
+        layouts_menu(menu, ws, cx)
+    }
 }
 
 const NEW: [(&str, Place); 3] = [
@@ -191,18 +217,17 @@ pub fn pane_menu(
             w.beside(id, place, window, cx)
         }));
     }
-    let sized = ws.clone();
-    menu = menu
-        .separator()
-        .submenu("Size", window, cx, move |m, _, _| {
-            size_menu(m, &sized, root.as_ref(), id)
-        });
+    menu = menu.separator();
     if let Some(g) = group {
         let ws = ws.clone();
         menu = menu.submenu("Arrange", window, cx, move |m, _, _| {
             arrange_menu(m, &ws, &g)
         });
     }
+    let sized = ws.clone();
+    menu = menu.submenu("Size", window, cx, move |m, _, _| {
+        size_menu(m, &sized, root.as_ref(), id)
+    });
     menu.separator()
         .item(item("Rename", ws, move |w, window, cx| {
             if let Some((name, host)) = w.cur().and_then(|o| o.pane_session(id, cx)) {
@@ -281,8 +306,7 @@ fn arrange_menu(mut m: PopupMenu, ws: &WeakEntity<Workspace>, group: &Node) -> P
     m
 }
 
-/// a split's or tab group's menu: how it is arranged, its splits evened out, its name when a tab shows it, and it
-/// left or its sessions closed
+/// a split's or tab group's menu: how it is arranged, its splits evened out, and it left or its sessions closed
 pub fn group_menu(
     menu: PopupMenu,
     ws: &WeakEntity<Workspace>,
@@ -295,7 +319,6 @@ pub fn group_menu(
     let Some(n) = root.as_ref().and_then(|r| r.find(id)).cloned() else {
         return menu;
     };
-    let tabbed = root.as_ref().is_some_and(|r| side::in_tabs(r, id));
     let even = arrange::even(&n).is_empty();
     let (a, s) = (ws.clone(), ws.clone());
     let menu = menu
@@ -306,13 +329,6 @@ pub fn group_menu(
             auto_menu(m, &s, even, move |w, cx| w.even(Some(id), cx))
         })
         .separator();
-    let menu = if tabbed {
-        menu.item(item("Rename", ws, move |w, window, cx| {
-            w.rename_node(id, window, cx)
-        }))
-    } else {
-        menu
-    };
     menu.item(item("Leave", ws, move |w, _, cx| {
         w.edit(Edit::Remove { node: id });
         cx.notify();
@@ -322,7 +338,7 @@ pub fn group_menu(
     }))
 }
 
-/// a layout's menu: evened out when open, renamed, left when open, or closed
+/// a layout's menu: when open, a new shell in it and it evened out; it renamed, left when open, or closed
 pub fn layout_menu(
     menu: PopupMenu,
     ws: &WeakEntity<Workspace>,
@@ -336,6 +352,9 @@ pub fn layout_menu(
     let (n, h) = (name.to_string(), host.to_string());
     let (n2, h2) = (n.clone(), h.clone());
     let mut menu = menu;
+    if open.is_some() {
+        menu = new_items(menu, ws, None, open).separator();
+    }
     if let Some(id) = open {
         let even = ws
             .upgrade()
@@ -382,17 +401,14 @@ pub fn about(window: &mut Window, cx: &mut App) {
                 )
                 .child(div().flex_1().child(value))
         };
-        alert.title("About").description(
+        alert.title("About").ok_text("Close").description(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_1()
                 .text_sm()
                 .child(row("Product", "delish".into()))
-                .child(row(
-                    "Description",
-                    "Login shells on every machine you own".into(),
-                ))
+                .child(row("Description", "Desktop Login Shell".into()))
                 .child(row(
                     "Version",
                     format!(

@@ -86,7 +86,10 @@ impl Workspace {
                     let focused = o.focused == Some(tab);
                     let title = match &t.kind {
                         Kind::Pane(leaf) => pane_title(o, tab, leaf, cx),
-                        _ => t.name.clone(),
+                        _ => match active_pane(t, o.focused) {
+                            Some((id, leaf)) => pane_title(o, id, leaf, cx),
+                            None => String::new(),
+                        },
                     };
                     let carried = match &t.kind {
                         Kind::Pane(leaf) => Carried::Pane {
@@ -458,6 +461,22 @@ fn pane_title(o: &Open, id: NodeId, leaf: &Leaf, cx: &App) -> String {
     }
 }
 
+/// the pane a group's tab is named for: the focused one when it is in the group, else the first shown
+fn active_pane(n: &Node, focused: Option<NodeId>) -> Option<(NodeId, &Leaf)> {
+    let leaves = n.leaves();
+    if let Some(hit) = leaves.iter().find(|(id, _)| Some(*id) == focused) {
+        return Some(*hit);
+    }
+    fn shown(n: &Node) -> Option<(NodeId, &Leaf)> {
+        match &n.kind {
+            Kind::Pane(leaf) => Some((n.id, leaf)),
+            Kind::Split { parts, .. } => parts.first().and_then(shown),
+            Kind::Tabs { active, tabs } => tabs.get(*active).and_then(shown),
+        }
+    }
+    shown(n)
+}
+
 /// the part of a pane a drop in its zone would take, shaded
 fn zone_shade(z: Zone, p: &Palette) -> Div {
     let d = div().absolute().bg(look::hsla(p.accent).opacity(0.25));
@@ -512,11 +531,15 @@ impl Render for Workspace {
                 .justify_center()
                 .text_color(rgb(p.dim))
                 .child(match cur {
-                    Some(o) if o.view.is_some() => "drag a session here",
+                    Some(o) if o.view.is_some() => "right-click for a new tab",
                     Some(_) => "joining a layout…",
-                    None => "right-click layouts for a new one",
+                    None => "right-click for a new layout",
                 })
                 .on_drop(cx.listener(|w, c: &Carried, window, cx| w.drop_in_empty(c, window, cx)))
+                .context_menu({
+                    let (ws, open) = (cx.entity().downgrade(), cur.is_some());
+                    move |menu, _, cx| menus::empty_menu(menu, &ws, open, cx)
+                })
                 .into_any_element(),
         };
         let side = self.sidebar_shown.then(|| {
@@ -601,5 +624,50 @@ impl Render for Workspace {
             } else {
                 div().flex().flex_1().min_h_0().children(side).child(layout)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_pane;
+    use delish::layout::{Kind, Leaf, Node};
+
+    fn pane(id: u32, n: u8) -> Node {
+        Node {
+            id,
+            name: String::new(),
+            kind: Kind::Pane(Leaf {
+                sid: [n; 16],
+                host: [1; 32],
+                label: format!("s{n}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_groups_tab_is_named_for_its_focused_pane_else_the_first_shown() {
+        let group = Node {
+            id: 9,
+            name: String::new(),
+            kind: Kind::Split {
+                across: true,
+                parts: vec![
+                    Node {
+                        id: 8,
+                        name: String::new(),
+                        kind: Kind::Tabs {
+                            active: 1,
+                            tabs: vec![pane(1, 1), pane(2, 2)],
+                        },
+                    },
+                    pane(3, 3),
+                ],
+                sizes: vec![500, 500],
+            },
+        };
+        let label = |f| active_pane(&group, f).map(|(_, l)| l.label.clone());
+        assert_eq!(label(Some(3)).as_deref(), Some("s3"));
+        assert_eq!(label(None).as_deref(), Some("s2"), "the tab shown");
+        assert_eq!(label(Some(77)).as_deref(), Some("s2"), "focus elsewhere");
     }
 }

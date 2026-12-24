@@ -231,23 +231,6 @@ impl Look {
             Appearance::System => self.light,
         }
     }
-
-    /// a theme chosen: drawn in its own appearance, or the system's when it follows the system
-    pub fn choose(&mut self, theme: usize) {
-        let dark = THEMES[theme].dark;
-        if dark {
-            self.dark = theme;
-        } else {
-            self.light = theme;
-        }
-        if self.appearance != Appearance::System {
-            self.appearance = if dark {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            };
-        }
-    }
 }
 
 /// whether the system draws its windows dark
@@ -271,7 +254,7 @@ pub fn parse(text: &str) -> Look {
     let mut l = Look::default();
     for (k, v) in lines(text) {
         match k {
-            "appearance" => {
+            "theme" => {
                 if let Some((a, _)) = Appearance::ALL.iter().find(|(a, _)| a.word() == v) {
                     l.appearance = *a;
                 }
@@ -313,7 +296,7 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
 
 pub fn shown(l: &Look) -> String {
     let mut out = format!(
-        "appearance {}\ndark {}\nlight {}\n",
+        "theme {}\ndark {}\nlight {}\n",
         l.appearance.word(),
         THEMES[l.dark].name,
         THEMES[l.light].name
@@ -605,8 +588,7 @@ mod tests {
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
-        let odd =
-            parse("appearance dim\ndark Paisley\nsize 99\nfont \nnonsense\nwidth 300\nside up\n");
+        let odd = parse("theme dim\ndark Paisley\nsize 99\nfont \nnonsense\nwidth 300\nside up\n");
         assert_eq!(odd, Look::default());
         let crossed = parse("dark Tokyo Night Day\nlight Tokyo Night Moon\n");
         assert_eq!(
@@ -629,16 +611,6 @@ mod tests {
         assert_eq!(l.theme(true), 1);
         l.appearance = Appearance::Dark;
         assert_eq!(l.theme(false), 3);
-    }
-
-    #[test]
-    fn a_theme_chosen_takes_its_appearances_place_and_switches_to_it_unless_following_the_system() {
-        let mut l = Look::default();
-        l.choose(2);
-        assert_eq!((l.dark, l.appearance), (2, Appearance::System));
-        l.appearance = Appearance::Dark;
-        l.choose(1);
-        assert_eq!((l.light, l.dark, l.appearance), (1, 2, Appearance::Light));
     }
 
     #[test]

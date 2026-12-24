@@ -70,11 +70,11 @@ pub fn pane_of(root: &Node, sid: Sid) -> Option<NodeId> {
 }
 
 /// what a group's row says it is: tabs, or panes, with whether they go across
-pub fn kind_word(k: &Kind) -> (&'static str, Option<bool>) {
+pub fn kind_word(k: &Kind) -> &'static str {
     match k {
-        Kind::Pane(_) => ("", None),
-        Kind::Split { across, .. } => ("panes", Some(*across)),
-        Kind::Tabs { .. } => ("tabs", None),
+        Kind::Pane(_) => "",
+        Kind::Split { .. } => "panes",
+        Kind::Tabs { .. } => "tabs",
     }
 }
 
@@ -106,22 +106,6 @@ pub fn row_place(root: &Node, at: NodeId, after: bool) -> (NodeId, Put) {
         _ => Put::Tab { after },
     };
     (at, put)
-}
-
-/// whether a node is a tab, where its name is shown
-pub fn in_tabs(root: &Node, id: NodeId) -> bool {
-    fn go(n: &Node, id: NodeId) -> Option<bool> {
-        for c in n.children() {
-            if c.id == id {
-                return Some(matches!(n.kind, Kind::Tabs { .. }));
-            }
-            if let Some(found) = go(c, id) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    go(root, id).unwrap_or(false)
 }
 
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName, p: &Palette) -> Stateful<Div> {
@@ -508,7 +492,6 @@ impl Workspace {
             }
             Kind::Split { parts: kids, .. } | Kind::Tabs { tabs: kids, .. } => {
                 let folded = self.is_folded(&key, false);
-                let tabbed = o.root().is_some_and(|r| in_tabs(r, id));
                 let carried = Carried::Section {
                     node: n.clone(),
                     from: shown.then_some(id),
@@ -516,21 +499,10 @@ impl Workspace {
                 };
                 let label = carried.label();
                 let k = key.clone();
-                let (word, way) = kind_word(&n.kind);
+                let word = kind_word(&n.kind);
                 out.push(
                     row(self, Some((folded, false)), cx)
                         .child(div().flex_none().text_color(rgb(p.dim)).child(word))
-                        .when_some(way, |d, across| {
-                            let icon = if across {
-                                IconName::ArrowRight
-                            } else {
-                                IconName::ArrowDown
-                            };
-                            d.child(Icon::new(icon).size_3().text_color(rgb(p.dim)))
-                        })
-                        .when(tabbed, |d| {
-                            d.child(div().flex_1().min_w_0().truncate().child(n.name.clone()))
-                        })
                         .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
                         .on_drag(carried, move |_, _, _, cx| {
                             cx.new(|_| Carrying(label.clone()))
@@ -721,29 +693,6 @@ impl Workspace {
         );
     }
 
-    /// a split's or tab group's name, which its tab shows
-    pub fn rename_node(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(now) = self
-            .shown_root()
-            .and_then(|r| r.find(id).map(|n| n.name.clone()))
-        else {
-            return;
-        };
-        let ws = cx.entity().downgrade();
-        ask_name(
-            format!("Rename {now}"),
-            now,
-            move |name, cx| {
-                let _ = ws.update(cx, |w, cx| {
-                    w.edit(Edit::Rename { node: id, name });
-                    cx.notify();
-                });
-            },
-            window,
-            cx,
-        );
-    }
-
     /// a session ended, for every client, once asked: through its pane when there is one, else through a stream of
     /// its own to it by sid, which no other session's name can mistake
     pub fn close_session(
@@ -913,7 +862,7 @@ fn session_menu(menu: PopupMenu, ws: &WeakEntity<Workspace>, s: &Listed, here: b
 
 #[cfg(test)]
 mod tests {
-    use super::{in_tabs, kind_word, pane_of, parent_of, row_place, shows};
+    use super::{kind_word, pane_of, parent_of, row_place, shows};
     use crate::{Place, placed};
     use delish::layout::Put;
     use delish::layout::{Edit, Leaf, Tree};
@@ -943,10 +892,10 @@ mod tests {
     fn a_group_row_says_it_is_tabs_or_panes_and_which_way_they_go() {
         let t = tree();
         let root = t.root.as_ref().unwrap();
-        assert_eq!(kind_word(&root.kind), ("panes", Some(true)));
+        assert_eq!(kind_word(&root.kind), "panes");
         let tabs = &root.children()[1];
-        assert_eq!(kind_word(&tabs.kind), ("tabs", None));
-        assert_eq!(kind_word(&root.children()[0].kind), ("", None));
+        assert_eq!(kind_word(&tabs.kind), "tabs");
+        assert_eq!(kind_word(&root.children()[0].kind), "");
     }
 
     #[test]
@@ -983,20 +932,6 @@ mod tests {
             ),
             "the root's row puts it last in the root"
         );
-    }
-
-    #[test]
-    fn a_group_is_named_in_the_list_only_when_a_tab_shows_its_name() {
-        let t = tree();
-        let root = t.root.as_ref().unwrap();
-        let tabs = &root.children()[1];
-        assert!(!in_tabs(root, root.id));
-        assert!(
-            !in_tabs(root, tabs.id),
-            "the tab group is a part of a split"
-        );
-        assert!(in_tabs(root, tabs.children()[1].id), "the split is a tab");
-        assert!(in_tabs(root, tabs.children()[0].id));
     }
 
     #[test]

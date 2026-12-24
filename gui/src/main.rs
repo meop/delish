@@ -341,6 +341,49 @@ fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
     )
 }
 
+/// a node moved where `put` says beside `at`. When `at` is in it, as a tab dropped on its own pane, it goes beside its
+/// own group instead; it is already a tab there, and the whole layout goes nowhere
+fn moved(root: &Node, node: NodeId, at: NodeId, put: Put) -> Result<Edit, String> {
+    let Some(n) = root.find(node) else {
+        return Err("what was dragged is no longer in the layout".into());
+    };
+    if n.find(at).is_none() {
+        return Ok(Edit::Move { node, at, put });
+    }
+    if matches!(put, Put::Tab { .. }) {
+        return Err("it is there already".into());
+    }
+    match side::parent_of(root, node) {
+        Some(group) => Ok(Edit::Move {
+            node,
+            at: group.id,
+            put,
+        }),
+        None => Err("the whole layout cannot move beside itself".into()),
+    }
+}
+
+/// a tree on one line for the log: each node's id, a pane's session name, a group's way and its parts, `*` on the
+/// tab shown
+fn outline(n: &Node) -> String {
+    match &n.kind {
+        Kind::Pane(leaf) => format!("{}#{}", leaf.label, n.id),
+        Kind::Split { across, parts, .. } => {
+            let way = if *across { "right" } else { "down" };
+            let parts: Vec<String> = parts.iter().map(outline).collect();
+            format!("{way}#{}[{}]", n.id, parts.join(" "))
+        }
+        Kind::Tabs { active, tabs } => {
+            let tabs: Vec<String> = tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| outline(t) + if i == *active { "*" } else { "" })
+                .collect();
+            format!("tabs#{}[{}]", n.id, tabs.join(" "))
+        }
+    }
+}
+
 /// where a node moved onto a pane's zone goes beside it
 fn put_in(zone: Zone) -> Put {
     match zone {
@@ -708,6 +751,7 @@ impl Workspace {
                 false
             }
             owner::Heard::Unedited(why, edit) => {
+                log(&format!("an edit was refused: {why}: {edit:?}"));
                 if let Some(o) = self.by(id)
                     && let Some(sid) = placed_sid(&edit)
                 {
@@ -1016,15 +1060,23 @@ impl Workspace {
         self.edit(first(head.clone()));
     }
 
-    /// a node of the layout shown moved beside `at`, its panes kept as they are; never into itself
+    /// a node of the layout shown moved beside `at`, its panes kept as they are; onto itself, beside its group
     fn move_to(&mut self, node: NodeId, at: NodeId, put: Put, cx: &mut Context<Self>) {
-        match self
-            .shown_root()
-            .and_then(|r| r.find(node).map(|n| n.find(at).is_some()))
-        {
-            Some(false) => self.edit(Edit::Move { node, at, put }),
-            Some(true) => {}
-            None => self.said = Some("what was dragged is no longer in the layout".into()),
+        let Some(root) = self.shown_root() else {
+            return;
+        };
+        let got = moved(&root, node, at, put);
+        log(&format!(
+            "drag: #{node} onto #{at} {put:?} in {}: {}",
+            outline(&root),
+            match &got {
+                Ok(e) => format!("{e:?}"),
+                Err(why) => why.clone(),
+            }
+        ));
+        match got {
+            Ok(e) => self.edit(e),
+            Err(why) => self.said = Some(why),
         }
         cx.notify();
     }
@@ -1041,6 +1093,7 @@ impl Workspace {
         let Some(root) = self.shown_root() else {
             return;
         };
+        log(&format!("drop: {} onto #{at} {put:?}", c.label()));
         match c.within(self.cur().map(|o| o.id)) {
             Carried::Session(leaf) => self.edit(joined(&root, at, put, leaf)),
             Carried::Pane { node, .. }
@@ -1600,8 +1653,8 @@ fn main() {
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, Zone, asked,
-        default_layout, dragged, focus_step, hidden_leaves, joined, listed_layouts, placed,
-        placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
+        default_layout, dragged, focus_step, hidden_leaves, joined, listed_layouts, moved, outline,
+        placed, placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
     };
     use delish::layout::{Edit, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
@@ -1928,6 +1981,74 @@ mod tests {
         assert_eq!(v, [4, 2, 3, 1]);
         reorder(&mut v, 1, 9);
         assert_eq!(v, [4, 2, 3, 1], "past the end, nothing");
+    }
+
+    /// two tabs, s1 and s2, s2 shown
+    fn two_tabs() -> Tree {
+        let mut t = Tree::default();
+        t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
+        let s1 = t.leaves()[0].0;
+        t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
+        t
+    }
+
+    #[test]
+    fn a_tab_dropped_down_on_its_own_pane_goes_under_its_group() {
+        let mut t = two_tabs();
+        let root = t.root.clone().unwrap();
+        let s2 = t.leaves()[1].0;
+        let down = put_in(Zone::Bottom);
+        let e = moved(&root, s2, s2, down).unwrap();
+        assert_eq!(
+            e,
+            Edit::Move {
+                node: s2,
+                at: root.id,
+                put: down
+            }
+        );
+        t.apply(e).unwrap();
+        let root = t.root.clone().unwrap();
+        assert!(matches!(root.kind, Kind::Split { across: false, .. }));
+        let names: Vec<_> = t.leaves().iter().map(|(_, l)| l.label.clone()).collect();
+        assert_eq!(names, ["s1", "s2"], "s2 under s1");
+    }
+
+    #[test]
+    fn a_tab_dropped_on_another_pane_goes_beside_that_pane() {
+        let t = two_tabs();
+        let root = t.root.clone().unwrap();
+        let (s1, s2) = (t.leaves()[0].0, t.leaves()[1].0);
+        let right = put_in(Zone::Right);
+        assert_eq!(
+            moved(&root, s1, s2, right),
+            Ok(Edit::Move {
+                node: s1,
+                at: s2,
+                put: right
+            })
+        );
+    }
+
+    #[test]
+    fn a_drop_that_would_change_nothing_says_why() {
+        let t = two_tabs();
+        let root = t.root.clone().unwrap();
+        let s2 = t.leaves()[1].0;
+        assert!(moved(&root, s2, s2, put_in(Zone::Middle)).is_err());
+        assert!(moved(&root, root.id, s2, put_in(Zone::Left)).is_err());
+        assert!(moved(&root, 999, s2, put_in(Zone::Left)).is_err());
+    }
+
+    #[test]
+    fn the_log_has_a_tree_on_one_line() {
+        let t = two_tabs();
+        let root = t.root.clone().unwrap();
+        let (s1, s2) = (t.leaves()[0].0, t.leaves()[1].0);
+        assert_eq!(
+            outline(&root),
+            format!("tabs#{}[s1#{s1} s2#{s2}*]", root.id)
+        );
     }
 
     #[test]

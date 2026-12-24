@@ -571,17 +571,16 @@ session named is put in it beside the others; a command after `--` is for the la
 The window draws its own title bar: the top row holds the side panel's button, which hides it and shows it again, then
 `☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
 there). With the panel on the right, its two buttons go to the right, the other way round. Drag the row's empty room to
-move the window; click it twice to maximize. `☰` has Font (this machine's monospaced families), Font size (in points, as
-other terminals count them), Theme (Tokyo Night, Moon and Storm, then Day), Appearance (System, Light or Dark), Side
-panel (Left or Right) and About.
+move the window; click it twice to maximize. `☰` has Theme (System, Dark or Light), Color dark and Color light (the
+colors drawn in each: Tokyo Night, Moon and Storm, then Day), Font (this machine's monospaced families), Font size (in
+points, as other terminals count them), Panel (Left or Right) and About.
 
 The settings are `~/.delish/gui`, a setting a line, which `☰` writes and which may be written by anything else, as a
 dotfile: the window takes an edit to it within two seconds. A line it does not know is let go. `dark` and `light` are
-the themes drawn in each appearance; with `appearance system` the window follows the system's. Choosing a theme sets its
-appearance's, and switches to it unless the window follows the system.
+the colors drawn in each theme; with `theme system` the window follows the system's.
 
 ```text
-appearance system
+theme system
 dark Tokyo Night Moon
 light Tokyo Night Day
 font Hack Nerd Font Mono
@@ -596,36 +595,38 @@ under `~/.local/share` when they differ (a build run from its `target` folder le
 shows it with its icon.
 
 The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
-the window as it is laid out, its groups of tabs or panes (an arrow says which way the panes go) top to bottom as they
-are left to right, and any other by its sessions. `sessions` has every host with its sessions, a dot on those in the
-layout shown, each session's command cut to its row and whole when the pointer rests on it. A session or pane is named
-`name@host` everywhere.
+the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and
+any other by its sessions. `sessions` has every host with its sessions, a dot on those in the layout shown, each
+session's command cut to its row and whole when the pointer rests on it. A session or pane is named `name@host`
+everywhere; a tab holding a group is named for its pane in focus, else the one it shows first.
 
 Click a layout to open it in a tab, or show it when it is open; a pane in a tree to show it; a session to show its pane,
 or to join it in a tab when the layout shown has none. Drag onto a pane a session, a pane by its title or tab, or a
 group from a tree or its tab: near a side it goes beside the pane there, in the middle in a tab with it, and a group's
 other sessions follow in tabs after its first. Drag onto a row of the shown layout's tree and it goes before or after
-that row's node, as the top or bottom half of the row is under the pointer. Drag a tab onto another tab of its group, or
-a layout's tab onto another, to put it there. Drag a layout, a group or a session onto the empty room of the top row to
-open it there, a group or session as a new layout of its own. Within the layout shown a pane or group dragged is moved,
-its panes as they were; from elsewhere its sessions are joined, and stay where they were.
+that row's node, as the top or bottom half of the row is under the pointer. A tab dragged onto its own pane goes beside
+its group, so two tabs become two panes. Drag a tab onto another tab of its group, or a layout's tab onto another, to
+put it there. Drag a layout, a group or a session onto the empty room of the top row to open it there, a group or
+session as a new layout of its own. Within the layout shown a pane or group dragged is moved, its panes as they were;
+from elsewhere its sessions are joined, and stay where they were.
 
 Right-click for what can be done there, in delish's words, the same menu in the tree as on the layout: a session is
 renamed, left (its pane goes, the session runs on) or closed (its programs end everywhere, so it is asked first); a
 layout is renamed, left (the window's tab goes) or closed (it is gone from every window, its sessions running on, asked
 first). `layouts` has New layout; `sessions` and a host have New tab, New pane down and New pane right, a login shell
-there. A pane's menu has New tab, New pane down and New pane right on its host, Size (Auto, sharing the splits holding
-it evenly, and a height or width of 1/2, 2/3 or 3/4 of its split's room; each greyed when it is so already), Arrange
-(its group made Tabs, Panes right or Panes down), Rename, Leave and Close. A group's has Arrange, Size (Auto), Rename
-when a tab shows its name, Leave and Close; a layout's has Size (Auto), Rename, Leave and Close; a session's in the list
-has Join in tab, Join in pane down and Join in pane right. A right click in a program that asked for the mouse is the
-program's, unless Shift is held. Drag the line between panes to share their room, and the side panel's edge to widen it.
-A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view, cannot
-be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the network
-for a while, says so and picks its session up again where it was. What went wrong last shows on a line under the layout
-until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so an IME
-(Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it
-needs Wayland or X11 and Vulkan.
+there, as has the empty room of a layout with no pane (or New layout, with none open). A pane's menu has New tab, New
+pane down and New pane right on its host, Arrange (its group made Tabs, Panes right or Panes down), Size (Auto, sharing
+the splits holding it evenly, and a height or width of 1/2, 2/3 or 3/4 of its split's room; each greyed when it is so
+already), Rename, Leave and Close. A group's has Arrange, Size (Auto), Leave and Close; an open layout's has New tab,
+New pane down, New pane right and Size (Auto), and any layout's Rename, Leave when open, and Close; a session's in the
+list has Join in tab, Join in pane down and Join in pane right. A right click in a program that asked for the mouse is
+the program's, unless Shift is held. Drag the line between panes to share their room, and the side panel's edge to widen
+it. A tab with a dot has had output since it was last shown. A layout whose host is out of reach keeps its last view,
+cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when a host drops off the
+network for a while, says so and picks its session up again where it was. What went wrong last shows on a line under the
+layout until it is clicked. Paste is Ctrl+Shift+V (Cmd+V on macOS). Text is typed through the system's input method, so
+an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux
+it needs Wayland or X11 and Vulkan.
 
 | Keys (Cmd on macOS) | Do                                               |
 | ------------------- | ------------------------------------------------ |
@@ -639,8 +640,9 @@ needs Wayland or X11 and Vulkan.
 It logs to `~/.delish/delish-gui.log`, rotated as `delishd.log` is (at most two megabytes), each line with the pid of
 the window that wrote it: each layout opened, lost, back or closed, each pane's join and why one failed, a lost stream
 and the output it was at, each new reason a try to pick it up again failed, how many tries it took and how much input
-was sent again, leaving, and each session's end and why. Copies and pastes are logged by their size. Names and hosts are
-on it; commands, typed input and copied text are not.
+was sent again, leaving, and each session's end and why; each drop, the move it made or why none, with the layout's tree
+on one line, and each edit delishd refused. Copies and pastes are logged by their size. Names and hosts are on it;
+commands, typed input and copied text are not.
 
 ## Cross-compile
 
