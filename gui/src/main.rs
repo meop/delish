@@ -342,25 +342,25 @@ fn followed(f: &Following, root: Option<&Node>) -> Option<Vec<Edit>> {
 }
 
 /// a node moved where `put` says beside `at`. A tab dropped on a pane of its own goes beside its tab group instead;
-/// anything else dropped on itself stays where it is
-fn moved(root: &Node, node: NodeId, at: NodeId, put: Put) -> Result<Edit, String> {
+/// anything else dropped on itself stays where it is, which is no edit
+fn moved(root: &Node, node: NodeId, at: NodeId, put: Put) -> Result<Option<Edit>, String> {
     let Some(n) = root.find(node) else {
         return Err("what was dragged is no longer in the layout".into());
     };
     if n.find(at).is_none() {
-        return Ok(Edit::Move { node, at, put });
+        return Ok(Some(Edit::Move { node, at, put }));
     }
     if matches!(put, Put::Tab { .. }) {
-        return Err("it is there already".into());
+        return Ok(None);
     }
-    match side::parent_of(root, node) {
-        Some(group) if matches!(group.kind, Kind::Tabs { .. }) => Ok(Edit::Move {
+    Ok(match side::parent_of(root, node) {
+        Some(group) if matches!(group.kind, Kind::Tabs { .. }) => Some(Edit::Move {
             node,
             at: group.id,
             put,
         }),
-        _ => Err("it is there already".into()),
-    }
+        _ => None,
+    })
 }
 
 /// a tree on one line for the log: each node's id, a pane's session name, a group's way and its parts, `*` on the
@@ -655,7 +655,7 @@ impl Workspace {
                         }
                         w.held_layout(id, view, held, window, cx);
                         for t in then {
-                            w.add(t, Place::Across, window, cx);
+                            w.add_to(Some(id), t, Place::Across, window, cx);
                         }
                     }
                     Err(why) => {
@@ -995,7 +995,20 @@ impl Workspace {
 
     /// a session joined, then put in a pane beside the focused one; the pane is this one once the owner's view has it
     fn add(&mut self, target: Target, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(o) = self.cur() else {
+        let oid = self.cur().map(|o| o.id);
+        self.add_to(oid, target, place, window, cx)
+    }
+
+    /// a session joined, then put in a pane of the layout `oid` beside its focused one
+    fn add_to(
+        &mut self,
+        oid: Option<u64>,
+        target: Target,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(o) = oid.and_then(|id| self.open.iter().find(|o| o.id == id)) else {
             self.said = Some("no layout is open".into());
             cx.notify();
             return;
@@ -1079,12 +1092,14 @@ impl Workspace {
             "drag: #{node} onto #{at} {put:?} in {}: {}",
             outline(&root),
             match &got {
-                Ok(e) => format!("{e:?}"),
+                Ok(Some(e)) => format!("{e:?}"),
+                Ok(None) => "stays where it is".into(),
                 Err(why) => why.clone(),
             }
         ));
         match got {
-            Ok(e) => self.edit(e),
+            Ok(Some(e)) => self.edit(e),
+            Ok(None) => {}
             Err(why) => self.said = Some(why),
         }
         cx.notify();
@@ -2032,7 +2047,7 @@ mod tests {
         let root = t.root.clone().unwrap();
         let s2 = t.leaves()[1].0;
         let down = put_in(Zone::Bottom);
-        let e = moved(&root, s2, s2, down).unwrap();
+        let e = moved(&root, s2, s2, down).unwrap().unwrap();
         assert_eq!(
             e,
             Edit::Move {
@@ -2056,29 +2071,30 @@ mod tests {
         let right = put_in(Zone::Right);
         assert_eq!(
             moved(&root, s1, s2, right),
-            Ok(Edit::Move {
+            Ok(Some(Edit::Move {
                 node: s1,
                 at: s2,
                 put: right
-            })
+            }))
         );
     }
 
     #[test]
-    fn a_drop_that_would_change_nothing_says_why() {
+    fn a_drop_that_would_change_nothing_does_nothing_and_a_gone_node_says_so() {
         let t = two_tabs();
         let root = t.root.clone().unwrap();
         let s2 = t.leaves()[1].0;
-        assert!(moved(&root, s2, s2, put_in(Zone::Middle)).is_err());
-        assert!(moved(&root, root.id, s2, put_in(Zone::Left)).is_err());
+        assert_eq!(moved(&root, s2, s2, put_in(Zone::Middle)), Ok(None));
+        assert_eq!(moved(&root, root.id, s2, put_in(Zone::Left)), Ok(None));
         assert!(moved(&root, 999, s2, put_in(Zone::Left)).is_err());
         let mut t = Tree::default();
         t.apply(placed(Place::Tab, None, leaf(1))).unwrap();
         let s1 = t.leaves()[0].0;
         t.apply(placed(Place::Across, Some(s1), leaf(2))).unwrap();
         let root = t.root.clone().unwrap();
-        assert!(
-            moved(&root, s1, s1, put_in(Zone::Right)).is_err(),
+        assert_eq!(
+            moved(&root, s1, s1, put_in(Zone::Right)),
+            Ok(None),
             "a part of a split dropped on itself"
         );
     }
