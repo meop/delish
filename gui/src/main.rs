@@ -384,6 +384,14 @@ fn outline(n: &Node) -> String {
     }
 }
 
+/// what a layout opened takes once joined: a new one made empty takes a login shell here, never left blank
+fn filled(want: &Want, then: Vec<Target>) -> Vec<Target> {
+    match want {
+        Want::New { root: None, .. } if then.is_empty() => vec![Target::New { host: None }],
+        _ => then,
+    }
+}
+
 /// where a node moved onto a pane's zone goes beside it
 fn put_in(zone: Zone) -> Put {
     match zone {
@@ -615,6 +623,7 @@ impl Workspace {
             }
             return;
         }
+        let then = filled(&want, then);
         let id = self.next;
         self.next += 1;
         self.open.push(Open::new(id));
@@ -1653,8 +1662,8 @@ fn main() {
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Shortcut, Target, Want, Zone, asked,
-        default_layout, dragged, focus_step, hidden_leaves, joined, listed_layouts, moved, outline,
-        placed, placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
+        default_layout, dragged, filled, focus_step, hidden_leaves, joined, listed_layouts, moved,
+        outline, placed, placed_sid, put_in, reorder, shortcut, tab_step, zone_at,
     };
     use delish::layout::{Edit, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
@@ -1990,6 +1999,31 @@ mod tests {
         let s1 = t.leaves()[0].0;
         t.apply(placed(Place::Tab, Some(s1), leaf(2))).unwrap();
         t
+    }
+
+    #[test]
+    fn a_new_layout_made_empty_takes_a_shell_here_and_any_other_is_as_asked() {
+        let new = Want::New {
+            name: None,
+            host: None,
+            root: None,
+        };
+        assert!(matches!(
+            filled(&new, Vec::new()).as_slice(),
+            [Target::New { host: None }]
+        ));
+        let asked = vec![Target::New {
+            host: Some("metal".into()),
+        }];
+        assert!(matches!(
+            filled(&new, asked).as_slice(),
+            [Target::New { host: Some(h) }] if h == "metal"
+        ));
+        let join = Want::Join {
+            name: "a".into(),
+            host: None,
+        };
+        assert!(filled(&join, Vec::new()).is_empty());
     }
 
     #[test]

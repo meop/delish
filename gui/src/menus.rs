@@ -55,7 +55,7 @@ pub fn item(
     })
 }
 
-/// the ☰ menu: the theme and its colors, the font, the panel's side, and About
+/// the ☰ menu: the theme and its colors, the font, the panel's side, and About, each its own section
 pub fn main_menu(
     menu: PopupMenu,
     _: &WeakEntity<Workspace>,
@@ -110,6 +110,7 @@ pub fn main_menu(
         }
         m
     })
+    .separator()
     .submenu("Panel", window, cx, move |mut m, _, _| {
         for (s, label) in [(look::Side::Left, "Left"), (look::Side::Right, "Right")] {
             m = m.item(
@@ -401,25 +402,28 @@ pub fn about(window: &mut Window, cx: &mut App) {
                 )
                 .child(div().flex_1().child(value))
         };
-        alert.title("About").ok_text("Close").description(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_sm()
-                .child(row("Product", "delish".into()))
-                .child(row("Description", "Desktop Login Shell".into()))
-                .child(row(
-                    "Version",
-                    format!(
-                        "{} (delish {}, protocol {})",
-                        env!("CARGO_PKG_VERSION"),
-                        delish::msg::VERSION,
-                        delish::msg::PROTOCOL
-                    ),
-                ))
-                .child(row("Credit", "Developed with help from Claude".into())),
-        )
+        alert
+            .title(div().w_full().text_center().child("About"))
+            .ok_text("Close")
+            .description(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(row("Product", "delish".into()))
+                    .child(row("Description", "Desktop Login Shell".into()))
+                    .child(row(
+                        "Version",
+                        format!(
+                            "{} (delish {}, protocol {})",
+                            env!("CARGO_PKG_VERSION"),
+                            delish::msg::VERSION,
+                            delish::msg::PROTOCOL
+                        ),
+                    ))
+                    .child(row("Credit", "Developed with help from Claude".into())),
+            )
     });
 }
 

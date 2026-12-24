@@ -211,7 +211,6 @@ impl Workspace {
         let row = self
             .row(key, 0, Some((folded, false)), p, cx)
             .mt_2()
-            .font_weight(FontWeight::BOLD)
             .text_color(rgb(p.heading))
             .child(div().flex_1().child(key))
             .on_click(cx.listener(move |w, _, _, cx| w.fold(key, false, cx)))
@@ -341,14 +340,7 @@ impl Workspace {
         let mut out = vec![
             self.row(&key, 1, has.then_some((folded, default)), p, cx)
                 .when(shown, |d| d.bg(rgb(p.raised)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(open.is_some(), |d| d.font_weight(FontWeight::BOLD))
-                        .child(label.clone()),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .child(
                     div()
                         .flex_none()

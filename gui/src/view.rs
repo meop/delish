@@ -531,7 +531,7 @@ impl Render for Workspace {
                 .justify_center()
                 .text_color(rgb(p.dim))
                 .child(match cur {
-                    Some(o) if o.view.is_some() => "right-click for a new tab",
+                    Some(o) if o.view.is_some() => "",
                     Some(_) => "joining a layout…",
                     None => "right-click for a new layout",
                 })
