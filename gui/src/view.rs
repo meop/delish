@@ -92,10 +92,12 @@ impl Workspace {
                         Kind::Pane(leaf) => Carried::Pane {
                             node: tab,
                             leaf: leaf.clone(),
+                            oid: o.id,
                         },
                         _ => Carried::Section {
                             node: t.clone(),
                             from: Some(tab),
+                            oid: o.id,
                         },
                     };
                     let label = carried.label();
@@ -183,6 +185,7 @@ impl Workspace {
         let carried = Carried::Pane {
             node: id,
             leaf: leaf.clone(),
+            oid: o.id,
         };
         let dragged_title = title.clone();
         let header = (!in_tab).then(|| {

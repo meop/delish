@@ -66,16 +66,34 @@ struct ListedLayout {
 enum Carried {
     /// a session, from the list or a layout not shown: joined where it is dropped
     Session(Leaf),
-    /// a pane of the layout shown: moved where it is dropped
-    Pane { node: NodeId, leaf: Leaf },
+    /// a pane of an open layout (`oid`): moved where it is dropped in that layout, else its session joined
+    Pane { node: NodeId, leaf: Leaf, oid: u64 },
     /// a split or tab group: its sessions joined where it is dropped, the first there and the rest in tabs beside it,
-    /// and moved when it is the shown layout's (`from`). On the layouts' bar, a layout of its own, as it is
-    Section { node: Node, from: Option<NodeId> },
+    /// and moved when it is the open layout `oid`'s (`from`) and dropped there. On the layouts' bar, a layout of its
+    /// own, as it is
+    Section {
+        node: Node,
+        from: Option<NodeId>,
+        oid: u64,
+    },
     /// a layout, opened in a tab of the window
     Layout { name: String, host: String },
 }
 
 impl Carried {
+    /// what it is dropped in the open layout `oid`: one from another layout is its sessions
+    fn within(&self, oid: Option<u64>) -> Carried {
+        match self {
+            Carried::Pane { leaf, oid: o, .. } if Some(*o) != oid => Carried::Session(leaf.clone()),
+            Carried::Section { node, oid: o, .. } if Some(*o) != oid => Carried::Section {
+                node: node.clone(),
+                from: None,
+                oid: *o,
+            },
+            c => c.clone(),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Carried::Session(l) | Carried::Pane { leaf: l, .. } => l.label.clone(),
@@ -445,9 +463,10 @@ impl Workspace {
     fn placed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.placed += 1;
         let n = self.placed;
+        // a maximized window's bounds are the screen's: its own are kept from when it was not
         let (bounds, maximized) = match window.window_bounds() {
-            WindowBounds::Windowed(b) => (b, false),
-            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Windowed(b) => (Some(b), false),
+            WindowBounds::Maximized(_) => (None, true),
             WindowBounds::Fullscreen(_) => return,
         };
         cx.spawn(async move |this, cx| {
@@ -457,12 +476,14 @@ impl Workspace {
             let _ = this.update(cx, |w, _| {
                 if w.placed == n {
                     look::keep(|st| {
-                        st.window = Some([
-                            bounds.origin.x.into(),
-                            bounds.origin.y.into(),
-                            bounds.size.width.into(),
-                            bounds.size.height.into(),
-                        ]);
+                        if let Some(b) = bounds {
+                            st.window = Some([
+                                b.origin.x.into(),
+                                b.origin.y.into(),
+                                b.size.width.into(),
+                                b.size.height.into(),
+                            ]);
+                        }
                         st.maximized = maximized;
                     })
                 }
@@ -997,12 +1018,13 @@ impl Workspace {
 
     /// a node of the layout shown moved beside `at`, its panes kept as they are; never into itself
     fn move_to(&mut self, node: NodeId, at: NodeId, put: Put, cx: &mut Context<Self>) {
-        let inside = self
+        match self
             .shown_root()
             .and_then(|r| r.find(node).map(|n| n.find(at).is_some()))
-            .unwrap_or(true);
-        if !inside {
-            self.edit(Edit::Move { node, at, put });
+        {
+            Some(false) => self.edit(Edit::Move { node, at, put }),
+            Some(true) => {}
+            None => self.said = Some("what was dragged is no longer in the layout".into()),
         }
         cx.notify();
     }
@@ -1019,15 +1041,15 @@ impl Workspace {
         let Some(root) = self.shown_root() else {
             return;
         };
-        match c.clone() {
+        match c.within(self.cur().map(|o| o.id)) {
             Carried::Session(leaf) => self.edit(joined(&root, at, put, leaf)),
             Carried::Pane { node, .. }
             | Carried::Section {
                 from: Some(node), ..
             } => return self.move_to(node, at, put, cx),
-            Carried::Section { node, from: None } => {
-                self.put_section(&node, |leaf| joined(&root, at, put, leaf))
-            }
+            Carried::Section {
+                node, from: None, ..
+            } => self.put_section(&node, |leaf| joined(&root, at, put, leaf)),
             Carried::Layout { .. } => self.open_layout(c.wanted(), Vec::new(), window, cx),
         }
         cx.notify();
@@ -1069,9 +1091,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let node = match c {
-            Carried::Pane { node, .. } => Some(*node),
-            Carried::Section { from, .. } => *from,
+        let node = match c.within(self.cur().map(|o| o.id)) {
+            Carried::Pane { node, .. } => Some(node),
+            Carried::Section { from, .. } => from,
             _ => None,
         };
         let from = node.and_then(|node| {
@@ -1789,6 +1811,7 @@ mod tests {
         let section = Carried::Section {
             node: t.root.clone().unwrap(),
             from: None,
+            oid: 0,
         };
         assert_eq!(section.label(), "2 panes");
         let Want::New {
@@ -1861,6 +1884,39 @@ mod tests {
         assert_eq!(dragged_tab(3, 1), ["s1", "s4", "s2", "s3"]);
         assert_eq!(dragged_tab(2, 0), ["s3", "s1", "s2", "s4"]);
         assert_eq!(dragged_tab(3, 0), ["s4", "s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn a_pane_or_group_dropped_in_another_layout_is_its_sessions_there() {
+        use super::Carried;
+        let pane = Carried::Pane {
+            node: 5,
+            leaf: leaf(1),
+            oid: 7,
+        };
+        assert!(matches!(
+            pane.within(Some(7)),
+            Carried::Pane { node: 5, .. }
+        ));
+        assert!(matches!(pane.within(Some(8)), Carried::Session(l) if l == leaf(1)));
+        assert!(matches!(pane.within(None), Carried::Session(_)));
+        let group = Carried::Section {
+            node: Node {
+                id: 5,
+                name: "g".into(),
+                kind: Kind::Pane(leaf(1)),
+            },
+            from: Some(5),
+            oid: 7,
+        };
+        assert!(matches!(
+            group.within(Some(7)),
+            Carried::Section { from: Some(5), .. }
+        ));
+        assert!(matches!(
+            group.within(Some(8)),
+            Carried::Section { from: None, .. }
+        ));
     }
 
     #[test]

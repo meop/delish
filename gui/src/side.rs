@@ -482,6 +482,7 @@ impl Workspace {
                     Carried::Pane {
                         node: id,
                         leaf: leaf.clone(),
+                        oid,
                     }
                 } else {
                     Carried::Session(leaf.clone())
@@ -511,6 +512,7 @@ impl Workspace {
                 let carried = Carried::Section {
                     node: n.clone(),
                     from: shown.then_some(id),
+                    oid,
                 };
                 let label = carried.label();
                 let k = key.clone();

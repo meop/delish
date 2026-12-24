@@ -122,7 +122,7 @@ pub enum Edit {
         after: bool,
         leaf: Leaf,
     },
-    /// a pane in a tab of its own after `at`, shown
+    /// a pane in a tab of its own after `at`, shown; in `at`, last, when it is a tab group that is no tab itself
     Tab { at: Option<NodeId>, leaf: Leaf },
     /// a node out of the tree, and what is in it; a group left with one part is that part
     Remove { node: NodeId },
@@ -287,6 +287,9 @@ impl Tree {
         if held.find(at).is_some() {
             return Err("a node cannot go inside itself".into());
         }
+        if self.reordered(node, at, put) {
+            return Ok(());
+        }
         let before = self.collapsed.len();
         self.remove(node)?;
         // the group it left may have become `at`'s part, or `at` itself its one part
@@ -308,6 +311,47 @@ impl Tree {
                 }
             }
         }
+    }
+
+    /// a node put beside another of its group the way the group goes, moved within it: the group, its id and its
+    /// shares as they were; false when they are not of one group so
+    fn reordered(&mut self, node: NodeId, at: NodeId, put: Put) -> bool {
+        let Some(parent) = self.parent_mut(node) else {
+            return false;
+        };
+        if !parent.children().iter().any(|c| c.id == at) {
+            return false;
+        }
+        let after = match put {
+            Put::Split { after, .. } | Put::Tab { after } => after,
+        };
+        let pos =
+            |kids: &[Node], id: NodeId| kids.iter().position(|c| c.id == id).expect("a child");
+        match (&mut parent.kind, put) {
+            (
+                Kind::Split {
+                    across: a,
+                    parts,
+                    sizes,
+                },
+                Put::Split { across, .. },
+            ) if *a == across => {
+                let i = pos(parts, node);
+                let (n, size) = (parts.remove(i), sizes.remove(i));
+                let j = pos(parts, at) + after as usize;
+                parts.insert(j, n);
+                sizes.insert(j, size);
+            }
+            (Kind::Tabs { active, tabs }, Put::Tab { .. }) => {
+                let i = pos(tabs, node);
+                let n = tabs.remove(i);
+                let j = pos(tabs, at) + after as usize;
+                tabs.insert(j, n);
+                *active = j;
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn reshape(&mut self, id: NodeId, shape: Shape) -> Result<(), String> {
@@ -416,12 +460,11 @@ impl Tree {
             return Ok(());
         };
         let at = at.unwrap_or(root.id);
-        let is_tabs = matches!(self.find(at).map(|n| &n.kind), Some(Kind::Tabs { .. }));
         let in_tabs = matches!(
             self.parent_mut(at).map(|p| &p.kind),
             Some(Kind::Tabs { .. })
         );
-        if in_tabs && !is_tabs {
+        if in_tabs {
             self.tab_beside(at, true, pane)
         } else {
             self.tab_with(at, true, pane)
@@ -853,6 +896,102 @@ mod tests {
                 put
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_part_moved_within_its_group_keeps_the_group_and_its_shares() {
+        let mut t = Tree::default();
+        split(&mut t, None, true, 1);
+        split(&mut t, Some("s1"), true, 2);
+        let root = t.root.as_ref().unwrap().id;
+        t.apply(Edit::Sizes {
+            split: root,
+            sizes: vec![300, 700],
+        })
+        .unwrap();
+        let put = Put::Split {
+            across: true,
+            after: false,
+        };
+        t.apply(Edit::Move {
+            node: id_of(&t, "s2"),
+            at: id_of(&t, "s1"),
+            put,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "|(s2 s1)");
+        let r = t.root.as_ref().unwrap();
+        assert_eq!(r.id, root, "the same group");
+        let Kind::Split { sizes, .. } = &r.kind else {
+            panic!()
+        };
+        assert_eq!(sizes, &[700, 300], "each part's share went with it");
+    }
+
+    #[test]
+    fn a_tab_moved_within_a_group_of_two_in_tabs_stays_in_it() {
+        let mut t = Tree::default();
+        tabs_of(&mut t, 3);
+        let s3 = id_of(&t, "s3");
+        t.apply(Edit::Split {
+            at: Some(s3),
+            across: true,
+            after: true,
+            leaf: leaf(4),
+        })
+        .unwrap();
+        let group = t.root.as_ref().unwrap().children()[2].id;
+        t.apply(Edit::Reshape {
+            node: group,
+            shape: Shape::Tabs,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s1 s2 [s3* s4]*]");
+        t.apply(Edit::Move {
+            node: id_of(&t, "s4"),
+            at: s3,
+            put: Put::Tab { after: false },
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[s1 s2 [s4* s3]*]", "the inner group stays");
+    }
+
+    #[test]
+    fn a_tab_opened_after_a_tab_group_in_tabs_goes_beside_it() {
+        let mut t = Tree::default();
+        tabs_of(&mut t, 3);
+        let s1 = id_of(&t, "s1");
+        t.apply(Edit::Split {
+            at: Some(s1),
+            across: true,
+            after: true,
+            leaf: leaf(4),
+        })
+        .unwrap();
+        let inner = t.root.as_ref().unwrap().children()[0].id;
+        t.apply(Edit::Reshape {
+            node: inner,
+            shape: Shape::Tabs,
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[[s1* s4] s2 s3*]");
+        t.apply(Edit::Tab {
+            at: Some(inner),
+            leaf: leaf(5),
+        })
+        .unwrap();
+        assert_eq!(shape(&t), "[[s1* s4] s5* s2 s3]", "beside, not inside");
+        let root = t.root.as_ref().unwrap().id;
+        t.apply(Edit::Tab {
+            at: Some(root),
+            leaf: leaf(6),
+        })
+        .unwrap();
+        assert_eq!(
+            shape(&t),
+            "[[s1* s4] s5 s2 s3 s6*]",
+            "the root tab group takes it last"
         );
     }
 
