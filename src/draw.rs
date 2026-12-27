@@ -210,7 +210,7 @@ fn prompt_told(body: &[u8]) -> Option<bool> {
     }
     match kind {
         b'A' => Some(true),
-        b'B' | b'C' | b'D' => Some(false),
+        b'B'..=b'D' => Some(false),
         _ => None,
     }
 }
