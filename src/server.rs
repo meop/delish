@@ -1545,7 +1545,7 @@ impl Policy for Server {
         keys::hosts()
             .into_iter()
             .find(|p| p.key == *host)
-            .and_then(|p| p.address)
+            .and_then(|p| p.anchor())
             .map(|a| keys::resolve(&a))
             .unwrap_or_default()
     }

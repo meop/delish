@@ -237,7 +237,8 @@ graph) reach metal and felt through stone: the one address is all the laptop nee
 for a host this node reaches across networks, over a VPN or a routed network, where mDNS does not go. Its address is a
 fallback: it is looked up and dialed only while there is no connection to that host and mDNS does not hear it, so every
 machine can have the same `hosts`, the ones that never leave home included. `address` is a name or an address with an
-optional port (`glass.lan`, `192.168.1.5:7397`, `[fe80::1]:7397`), resolved each time it is dialed.
+optional port (`glass.lan`, `192.168.1.5:7397`, `[fe80::1]:7397`), resolved each time it is dialed. A domain alone puts
+the line's name in it: `.lan` on glass's line is `glass.lan`.
 
 Public keys are not secrets: `hosts` can be kept in one place and copied to every machine, as an `authorized_keys` is. A
 private key never needs to be copied; a machine's key that is lost is made again, and its new public key given out

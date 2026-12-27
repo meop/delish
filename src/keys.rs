@@ -97,6 +97,19 @@ pub struct Host {
     pub address: Option<String>,
 }
 
+impl Host {
+    /// where it is dialed: `address`, or this host's name in it when it is a domain alone (`.lan`, `.lan:7397`)
+    pub fn anchor(&self) -> Option<String> {
+        self.address.as_ref().map(|a| {
+            if a.starts_with('.') {
+                format!("{}{a}", self.name)
+            } else {
+                a.clone()
+            }
+        })
+    }
+}
+
 /// a file of whitespace separated fields, one entry a line; `#` starts a comment
 fn lines(name: &str) -> Vec<Vec<String>> {
     std::fs::read_to_string(path(name))
@@ -295,6 +308,24 @@ mod tests {
         );
         assert!(host_line(&fields(&format!("glass {k} a b"))).is_none());
         assert!(host_line(&fields("glass")).is_none());
+    }
+
+    #[test]
+    fn a_domain_alone_is_the_hosts_name_in_it() {
+        let k = show(&a_key());
+        let anchor = |address: &str| {
+            host_line(&["stone".into(), k.clone(), address.into()])
+                .unwrap()
+                .anchor()
+        };
+        assert_eq!(anchor(".lan").as_deref(), Some("stone.lan"));
+        assert_eq!(anchor(".lan:7392").as_deref(), Some("stone.lan:7392"));
+        assert_eq!(anchor("metal.lan").as_deref(), Some("metal.lan"));
+        assert_eq!(anchor("10.8.0.2").as_deref(), Some("10.8.0.2"));
+        assert_eq!(
+            host_line(&["stone".into(), k.clone()]).unwrap().anchor(),
+            None
+        );
     }
 
     #[test]
