@@ -19,10 +19,10 @@ path = "src/bin/delishd.rs"
 
 [dependencies]
 # pinned: the custom transport API is unstable. no relays, no portmapper, no metrics
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath", "unstable-custom-transports"] }
-iroh-base = "=1.5.0"
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "fast-apple-datapath", "unstable-custom-transports"] }
+iroh-base = "=1.7.0"
 # the types iroh's custom transport API is written in
-noq-udp = "=1.5.0"
+noq-udp = "=1.7.0"
 n0-watcher = "1"
 bytes = "1"
 # messages on the wire
