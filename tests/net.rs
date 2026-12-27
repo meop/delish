@@ -15,14 +15,23 @@ struct Host {
     known: Mutex<HashSet<Key>>,
     dial: Mutex<Vec<(Key, Vec<SocketAddr>)>>,
     heard: Mutex<Vec<(Key, Vec<u8>)>>,
+    lookups: Mutex<usize>,
 }
 
 impl Policy for Host {
     fn known(&self, key: &Key) -> bool {
         self.known.lock().unwrap().contains(key)
     }
-    fn dial(&self) -> Vec<(Key, Vec<SocketAddr>)> {
-        self.dial.lock().unwrap().clone()
+    fn dial(&self) -> Vec<Key> {
+        self.dial.lock().unwrap().iter().map(|(k, _)| *k).collect()
+    }
+    fn anchor(&self, host: &Key) -> Vec<SocketAddr> {
+        *self.lookups.lock().unwrap() += 1;
+        let dial = self.dial.lock().unwrap();
+        dial.iter()
+            .find(|(k, _)| k == host)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
     }
     fn request(&self, _from: Key, stream: Stream) {
         let (mut r, mut w) = stream.split();
@@ -167,4 +176,20 @@ fn every_address_of_ipv6_binds_ipv4_on_the_same_port() {
         bound.iter().any(|a| a.is_ipv6() && a.port() == port),
         "{bound:?}"
     );
+}
+
+#[test]
+fn an_anchor_is_looked_up_only_while_its_host_is_not_connected() {
+    let (a, ap) = host();
+    let (b, bp) = host();
+    for p in [&ap, &bp] {
+        p.known.lock().unwrap().extend([a.me(), b.me()]);
+    }
+    *ap.dial.lock().unwrap() = vec![(b.me(), b.bound())];
+    until("a linked to b", || !a.neighbors().is_empty());
+    let connected = *ap.lookups.lock().unwrap();
+    assert!(connected > 0);
+    // longer than a round of dialing
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(*ap.lookups.lock().unwrap(), connected);
 }

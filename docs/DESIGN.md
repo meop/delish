@@ -69,7 +69,8 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
 
 - **Two ways to find hosts, for two kinds of node.** mDNS finds hosts on the same network; an address on a `hosts` line
   makes that host an anchor, so a node off the network (a laptop over a VPN) reaches one host and, through announcements
-  and routes, every other. An anchor is not a fallback: a node on the home network gives none.
+  and routes, every other. An anchor is a fallback: its name is looked up only while its host is neither connected nor
+  heard by mDNS, so one `hosts` serves machines that travel and machines that do not, at no cost to the latter.
 - **Announcements are signed** by their origin, so a hop cannot forge another host's sessions or neighbors.
 - **Routing** sends datagrams through at most 8 hops, cut into pieces where a hop's datagrams are smaller and put back
   together only at the far end.

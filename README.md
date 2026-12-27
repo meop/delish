@@ -234,9 +234,10 @@ felt   <key>
 
 The laptop dials stone at that address and joins the graph there, and the graph's announcements and routes (see The
 graph) reach metal and felt through stone: the one address is all the laptop needs for every other host. An anchor is
-for a host this node reaches across networks, over a VPN or a routed network, where mDNS does not go; it is not a second
-way to find a host mDNS already finds, and a node on the home network gives none. `address` is a name or an address with
-an optional port (`glass.lan`, `192.168.1.5:7397`, `[fe80::1]:7397`), resolved each time it is dialed.
+for a host this node reaches across networks, over a VPN or a routed network, where mDNS does not go. Its address is a
+fallback: it is looked up and dialed only while there is no connection to that host and mDNS does not hear it, so every
+machine can have the same `hosts`, the ones that never leave home included. `address` is a name or an address with an
+optional port (`glass.lan`, `192.168.1.5:7397`, `[fe80::1]:7397`), resolved each time it is dialed.
 
 Public keys are not secrets: `hosts` can be kept in one place and copied to every machine, as an `authorized_keys` is. A
 private key never needs to be copied; a machine's key that is lost is made again, and its new public key given out
@@ -286,8 +287,8 @@ Two things find hosts, for two kinds of node, and they work together:
   home need nothing else. The hosts on a network, between them, ask who is there about every 5 seconds: one that starts
   is found within about 6, and one that goes quiet is forgotten after about 15, which ends no connection already up.
 - An anchor's address, on a line in `hosts`, lets a node that is off that network reach one host that is on it: a laptop
-  on a WireGuard VPN back to the home LAN, or a host on a routed network. The `delishd` dials the anchor at that
-  address, as it dials any host.
+  on a WireGuard VPN back to the home LAN, or a host on a routed network. The `delishd` dials the anchor at that address
+  while it has no connection to it and mDNS does not hear it.
 
 Once a node is connected to one host, the graph does the rest: announcements tell it who every other host is and who
 reaches whom, and routing (below) reaches the hosts it has no address for through the ones between. A café laptop lists

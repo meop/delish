@@ -8,7 +8,7 @@
 //! Everything here runs on a tokio runtime of its own; the rest of `delishd` is threads, and reaches it through
 //! [`Net`]'s blocking calls and its streams' blocking `Read` and `Write`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,9 +43,11 @@ const DIAL_EVERY: Duration = Duration::from_secs(5);
 pub trait Policy: Send + Sync + 'static {
     /// a key this host knows (its own or a host's): only these connect, gossip, or are routed for
     fn known(&self, key: &Key) -> bool;
-    /// the hosts to keep a connection to, each with the addresses of its anchor line in `hosts`, none for a host mDNS
-    /// finds or the graph routes to
-    fn dial(&self) -> Vec<(Key, Vec<SocketAddr>)>;
+    /// the hosts to keep a connection to
+    fn dial(&self) -> Vec<Key>;
+    /// the addresses of a host's anchor line in `hosts`, none when it has none or its name does not resolve. It may
+    /// block on the system's resolver
+    fn anchor(&self, host: &Key) -> Vec<SocketAddr>;
     /// a request from `from`, on a stream of its own
     fn request(&self, from: Key, stream: Stream);
     /// an announcement as it arrived from `from` (a neighbor), to be checked, kept and passed on
@@ -442,6 +444,15 @@ impl Net {
         self.publish(host);
     }
 
+    /// whether mDNS has an address for a host now
+    fn hears(&self, host: &Key) -> bool {
+        self.heard
+            .lock()
+            .unwrap()
+            .get(host)
+            .is_some_and(|a| !a.is_empty())
+    }
+
     /// a host's addresses for iroh: its anchor's and what mDNS heard, together
     fn publish(&self, host: &Key) {
         let Ok(id) = PublicKey::from_bytes(host) else {
@@ -499,16 +510,17 @@ async fn accept(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(Endpoi
 }
 
 async fn dial(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(EndpointId, Bytes)>) {
+    // a lookup can outlast a round, and only one runs for a host at a time
+    let resolving: Arc<Mutex<HashSet<Key>>> = Arc::default();
     while !net.ep.is_closed() {
-        // `dial` reads a file and resolves an anchor's name, which block: not on the runtime's few threads
+        // `dial` reads a file, which blocks: not on the runtime's few threads
         let hosts = {
             let policy = policy.clone();
             tokio::task::spawn_blocking(move || policy.dial())
                 .await
                 .unwrap_or_default()
         };
-        for (key, addrs) in hosts {
-            net.set_addresses(&key, &addrs);
+        for key in hosts {
             let Ok(id) = PublicKey::from_bytes(&key) else {
                 continue;
             };
@@ -518,7 +530,19 @@ async fn dial(net: Arc<Net>, policy: Arc<dyn Policy>, tx: mpsc::Sender<(Endpoint
                 continue;
             }
             let (net, policy, tx) = (net.clone(), policy.clone(), tx.clone());
+            let resolving = resolving.clone();
             tokio::spawn(async move {
+                // the anchor is for a host mDNS does not hear: at home its name is never looked up
+                if net.hears(&key) {
+                    net.set_addresses(&key, &[]);
+                } else if resolving.lock().unwrap().insert(key) {
+                    let policy = policy.clone();
+                    let addrs = tokio::task::spawn_blocking(move || policy.anchor(&key))
+                        .await
+                        .unwrap_or_default();
+                    resolving.lock().unwrap().remove(&key);
+                    net.set_addresses(&key, &addrs);
+                }
                 let connecting = net.ep.connect(EndpointAddr::from(id), ALPN);
                 if let Ok(Ok(conn)) = tokio::time::timeout(DIAL_EVERY, connecting).await {
                     serve(net, policy, tx, conn).await;

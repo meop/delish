@@ -1533,17 +1533,21 @@ impl Policy for Server {
         known.1.contains(key)
     }
 
-    fn dial(&self) -> Vec<(Key, Vec<std::net::SocketAddr>)> {
+    fn dial(&self) -> Vec<Key> {
         keys::hosts()
             .into_iter()
-            .filter(|p| p.key != self.me)
-            .map(|p| {
-                (
-                    p.key,
-                    p.address.as_deref().map(keys::resolve).unwrap_or_default(),
-                )
-            })
+            .map(|p| p.key)
+            .filter(|k| *k != self.me)
             .collect()
+    }
+
+    fn anchor(&self, host: &Key) -> Vec<std::net::SocketAddr> {
+        keys::hosts()
+            .into_iter()
+            .find(|p| p.key == *host)
+            .and_then(|p| p.address)
+            .map(|a| keys::resolve(&a))
+            .unwrap_or_default()
     }
 
     fn request(&self, from: Key, stream: Stream) {

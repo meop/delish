@@ -21,8 +21,15 @@ impl Policy for Host {
     fn known(&self, key: &Key) -> bool {
         self.known.lock().unwrap().contains(key)
     }
-    fn dial(&self) -> Vec<(Key, Vec<SocketAddr>)> {
-        self.dial.lock().unwrap().clone()
+    fn dial(&self) -> Vec<Key> {
+        self.dial.lock().unwrap().iter().map(|(k, _)| *k).collect()
+    }
+    fn anchor(&self, host: &Key) -> Vec<SocketAddr> {
+        let dial = self.dial.lock().unwrap();
+        dial.iter()
+            .find(|(k, _)| k == host)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
     }
     fn request(&self, _from: Key, stream: Stream) {
         let (mut r, mut w) = stream.split();
