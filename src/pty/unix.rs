@@ -899,6 +899,15 @@ mod tests {
 
     /// the terminals a process holds beyond its stdin, stdout and stderr, from /proc
     fn others(pid: i32) -> Vec<String> {
+        // a scope's start is a shell until it execs the command, and its `read <&4` has the terminal on fd 10 meanwhile
+        let until = Instant::now() + Duration::from_secs(10);
+        // comm, not exe: a multi-call coreutils or busybox is one binary for every command
+        while !std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .is_ok_and(|c| c.trim() == "sleep")
+        {
+            assert!(Instant::now() < until, "command {pid} never became sleep");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap_or_else(|e| {
             panic!("command {pid} ended before its fds were read, though it sleeps a minute: {e}")
         });
