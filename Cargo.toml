@@ -3,7 +3,7 @@ members = ["gui"]
 
 [package]
 name = "delish"
-version = "0.23.2"
+version = "0.23.3"
 edition = "2024"
 license = "MIT"
 
@@ -65,7 +65,8 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [profile.release]
-opt-level = "z"
+# speed over size: see Dropped in docs/DESIGN.md
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

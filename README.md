@@ -554,8 +554,8 @@ machine, at about the same time:
 cargo build --release
 ```
 
-Produces `target/release/delish` and `target/release/delishd`. `delishd` is about 6 MB (5.6 MB built), as iroh, QUIC,
-rustls with ring and tokio are in it; `delish` talks only to its own `delishd` over the socket and is about 0.5 MB.
+Produces `target/release/delish` and `target/release/delishd`. `delishd` is about 9 MB, as iroh, QUIC, rustls with ring
+and tokio are in it; `delish` talks only to its own `delishd` over the socket and is about 1 MB.
 
 ### The GUI
 

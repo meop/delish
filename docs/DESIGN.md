@@ -262,6 +262,9 @@ dropped so nothing a client names can forge a line.
 - **Size reports in the input stream (mode 2048)**: Windows Terminal lacks it, and delish gets size changes another way.
 - **Shell marks from dotfiles**: they doubled the marks terminals inject themselves; delish's own hooks replaced them.
 - **Separate open/attach/detach verbs**: one set, join, leave and close, in the CLI and the pane alike.
+- **Building for size (`opt-level = "z"`)** (dropped 2026-12-28): against `3`, both with fat LTO, it moved 12 MB/s of
+  output through a pane to 25, and the GUI's terminal parsed 58 MB/s to 100, for `delishd` at 6 MB to 9 and `delish` at
+  0.8 to 1. Thin LTO was as fast and larger.
 
 ## Layouts
 
