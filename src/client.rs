@@ -1097,8 +1097,8 @@ enum Event {
     Keys(Vec<u8>),
     KeysEnd,
     Resized(Size),
-    /// the sessions, for the box, and what a request made before asking for them came to
-    Listed(Result<Listing, String>, Option<String>),
+    /// the sessions, for the box, and what a request made before asking for them came to, and whether it was done
+    Listed(Result<Listing, String>, Option<(String, bool)>),
 }
 
 /// what is drawn over the session
@@ -1155,6 +1155,9 @@ struct Live {
     overlay: Overlay,
     /// when the sessions box asks for the sessions again
     relist_at: Option<Instant>,
+    /// the name this client is renaming its own session to: the box says how that went, so delishd's word that the
+    /// session has it is not said over it
+    renaming: Option<String>,
 }
 
 fn session(
@@ -1201,6 +1204,7 @@ fn session(
         tx: tx.clone(),
         overlay: Overlay::None,
         relist_at: None,
+        renaming: None,
     };
     live.connected(stream);
     if !typed.is_empty()
@@ -1354,7 +1358,10 @@ impl Live {
                 self.pending.fetch_sub(bytes.len(), Ordering::Relaxed);
                 self.keys(&bytes)
             }
-            Event::Listed(got, _) if !self.drawn() => {
+            Event::Listed(got, said) if !self.drawn() => {
+                if said.is_some_and(|(_, done)| !done) {
+                    self.renaming = None;
+                }
                 match got {
                     Ok(l) => {
                         for line in listed(l).lines() {
@@ -1366,6 +1373,9 @@ impl Live {
                 None
             }
             Event::Listed(got, said) => {
+                if said.as_ref().is_some_and(|(_, done)| !done) {
+                    self.renaming = None;
+                }
                 if let Overlay::Menu(m) = &mut self.overlay {
                     self.relist_at = Some(Instant::now() + menu::RELIST_EVERY);
                     match got {
@@ -1378,7 +1388,7 @@ impl Live {
                         }
                         Err(e) => m.say(e),
                     }
-                    if let Some(said) = said {
+                    if let Some((said, _)) = said {
                         m.say(said);
                     }
                     self.paint();
@@ -1413,11 +1423,14 @@ impl Live {
                     Ok(())
                 }
                 Step::Tell(s) => {
+                    let own = self.renaming.take_if(|to| *to == self.inc.name).is_some();
                     if !self.drawn() {
                         self.say(&s);
                     } else if let Overlay::Menu(m) = &mut self.overlay {
-                        m.say(s);
-                        self.paint();
+                        if !own {
+                            m.say(s);
+                            self.paint();
+                        }
                     } else {
                         self.show(Overlay::Note(vec![vec![Piece::Text(s)]]));
                     }
@@ -1568,9 +1581,9 @@ impl Live {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let said = first.map(|req| match try_ask(&req) {
-                Ok((_, Msg::Done { lines, .. })) => lines.join("; "),
-                Ok((_, m)) => format!("delishd answered with {m:?}"),
-                Err(e) => e,
+                Ok((_, Msg::Done { lines, ok })) => (lines.join("; "), ok),
+                Ok((_, m)) => (format!("delishd answered with {m:?}"), false),
+                Err(e) => (e, false),
             });
             let got = match try_ask(&Msg::List) {
                 Ok((
@@ -1675,6 +1688,9 @@ impl Live {
                     }
                 }
                 Choice::Rename { name, key, to } => {
+                    if key == self.key && name == self.inc.name && to != name {
+                        self.renaming = Some(to.clone());
+                    }
                     self.menu_say(format!("renaming {name} to {to}…"));
                     self.list(Some(Msg::Rename {
                         name,
