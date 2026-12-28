@@ -1646,13 +1646,33 @@ struct Asked {
     targets: Vec<Target>,
 }
 
+const USAGE: &str = "usage: delish-gui [--layout name[@host]] [name][@host]... [-- command...]
+
+  -l, --layout   the layout to open
+  -h, --help     print this
+  -V, --version  print the version";
+
+/// what the command line asks for before any window
+enum Start {
+    Open(Asked),
+    Help,
+    Version,
+}
+
 /// `[--layout name[@host]] [name][@host]...`, each joined in a pane; `-- command...` after the last opens it running
 /// the command, its words joined with spaces as `delish join` joins them. Names and hosts are held to what `delish`
 /// holds them to
-fn asked(args: Vec<String>) -> Result<Asked, String> {
+fn asked(args: Vec<String>) -> Result<Start, String> {
     let mut out = Asked::default();
     let mut words = args.into_iter().peekable();
     while let Some(arg) = words.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Start::Help),
+            "-V" | "--version" => return Ok(Start::Version),
+            "--layout" | "-l" => {}
+            a if a.starts_with('-') => return Err(format!("{a} is not a flag")),
+            _ => {}
+        }
         if arg == "--layout" || arg == "-l" {
             let Some(l) = words.next() else {
                 return Err(format!("{arg} needs a layout's name"));
@@ -1680,10 +1700,39 @@ fn asked(args: Vec<String>) -> Result<Asked, String> {
             None => Target::New { host },
         });
     }
-    Ok(out)
+    Ok(Start::Open(out))
+}
+
+/// prints to stdout for code 0, else stderr, and exits without a window
+fn say(text: &str, code: i32) -> ! {
+    // a windows-subsystem program has no console of its own
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    if code == 0 {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+    std::process::exit(code)
 }
 
 fn main() {
+    let asked = match asked(std::env::args().skip(1).collect()) {
+        Ok(Start::Open(a)) => a,
+        Ok(Start::Help) => say(USAGE, 0),
+        Ok(Start::Version) => say(
+            &format!(
+                "delish-gui {} (delish {})",
+                env!("CARGO_PKG_VERSION"),
+                delish::msg::VERSION
+            ),
+            0,
+        ),
+        Err(why) => say(&format!("delish-gui: {why}\n{USAGE}"), 2),
+    };
     log::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -1724,7 +1773,7 @@ fn main() {
                 cx,
                 |window, cx| {
                     look::system(window.appearance(), cx);
-                    workspace(asked(std::env::args().skip(1).collect()), window, cx)
+                    workspace(asked, window, cx)
                 },
             )
             .detach_and_log_err(cx);
@@ -1733,7 +1782,7 @@ fn main() {
 }
 
 /// the window's content: a workspace that opens what the command line asked, or a layout the listing picks
-fn workspace(asked: Result<Asked, String>, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
+fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
     cx.new(|cx| {
         cx.observe_window_appearance(window, |_, window, cx| {
             look::system(window.appearance(), cx)
@@ -1743,14 +1792,14 @@ fn workspace(asked: Result<Asked, String>, window: &mut Window, cx: &mut App) ->
             .detach();
         let mut w = Workspace::new(cx);
         match asked {
-            Ok(Asked {
+            Asked {
                 layout: Some(want),
                 targets,
-            }) => w.open_layout(want, targets, window, cx),
-            Ok(Asked {
+            } => w.open_layout(want, targets, window, cx),
+            Asked {
                 layout: None,
                 targets,
-            }) => {
+            } => {
                 // the layout to open is chosen from the listing
                 cx.spawn_in(window, async move |this, cx| {
                     let got = cx.background_executor().spawn(async { link::list() }).await;
@@ -1767,10 +1816,6 @@ fn workspace(asked: Result<Asked, String>, window: &mut Window, cx: &mut App) ->
                 })
                 .detach();
             }
-            Err(why) => {
-                log(&format!("the command line: {why}"));
-                w.said = Some(why);
-            }
         }
         w
     })
@@ -1782,7 +1827,7 @@ mod e2e;
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Kind, Leaf, ListedLayout, Node, Place, TabPick, Target, Want, Zone, asked,
+        Asked, Kind, Leaf, ListedLayout, Node, Place, Start, TabPick, Target, Want, Zone, asked,
         default_layout, dragged, filled, focus_instead, focus_toward, hidden_leaves, joined,
         listed_layouts, moved, outline, placed, placed_sid, put_in, reorder, tab_pick, zone_at,
     };
@@ -1790,9 +1835,15 @@ mod tests {
     use delish::layout::{Edit, NodeId, Put, Tree, WHOLE};
     use delish::msg::LayoutEntry;
 
+    fn opened(args: &[&str]) -> Asked {
+        match asked(args.iter().map(|a| a.to_string()).collect()) {
+            Ok(Start::Open(a)) => a,
+            _ => panic!("{args:?} opens no window"),
+        }
+    }
+
     fn shown(args: &[&str]) -> Vec<String> {
-        asked(args.iter().map(|a| a.to_string()).collect())
-            .unwrap()
+        opened(args)
             .targets
             .into_iter()
             .map(|t| match t {
@@ -1822,10 +1873,30 @@ mod tests {
 
     #[test]
     fn a_name_or_host_delish_would_refuse_is_refused_with_its_reason() {
-        for bad in ["@", "-x", "a@b@c", "gumbo@"] {
+        for bad in ["@", "-x", "--verbose", "--", "a@b@c", "gumbo@"] {
             let why = asked(vec![bad.into()]).err();
             assert!(why.is_some_and(|w| w.contains("is not a")), "{bad:?} taken");
         }
+    }
+
+    #[test]
+    fn help_and_version_open_no_window_wherever_they_are() {
+        for args in [&["-h"][..], &["--help"], &["gumbo", "--help", "-x"]] {
+            assert!(matches!(
+                asked(args.iter().map(|a| a.to_string()).collect()),
+                Ok(Start::Help)
+            ));
+        }
+        for args in [&["-V"][..], &["--version"], &["-l", "work", "-V"]] {
+            assert!(matches!(
+                asked(args.iter().map(|a| a.to_string()).collect()),
+                Ok(Start::Version)
+            ));
+        }
+        assert_eq!(
+            shown(&["gumbo", "--", "ls", "--help"]),
+            ["run Some(\"gumbo\") None ls --help"]
+        );
     }
 
     #[test]
@@ -1844,7 +1915,7 @@ mod tests {
 
     #[test]
     fn a_layout_is_named_with_layout() {
-        let a = asked(vec!["--layout".into(), "work@stone".into(), "gumbo".into()]).unwrap();
+        let a = opened(&["--layout", "work@stone", "gumbo"]);
         assert_eq!(
             a.layout,
             Some(Want::Join {
@@ -1865,8 +1936,7 @@ mod tests {
                 .unwrap()
                 .contains("names no layout")
         );
-        let Asked { layout, .. } = asked(vec![]).unwrap();
-        assert_eq!(layout, None);
+        assert_eq!(opened(&[]).layout, None);
     }
 
     fn entry(name: &str, host: u8, apps: u32, used: u64) -> LayoutEntry {

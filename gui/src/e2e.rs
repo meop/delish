@@ -67,14 +67,14 @@ fn opened(
     let mut ws = None;
     let window = cx.open_window(size(px(1200.), px(760.)), |window, cx| {
         let w = workspace(
-            Ok(Asked {
+            Asked {
                 layout: layout.map(|n| Want::New {
                     name: Some(n.to_string()),
                     host: None,
                     root: None,
                 }),
                 targets: Vec::new(),
-            }),
+            },
             window,
             cx,
         );

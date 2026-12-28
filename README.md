@@ -569,6 +569,9 @@ cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [--
 
 With no `--layout` the window opens this machine's layout that no window has, the one left last, else a new one. Each
 session named is put in it beside the others; a command after `--` is for the last session named, opened running it.
+`--help` and `--version` print and exit, and a wrong command line prints why and the usage and exits 2, all without a
+window. On Windows, as a windowed program, it is not waited for: the text comes after the prompt, and the exit code is
+seen only through a pipe or `Start-Process -Wait`.
 
 The window draws its own title bar: the top row holds the side panel's button, which hides it and shows it again, then
 `☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
