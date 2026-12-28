@@ -21,3 +21,6 @@ winresource = "0.1"
 
 [dev-dependencies]
 gpui-kit = { version = "1", features = ["test-support"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

@@ -1751,6 +1751,7 @@ dependencies = [
  "delish",
  "gpui-kit",
  "image",
+ "libc",
  "smol",
  "toml 1.2.3+spec-1.1.0",
  "windows-sys 0.101.0",

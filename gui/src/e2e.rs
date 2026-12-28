@@ -15,10 +15,34 @@ use gpui_kit::{MouseButton, Pixels, Point, Window, point};
 use crate::owner::Want;
 use crate::{Asked, Workspace, look, outline, workspace};
 
+/// removes the homes of earlier runs whose process has ended: a home outlives its run, as nothing drops a static
+fn gone_homes() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("delish-gui-e2e-"))
+            .and_then(|p| p.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // no such process is the one answer that it ended: one of another user's is there too
+        let ended = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if ended {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// a home of the tests' own with a delishd serving it, started once for every test in this process
 fn daemon() -> &'static PathBuf {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
+        gone_homes();
         let home = std::env::temp_dir().join(format!("delish-gui-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".delish")).unwrap();
