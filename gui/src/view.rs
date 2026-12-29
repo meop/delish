@@ -393,6 +393,11 @@ fn window_controls() -> Option<impl IntoElement> {
             .h(px(TOP))
             .border_b(px(0.))
             .bg(gpui_kit::transparent_black())
+            // on Linux the drawn close button closes the window without asking it first
+            .on_close_window(|_, window, cx| {
+                crate::keep_place(window, cx);
+                window.remove_window();
+            })
     })
 }
 

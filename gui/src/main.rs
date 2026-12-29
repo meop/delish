@@ -14,6 +14,7 @@ mod side;
 mod terminal;
 mod view;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -469,8 +470,6 @@ struct Workspace {
     zone: Option<(NodeId, Zone)>,
     /// the row of the tree a drag is over
     row_drop: Option<side::RowDrop>,
-    /// the window's moves and resizes so far: one is kept once no other follows it for a moment
-    placed: u64,
     /// whether a drag is over the layouts' bar
     over_bar: bool,
     /// the window's own, for its keys while no pane has focus
@@ -523,55 +522,10 @@ impl Workspace {
             sidebar_shown: true,
             zone: None,
             row_drop: None,
-            placed: 0,
             over_bar: false,
             focus_handle: cx.focus_handle(),
             folded: HashMap::new(),
         }
-    }
-
-    /// the window moved or resized: its place kept once it rests, unless it is full screen
-    fn placed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.placed += 1;
-        let n = self.placed;
-        // a maximized window's bounds are the screen's: its own are kept from when it was not
-        let (bounds, maximized) = match window.window_bounds() {
-            WindowBounds::Windowed(b) => (Some(b), false),
-            WindowBounds::Maximized(_) => (None, true),
-            WindowBounds::Fullscreen(_) => return,
-        };
-        let display_uuid = window
-            .display(cx)
-            .and_then(|d| d.uuid().ok())
-            .map(|u| u.to_string());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            let _ = this.update(cx, |w, _| {
-                if w.placed == n {
-                    look::keep(|st| {
-                        if let Some(b) = bounds {
-                            st.window = Some([
-                                b.origin.x.into(),
-                                b.origin.y.into(),
-                                b.size.width.into(),
-                                b.size.height.into(),
-                            ]);
-                        }
-                        if let Some(u) = display_uuid {
-                            // a window's place is kept against its display, so another display's is of no use
-                            if bounds.is_none() && st.display_uuid.as_ref() != Some(&u) {
-                                st.window = None;
-                            }
-                            st.display_uuid = Some(u);
-                        }
-                        st.maximized = maximized;
-                    })
-                }
-            });
-        })
-        .detach();
     }
 
     fn cur(&self) -> Option<&Open> {
@@ -1772,6 +1726,14 @@ fn main() {
             look::start(cx);
             icon::install();
             cx.on_action(|_: &menus::Quit, cx| cx.quit());
+            // quitting closes no window, so the close that keeps its place never comes
+            cx.on_app_quit(|cx| {
+                for w in cx.windows() {
+                    let _ = w.update(cx, |_, window, cx| keep_place(window, cx));
+                }
+                async {}
+            })
+            .detach();
             if cfg!(target_os = "macos") {
                 cx.bind_keys([KeyBinding::new("cmd-q", menus::Quit, None)]);
                 cx.set_menus(menus::menus());
@@ -1786,10 +1748,10 @@ fn main() {
             let restored = kept
                 .window
                 .map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))))
-                .filter(|b| match (&kept.display_uuid, display) {
-                    (Some(_), Some(d)) => d.bounds().intersects(b),
-                    (Some(_), None) => false,
-                    (None, _) => displays.iter().any(|d| d.bounds().intersects(b)),
+                .and_then(|b| match (&kept.display_uuid, display) {
+                    (Some(_), Some(d)) => onto(b, d.bounds()),
+                    (Some(_), None) => None,
+                    (None, _) => displays.iter().find_map(|d| onto(b, d.bounds())),
                 });
             let display_id = display.map(|d| d.id());
             let bounds = restored.unwrap_or_else(|| {
@@ -1831,15 +1793,141 @@ fn main() {
         });
 }
 
+/// where a window was last while neither maximized nor full screen, and on which display
+struct Windowed {
+    bounds: Bounds<Pixels>,
+    display_uuid: Option<String>,
+}
+
+/// what a window was last while not full screen: its place, none until it is first neither maximized nor full
+/// screen, and whether it was maximized
+#[derive(Default)]
+struct Seen {
+    windowed: Option<Windowed>,
+    maximized: bool,
+}
+
+thread_local! {
+    /// each open window's place as it moves, written to disk only when it closes
+    static WINDOWED: RefCell<HashMap<WindowId, Seen>> = RefCell::default();
+}
+
+fn display_uuid(window: &Window, cx: &App) -> Option<String> {
+    window
+        .display(cx)
+        .and_then(|d| d.uuid().ok())
+        .map(|u| u.to_string())
+}
+
+/// the window moved or resized: a maximized or full screen window's own place is the one it had before
+fn seen_place(window: &Window, cx: &App) {
+    let id = window.window_handle().window_id();
+    let bounds = window.window_bounds();
+    let fullscreen = matches!(bounds, WindowBounds::Fullscreen(_));
+    let windowed = match bounds {
+        WindowBounds::Windowed(bounds) => Some(Windowed {
+            bounds,
+            display_uuid: display_uuid(window, cx),
+        }),
+        _ => None,
+    };
+    let maximized = maximized(window);
+    WINDOWED.with_borrow_mut(|w| {
+        let seen = w.entry(id).or_default();
+        if windowed.is_some() {
+            seen.windowed = windowed;
+        }
+        if !fullscreen {
+            seen.maximized = maximized;
+        }
+    });
+}
+
+/// whether the window is maximized, or will be when it is restored from the taskbar
+#[cfg(windows)]
+fn maximized(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED,
+    };
+    let Ok(RawWindowHandle::Win32(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw())
+    else {
+        return window.is_maximized();
+    };
+    let mut p = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        // SAFETY: WINDOWPLACEMENT is plain data, valid all zeros
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: the handle is this live window's, and p is sized as the call requires
+    if unsafe { GetWindowPlacement(h.hwnd.get() as _, &mut p) } == 0 {
+        return window.is_maximized();
+    }
+    p.showCmd == SW_SHOWMAXIMIZED as u32
+        || (p.showCmd == SW_SHOWMINIMIZED as u32 && p.flags & WPF_RESTORETOMAXIMIZED != 0)
+}
+
+#[cfg(not(windows))]
+fn maximized(window: &Window) -> bool {
+    window.is_maximized()
+}
+
+/// the window's place, size, display and whether it is maximized, kept for the next run, once
+pub fn keep_place(window: &Window, cx: &App) {
+    let id = window.window_handle().window_id();
+    // a window not followed is one already kept, as the quit after its close asks again
+    if WINDOWED.with_borrow(|w| !w.contains_key(&id)) {
+        return;
+    }
+    seen_place(window, cx);
+    let Seen {
+        windowed,
+        maximized,
+    } = WINDOWED
+        .with_borrow_mut(|w| w.remove(&id))
+        .unwrap_or_default();
+    let now = display_uuid(window, cx);
+    look::keep(|st| {
+        if let Some(Windowed {
+            bounds: b,
+            display_uuid,
+        }) = windowed
+        {
+            st.window = Some([
+                b.origin.x.into(),
+                b.origin.y.into(),
+                b.size.width.into(),
+                b.size.height.into(),
+            ]);
+            st.display_uuid = display_uuid;
+        }
+        if maximized && let Some(u) = now {
+            // a window's place is kept against its display, so another display's is of no use
+            if st.display_uuid.as_ref() != Some(&u) {
+                st.window = None;
+            }
+            st.display_uuid = Some(u);
+        }
+        // full screen is not kept: a window closed full screen keeps what it came from
+        st.maximized = maximized;
+    })
+}
+
 /// the window's content: a workspace that opens what the command line asked, or a layout the listing picks
 fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
+    seen_place(window, cx);
+    window.on_window_should_close(cx, |window, cx| {
+        keep_place(window, cx);
+        true
+    });
     cx.new(|cx| {
+        cx.observe_window_bounds(window, |_, window, cx| seen_place(window, cx))
+            .detach();
         cx.observe_window_appearance(window, |_, window, cx| {
             look::system(window.appearance(), cx)
         })
         .detach();
-        cx.observe_window_bounds(window, |w: &mut Workspace, window, cx| w.placed(window, cx))
-            .detach();
         let mut w = Workspace::new(cx);
         match asked {
             Asked {
@@ -1874,6 +1962,22 @@ fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspac
 #[cfg(all(test, unix))]
 mod e2e;
 
+/// a kept place moved wholly onto its display, if it is on it at all and fits it
+fn onto(b: Bounds<Pixels>, d: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    if !d.intersects(&b) || b.size.width > d.size.width || b.size.height > d.size.height {
+        return None;
+    }
+    let x = b
+        .origin
+        .x
+        .clamp(d.origin.x, d.origin.x + d.size.width - b.size.width);
+    let y = b
+        .origin
+        .y
+        .clamp(d.origin.y, d.origin.y + d.size.height - b.size.height);
+    Some(Bounds::new(point(x, y), b.size))
+}
+
 /// the window's size when it has no place kept: the largest 16:9 size within 80% of the display, and at least 720p
 fn first_size(work: Option<gpui_kit::Size<Pixels>>) -> gpui_kit::Size<Pixels> {
     const SIZES: [(f32, f32); 3] = [(1920., 1080.), (1600., 900.), (1280., 720.)];
@@ -1892,8 +1996,8 @@ mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Start, TabPick, Target, Want, Zone, asked,
         default_layout, dragged, filled, first_size, focus_instead, focus_toward, hidden_leaves,
-        joined, listed_layouts, moved, outline, placed, placed_sid, put_in, reorder, tab_pick,
-        zone_at,
+        joined, listed_layouts, moved, onto, outline, placed, placed_sid, put_in, reorder,
+        tab_pick, zone_at,
     };
     use crate::keys::Dir;
     use delish::layout::{Edit, NodeId, Put, Tree, WHOLE};
@@ -2578,5 +2682,23 @@ mod tests {
         assert_eq!(on(2048., 1130.), size(px(1600.), px(900.)));
         assert_eq!(on(1280., 680.), size(px(1280.), px(720.)));
         assert_eq!(first_size(None), size(px(1280.), px(720.)));
+    }
+
+    #[test]
+    fn a_kept_place_is_moved_onto_its_display_and_let_go_when_it_is_off_it_or_too_big() {
+        use gpui_kit::{Bounds, point, px, size};
+        let b =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let d = b(0., 0., 1920., 1080.);
+        assert_eq!(
+            onto(b(100., 50., 1200., 760.), d),
+            Some(b(100., 50., 1200., 760.))
+        );
+        assert_eq!(
+            onto(b(1000., -200., 1200., 760.), d),
+            Some(b(720., 0., 1200., 760.))
+        );
+        assert_eq!(onto(b(3000., 50., 1200., 760.), d), None);
+        assert_eq!(onto(b(0., 0., 2560., 1440.), d), None);
     }
 }
