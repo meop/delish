@@ -540,6 +540,10 @@ impl Workspace {
             WindowBounds::Maximized(_) => (None, true),
             WindowBounds::Fullscreen(_) => return,
         };
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -554,6 +558,13 @@ impl Workspace {
                                 b.size.width.into(),
                                 b.size.height.into(),
                             ]);
+                        }
+                        if let Some(u) = display_uuid {
+                            // a window's place is kept against its display, so another display's is of no use
+                            if bounds.is_none() && st.display_uuid.as_ref() != Some(&u) {
+                                st.window = None;
+                            }
+                            st.display_uuid = Some(u);
                         }
                         st.maximized = maximized;
                     })
@@ -1766,13 +1777,26 @@ fn main() {
                 cx.set_menus(menus::menus());
             }
             let kept = look::kept();
-            let bounds = kept
+            let displays = cx.displays();
+            let display = kept.display_uuid.as_ref().and_then(|u| {
+                displays
+                    .iter()
+                    .find(|d| d.uuid().is_ok_and(|id| id.to_string() == *u))
+            });
+            let restored = kept
                 .window
                 .map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))))
-                .filter(|b| cx.displays().iter().any(|d| d.bounds().intersects(b)))
-                .unwrap_or_else(|| Bounds::centered(None, size(px(1200.), px(760.)), cx));
+                .filter(|b| match (&kept.display_uuid, display) {
+                    (Some(_), Some(d)) => d.bounds().intersects(b),
+                    (Some(_), None) => false,
+                    (None, _) => displays.iter().any(|d| d.bounds().intersects(b)),
+                });
+            let display_id = display.map(|d| d.id());
+            let bounds = restored
+                .unwrap_or_else(|| Bounds::centered(display_id, size(px(1200.), px(760.)), cx));
             gpui_kit::open_window(
                 WindowOptions {
+                    display_id,
                     window_bounds: Some(if kept.maximized {
                         WindowBounds::Maximized(bounds)
                     } else {

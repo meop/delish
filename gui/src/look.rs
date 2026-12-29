@@ -352,6 +352,8 @@ pub struct State {
     pub width: Option<f32>,
     /// the window's place and size when it is not maximized: x, y, width, height
     pub window: Option<[f32; 4]>,
+    /// the display the window was on: macOS places a window against the display it opens on
+    pub display_uuid: Option<String>,
     pub maximized: bool,
 }
 
@@ -379,10 +381,15 @@ pub fn parse_state(text: &str) -> State {
             [x, y, w, h] if w >= 200. && h >= 150. => Some([x, y, w, h]),
             _ => None,
         });
+    let display_uuid = t
+        .get("display_uuid")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let maximized = t.get("maximized").and_then(|v| v.as_bool()) == Some(true);
     State {
         width,
         window,
+        display_uuid,
         maximized,
     }
 }
@@ -398,6 +405,9 @@ pub fn shown_state(st: &State) -> String {
             .map(|n| i64::from(n.round() as i32).into())
             .collect();
         kv.push(("window", n.into()));
+    }
+    if let Some(d) = &st.display_uuid {
+        kv.push(("display_uuid", d.as_str().into()));
     }
     if st.maximized {
         kv.push(("maximized", true.into()));
@@ -687,6 +697,7 @@ mod tests {
         let st = State {
             width: Some(300.),
             window: Some([-40., 20., 1200., 760.]),
+            display_uuid: Some("display-uuid".into()),
             maximized: true,
         };
         assert_eq!(parse_state(&shown_state(&st)), st);
@@ -700,6 +711,7 @@ mod tests {
             State {
                 width: Some(300.5),
                 window: None,
+                display_uuid: None,
                 maximized: true
             }
         );
