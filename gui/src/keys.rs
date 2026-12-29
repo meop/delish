@@ -149,55 +149,52 @@ impl Chord {
     }
 }
 
-/// each action's keys, by its name; on macOS ghostty's Mac keys and the Linux and Windows ones too, so the same
-/// hands work on every machine
+/// each action's keys, by its name; the platform's own on macOS
 fn defaults(mac: bool) -> Vec<(&'static str, Vec<String>)> {
-    let mut out: Vec<(&'static str, Vec<&str>)> = vec![
-        ("new_tab", vec!["ctrl+shift+t"]),
-        ("new_pane_right", vec!["ctrl+shift+o"]),
-        ("new_pane_down", vec!["ctrl+shift+e"]),
-        ("leave_pane", vec!["ctrl+shift+w"]),
-        ("next_tab", vec!["ctrl+tab", "ctrl+pagedown"]),
-        ("previous_tab", vec!["ctrl+shift+tab", "ctrl+pageup"]),
-        ("paste", vec!["ctrl+shift+v", "shift+insert"]),
-    ];
-    if mac {
-        for (name, keys) in [
-            ("new_tab", vec!["cmd+t"]),
-            ("new_pane_right", vec!["cmd+d"]),
-            ("new_pane_down", vec!["cmd+shift+d"]),
-            ("leave_pane", vec!["cmd+w"]),
-            ("next_tab", vec!["cmd+shift+]"]),
-            ("previous_tab", vec!["cmd+shift+["]),
-            ("paste", vec!["cmd+v"]),
-        ] {
-            if let Some((_, k)) = out.iter_mut().find(|(n, _)| *n == name) {
-                k.splice(0..0, keys);
-            }
-        }
-    }
-    let mut out: Vec<(&'static str, Vec<String>)> = out
-        .into_iter()
-        .map(|(n, k)| (n, k.into_iter().map(String::from).collect()))
-        .collect();
-    let with_mac = |pc: String, m: String| if mac { vec![m, pc] } else { vec![pc] };
+    let m = if mac { "cmd" } else { "ctrl+shift" };
+    let mut out: Vec<(&'static str, Vec<String>)> = if mac {
+        vec![
+            ("new_tab", vec!["cmd+t".into()]),
+            ("new_pane_right", vec!["cmd+d".into()]),
+            ("new_pane_down", vec!["cmd+shift+d".into()]),
+            ("leave_pane", vec!["cmd+w".into()]),
+            ("next_tab", vec!["cmd+shift+]".into(), "ctrl+tab".into()]),
+            (
+                "previous_tab",
+                vec!["cmd+shift+[".into(), "ctrl+shift+tab".into()],
+            ),
+            ("paste", vec!["cmd+v".into()]),
+        ]
+    } else {
+        vec![
+            ("new_tab", vec![format!("{m}+t")]),
+            ("new_pane_right", vec![format!("{m}+o")]),
+            ("new_pane_down", vec![format!("{m}+e")]),
+            ("leave_pane", vec![format!("{m}+w")]),
+            ("next_tab", vec!["ctrl+tab".into(), "ctrl+pagedown".into()]),
+            (
+                "previous_tab",
+                vec!["ctrl+shift+tab".into(), "ctrl+pageup".into()],
+            ),
+            ("paste", vec![format!("{m}+v"), "shift+insert".into()]),
+        ]
+    };
+    let number = if mac { "cmd" } else { "ctrl+alt" };
     let names = [
         "tab_1", "tab_2", "tab_3", "tab_4", "tab_5", "tab_6", "tab_7", "tab_8",
     ];
     for (i, n) in names.iter().enumerate() {
-        out.push((
-            n,
-            with_mac(format!("ctrl+alt+{}", i + 1), format!("cmd+{}", i + 1)),
-        ));
+        out.push((n, vec![format!("{number}+{}", i + 1)]));
     }
-    out.push(("last_tab", with_mac("ctrl+alt+9".into(), "cmd+9".into())));
+    out.push(("last_tab", vec![format!("{number}+9")]));
+    let focus = if mac { "cmd+alt" } else { "ctrl+alt" };
     for (n, k) in [
         ("focus_left", "left"),
         ("focus_right", "right"),
         ("focus_up", "up"),
         ("focus_down", "down"),
     ] {
-        out.push((n, with_mac(format!("ctrl+alt+{k}"), format!("cmd+alt+{k}"))));
+        out.push((n, vec![format!("{focus}+{k}")]));
     }
     out
 }
@@ -327,29 +324,6 @@ mod tests {
         assert_eq!(cmd("]", true, false), Some(Action::NextTab));
         assert_eq!(cmd("up", false, true), Some(Action::Focus(Dir::Up)));
         assert_eq!(cmd("2", false, false), Some(Action::Tab(2)));
-    }
-
-    #[test]
-    fn on_macos_the_linux_and_windows_keys_work_too() {
-        let mac = Keys::new(&BTreeMap::new(), true);
-        let pc = Keys::new(&BTreeMap::new(), false);
-        for (key, ctrl, shift, alt) in [
-            ("t", true, true, false),
-            ("o", true, true, false),
-            ("e", true, true, false),
-            ("w", true, true, false),
-            ("pagedown", true, false, false),
-            ("pageup", true, false, false),
-            ("insert", false, true, false),
-            ("3", true, false, true),
-            ("9", true, false, true),
-            ("left", true, false, true),
-            ("up", true, false, true),
-        ] {
-            let k = ks(key, ctrl, shift, alt, false);
-            assert!(mac.action(&k).is_some(), "{key}");
-            assert_eq!(mac.action(&k), pc.action(&k), "{key}");
-        }
     }
 
     #[test]

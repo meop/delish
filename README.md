@@ -647,11 +647,9 @@ The keys are ghostty's, with Windows Terminal's for a tab by its number (Alt and
 | `focus_left`, `_right`, `_up`, `_down` | Ctrl+Alt+arrows                   | Cmd+Opt+arrows              | the pane that way                  |
 | `paste`                                | Ctrl+Shift+V, Shift+Insert        | Cmd+V                       | the clipboard typed into the pane  |
 
-On macOS the Linux and Windows keys work as well, and are the window's there too rather than a program's, so the same
-keys work on every machine, also where a Mac key is held by something global (a window manager's own). A tab here is one
-of the tab group holding the focused pane. Any of them can be changed in a `[keys]` table at the end of `gui.toml`, a
-key or a list of them, as ghostty and Windows Terminal write keys (`ctrl`, `shift`, `alt`, `cmd`, then the key: a
-letter, a digit, `tab`, `pageup`, `left`, `[`); `[]` turns one off. A name or key it cannot read is let go.
+A tab here is one of the tab group holding the focused pane. Any of them can be changed in a `[keys]` table at the end
+of `gui.toml`, a key or a list of them, as ghostty and Windows Terminal write keys (`ctrl`, `shift`, `alt`, `cmd`, then
+the key: a letter, a digit, `tab`, `pageup`, `left`, `[`); `[]` turns one off. A name or key it cannot read is let go.
 
 ```toml
 [keys]
