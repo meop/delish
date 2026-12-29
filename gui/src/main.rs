@@ -491,6 +491,24 @@ impl Workspace {
             }
         })
         .detach();
+        // the window's own bindings, such as tab to the next control, would take keys meant for the shell
+        let this = cx.weak_entity();
+        cx.intercept_keystrokes(move |e, window, cx| {
+            if look::get(cx).keys.action(&e.keystroke).is_some() {
+                return;
+            }
+            let Some(ws) = this.upgrade() else { return };
+            let pane = ws
+                .read(cx)
+                .cur()
+                .and_then(|o| o.panes.get(&o.focused?).cloned());
+            if let Some(p) = pane.filter(|p| p.read(cx).focus_handle().is_focused(window))
+                && p.update(cx, |p, cx| p.send_key(&e.keystroke, cx))
+            {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         Workspace {
             listed: Vec::new(),
             hosts: Vec::new(),

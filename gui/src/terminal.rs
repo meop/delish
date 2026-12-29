@@ -232,15 +232,26 @@ impl TerminalView {
             }
             return;
         }
+        if self.send_key(k, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    /// sends a key that is not text to the shell, if it has bytes there
+    pub fn send_key(&mut self, k: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if is_text(k) {
+            return false;
+        }
         if self.marked.take().is_some() {
             cx.notify();
         }
         let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
-        if let Some(bytes) = encode(k, app_cursor) {
-            self.link.input(&bytes);
-            window.prevent_default();
-            cx.stop_propagation();
-        }
+        let Some(bytes) = encode(k, app_cursor) else {
+            return false;
+        };
+        self.link.input(&bytes);
+        true
     }
 
     /// the screen's rows as text, trailing blanks dropped

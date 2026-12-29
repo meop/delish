@@ -391,6 +391,25 @@ fn typed_into_a_pane_a_command_runs_in_its_shell(cx: &mut TestAppContext) {
     shows(cx, &ws, id, "42x");
 }
 
+#[gpui_kit::test]
+fn tab_and_shift_tab_go_to_the_shell_in_a_focused_pane(cx: &mut TestAppContext) {
+    let (w, ws, _one) = ready(cx, "e2e-tab");
+    let id = pane_ids(&ws, cx)[0];
+    win(cx, w, |window, cx| window.click(("pane", id), cx));
+    cx.run_until_parked();
+    win(cx, w, |window, cx| {
+        window.input("IFS= read -r x; echo \"${#x}t\"", cx)
+    });
+    press(cx, w, "enter", "enter");
+    win(cx, w, |window, cx| window.input("a", cx));
+    press(cx, w, "tab", "tab");
+    press(cx, w, "shift-tab", "shift-tab");
+    win(cx, w, |window, cx| window.input("b", cx));
+    press(cx, w, "enter", "enter");
+    // a, a tab, the three bytes of shift-tab, b
+    shows(cx, &ws, id, "6t");
+}
+
 /// the pane's screen, once a line of it is `line`
 fn shows(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: NodeId, line: &str) {
     let text = {
