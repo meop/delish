@@ -1754,6 +1754,8 @@ fn main() {
     log::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
+        // macOS would otherwise keep the app running with no window
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);
             look::start(cx);
