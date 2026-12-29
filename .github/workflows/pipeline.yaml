@@ -32,10 +32,22 @@ jobs:
       - name: Check for version tag
         id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           echo "Target version: $VERSION"
-          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+          # only a 404 means there is no release; any other failure stops here, so it never releases twice
+          released() {
+            local out
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq .id 2>&1); then return 0; fi
+            [[ $out == *"HTTP 404"* ]] && return 1
+            echo "Could not look up the v$VERSION release: $out" >&2
+            exit 1
+          }
+          # a tag on this commit with no release yet is a release whose first run failed after tagging
+          if git rev-parse "v$VERSION" >/dev/null 2>&1 &&
+            { [[ "$(git rev-parse "v$VERSION^{commit}")" != "$GITHUB_SHA" ]] || released; }; then
             echo "Tag v$VERSION already exists. Skipping release steps."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -181,8 +193,15 @@ jobs:
           gpg --batch --verify SHA256SUMS.sig SHA256SUMS
       - name: Create signed tag
         run: |
-          git tag -s "v${{ needs.version.outputs.new_version }}" -m "Release v${{ needs.version.outputs.new_version }}"
-          git push origin "v${{ needs.version.outputs.new_version }}"
+          tag=v${{ needs.version.outputs.new_version }}
+          # a rerun finds the tag its first run pushed, on this commit
+          if at=$(git ls-remote --exit-code origin "refs/tags/$tag^{}"); then
+            [[ "${at%%[[:space:]]*}" == "$GITHUB_SHA" ]] || { echo "$tag is on another commit" >&2; exit 1; }
+            echo "$tag exists"
+            exit 0
+          fi
+          git tag -s "$tag" -m "Release $tag"
+          git push origin "$tag"
       - name: Create GitHub release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -192,6 +211,11 @@ jobs:
           PRERELEASE=()
           if [[ $VERSION == *-* ]]; then
             PRERELEASE=(--prerelease)
+          fi
+          # a rerun finds the release its first run made, and replaces its files
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" --clobber dist/*.tar.gz dist/*.zip dist/SHA256SUMS dist/SHA256SUMS.sig
+            exit 0
           fi
           gh release create "v$VERSION" \
             --title "v$VERSION" \
