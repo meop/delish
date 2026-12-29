@@ -1792,8 +1792,14 @@ fn main() {
                     (None, _) => displays.iter().any(|d| d.bounds().intersects(b)),
                 });
             let display_id = display.map(|d| d.id());
-            let bounds = restored
-                .unwrap_or_else(|| Bounds::centered(display_id, size(px(1200.), px(760.)), cx));
+            let bounds = restored.unwrap_or_else(|| {
+                let work = display
+                    .cloned()
+                    .or_else(|| cx.primary_display())
+                    .or_else(|| displays.first().cloned())
+                    .map(|d| d.visible_bounds().size);
+                Bounds::centered(display_id, first_size(work), cx)
+            });
             gpui_kit::open_window(
                 WindowOptions {
                     display_id,
@@ -1868,12 +1874,26 @@ fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspac
 #[cfg(all(test, unix))]
 mod e2e;
 
+/// the window's size when it has no place kept: the largest 16:9 size within 80% of the display, and at least 720p
+fn first_size(work: Option<gpui_kit::Size<Pixels>>) -> gpui_kit::Size<Pixels> {
+    const SIZES: [(f32, f32); 3] = [(1920., 1080.), (1600., 900.), (1280., 720.)];
+    let fits = |(w, h): (f32, f32)| {
+        work.is_some_and(|a| w <= f32::from(a.width) * 0.8 && h <= f32::from(a.height) * 0.8)
+    };
+    let (w, h) = SIZES
+        .into_iter()
+        .find(|s| fits(*s))
+        .unwrap_or(SIZES[SIZES.len() - 1]);
+    size(px(w), px(h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Asked, Kind, Leaf, ListedLayout, Node, Place, Start, TabPick, Target, Want, Zone, asked,
-        default_layout, dragged, filled, focus_instead, focus_toward, hidden_leaves, joined,
-        listed_layouts, moved, outline, placed, placed_sid, put_in, reorder, tab_pick, zone_at,
+        default_layout, dragged, filled, first_size, focus_instead, focus_toward, hidden_leaves,
+        joined, listed_layouts, moved, outline, placed, placed_sid, put_in, reorder, tab_pick,
+        zone_at,
     };
     use crate::keys::Dir;
     use delish::layout::{Edit, NodeId, Put, Tree, WHOLE};
@@ -2547,5 +2567,16 @@ mod tests {
         assert_eq!(focus_toward(&root, Some(br), Dir::Up), Some(tr));
         assert_eq!(focus_toward(&root, Some(br), Dir::Left), Some(bl));
         assert_eq!(focus_toward(&root, Some(bl), Dir::Down), None);
+    }
+
+    #[test]
+    fn a_first_window_is_the_largest_16_9_size_within_80_percent_of_the_display() {
+        use gpui_kit::{px, size};
+        let on = |w: f32, h: f32| first_size(Some(size(px(w), px(h))));
+        assert_eq!(on(2560., 1400.), size(px(1920.), px(1080.)));
+        assert_eq!(on(1920., 1040.), size(px(1280.), px(720.)));
+        assert_eq!(on(2048., 1130.), size(px(1600.), px(900.)));
+        assert_eq!(on(1280., 680.), size(px(1280.), px(720.)));
+        assert_eq!(first_size(None), size(px(1280.), px(720.)));
     }
 }
