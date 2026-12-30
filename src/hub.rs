@@ -807,7 +807,10 @@ impl Shared {
     fn changed(&self, s: &mut State) {
         let size = {
             let shown = s.clients.iter().any(|c| c.gone.is_none() && !c.hidden);
-            let mut live = s.clients.iter().filter(|c| c.gone.is_none() && (!shown || !c.hidden));
+            let mut live = s
+                .clients
+                .iter()
+                .filter(|c| c.gone.is_none() && (!shown || !c.hidden));
             live.next().map(|first| {
                 live.fold(first.size, |a, c| Size {
                     rows: a.rows.min(c.size.rows),
@@ -2003,12 +2006,19 @@ mod tests {
     fn a_hidden_client_sizes_the_session_only_while_every_client_is_hidden() {
         let h = hub();
         let s = h.open("a".into(), pipes_or_sleep(false)).unwrap();
-        let big = Size { rows: 40, cols: 120 };
+        let big = Size {
+            rows: 40,
+            cols: 120,
+        };
         let a = s.attach(big, None, false).unwrap();
         let b = s.attach(TEN, None, false).unwrap();
         assert_eq!(s.size(), TEN);
         b.hide(true);
-        assert_eq!(s.size(), big, "a pane not drawn leaves the session to the one shown");
+        assert_eq!(
+            s.size(),
+            big,
+            "a pane not drawn leaves the session to the one shown"
+        );
         a.hide(true);
         assert_eq!(s.size(), TEN, "every one hidden: all of them");
         a.hide(false);

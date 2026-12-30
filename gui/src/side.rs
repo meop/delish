@@ -939,7 +939,7 @@ mod tests {
         let wanted = shows(&root, ids[1]);
         assert_eq!(wanted.len(), 1);
         let (tabs, index) = wanted[0];
-        t.apply(Edit::Show { tabs, index }).unwrap();
+        t.show(tabs, index).unwrap();
         assert!(shows(t.root.as_ref().unwrap(), ids[1]).is_empty());
         assert_eq!(shows(t.root.as_ref().unwrap(), ids[2]).len(), 1);
     }

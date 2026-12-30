@@ -59,10 +59,11 @@ One format everywhere: each message a u32 LE length and a postcard `Msg`, on the
 socket; on a QUIC stream the opener writes its request first, because a stream reaches the other end with its first
 bytes, and `Hello` comes back after.
 
-`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/12`), so `delishd`s on different
-protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11
-brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits `Move` and `Reshape`; 13
-the layout events an announcement carries.
+`PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/<protocol>`, built from it), so
+`delishd`s on different protocols never connect. A protocol change means every host upgrades together, so changes are
+batched: protocol 11 brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits
+`Move` and `Reshape`; 13 the layout events an announcement carries; 14 `Show` gone, which tab is shown being each
+window's own.
 
 ## The graph
 
@@ -242,11 +243,14 @@ dropped so nothing a client names can forge a line.
   gives focus to the pane shown in its place: the shown tab's in the same group, else the first shown. One that takes it
   out gives focus to the first pane shown in the nearest group still holding where it was, not the layout's first.
 - **Which tab each group shows is the window's, as its focus is.** A layout is shared by every window on it to be worked
-  in, so one host types in one tab while another types in another; a switch shown in every window took that away. A
-  window sends no `Show` (it stays in the protocol, unused) and keeps the tab it shows in each group, by id and place,
-  over each view. The owner's `active` counts only where this window's own edit changed it, as a tab it put or moved,
-  and for a group new to the window that holds no pane it showed: a group made around a pane it shows keeps that pane,
-  and a tab gone gives way to the one in its place, as the owner's own tab does. A pane given focus shows its tabs.
+  in, so one host types in one tab while another types in another; a switch shown in every window took that away, and
+  protocol 14 dropped `Show`. A window keeps the tab it shows in each group, by id and place, over each view; a tab gone
+  gives way to the one in its place, as the owner's own does. What its own edits put in or moved it shows once a view
+  has it there: a session in a pane new to the view, a node somewhere else than it was. It goes by what it asked for,
+  not by what the owner's `active` did, so another window's edit made at the same time is never taken for its own. A
+  group new to the window shows the tab holding a pane it showed, as when a tab is put beside a pane, else the owner's
+  `active`, which is now only where a window new to a group starts. A pane given focus, or moved with focus, shows its
+  tabs.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

@@ -11,7 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::{Edit, Lid, Node};
 
-pub const PROTOCOL: u32 = 13;
+/// the protocol's number, a literal so the ALPN is built from it
+macro_rules! protocol {
+    () => {
+        14
+    };
+}
+
+pub const PROTOCOL: u32 = protocol!();
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// what delishd is built from, by build.rs: two releases with the same one have the same delishd
 pub const DAEMON: &str = env!("DELISH_DAEMON");
@@ -32,7 +39,7 @@ pub fn daemon(version: &str) -> &str {
 }
 
 /// the QUIC ALPN between two `delishd`s: requests on streams, routed packets as datagrams
-pub const ALPN: &[u8] = b"delish/12";
+pub const ALPN: &[u8] = concat!("delish/", protocol!()).as_bytes();
 
 const MAX_MESSAGE: u32 = 16 << 20;
 
@@ -375,6 +382,11 @@ mod tests {
             argv: vec!["nu".into(), "-c".into(), "print ünï".into()],
             env: vec![("TERM".into(), "xterm-256color".into())],
         }
+    }
+
+    #[test]
+    fn the_alpn_names_the_protocol() {
+        assert_eq!(ALPN, format!("delish/{PROTOCOL}").as_bytes());
     }
 
     #[test]

@@ -526,8 +526,8 @@ answering. ghpm keeps a version a program runs from (0.17.2 on), and its `tidy` 
 A restart ends every session the server runs, the one it was typed in too, so have the service manager do it
 (`systemctl`, `launchctl kickstart`, a process started apart from the session on Windows), which finishes the restart
 even when the session that asked for it ends. A client and a server on different protocols stop at once and say which to
-update; two `delishd`s on different protocols do not connect at all (the QUIC protocol name is `delish/10`), and show as
-not reachable in `list`.
+update; two `delishd`s on different protocols do not connect at all (the QUIC protocol name is `delish/<protocol>`), and
+show as not reachable in `list`.
 
 ## Rolling out 0.9
 

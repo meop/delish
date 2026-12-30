@@ -130,8 +130,6 @@ pub enum Edit {
     Rename { node: NodeId, name: String },
     /// a split's shares, one for each part
     Sizes { split: NodeId, sizes: Vec<u16> },
-    /// the tab shown in a tab group
-    Show { tabs: NodeId, index: u32 },
     /// every pane on the session out: it ended
     Ended { sid: Sid },
     /// a node, and what is in it, moved beside `at`, its ids kept; never into itself
@@ -160,7 +158,6 @@ impl Edit {
             Edit::Remove { node } => format!("node {node} taken out"),
             Edit::Rename { node, name } => format!("node {node} named {name}"),
             Edit::Sizes { split, sizes } => format!("node {split} sized {sizes:?}"),
-            Edit::Show { tabs, index } => format!("tab {index} of node {tabs} shown"),
             Edit::Ended { sid } => format!(
                 "the panes of session {} taken out as it ended",
                 sid[..4]
@@ -278,6 +275,18 @@ impl Tree {
         }
     }
 
+    /// the tab a group starts on in a window that has not shown it: which tab is shown is each window's own
+    pub fn show(&mut self, tabs: NodeId, index: u32) -> Result<(), String> {
+        match self.node_mut(tabs).map(|n| &mut n.kind) {
+            Some(Kind::Tabs { active, tabs: t }) if (index as usize) < t.len() => {
+                *active = index as usize;
+                Ok(())
+            }
+            Some(Kind::Tabs { .. }) => Err(format!("no tab {index}")),
+            _ => Err(gone(tabs)),
+        }
+    }
+
     pub fn apply(&mut self, edit: Edit) -> Result<(), String> {
         let full = self.root.as_ref().map_or(0, Node::count) + 2 > MAX_NODES;
         match edit {
@@ -301,14 +310,6 @@ impl Tree {
                     Ok(())
                 }
                 _ => Err(gone(split)),
-            },
-            Edit::Show { tabs, index } => match self.node_mut(tabs).map(|n| &mut n.kind) {
-                Some(Kind::Tabs { active, tabs: t }) if (index as usize) < t.len() => {
-                    *active = index as usize;
-                    Ok(())
-                }
-                Some(Kind::Tabs { .. }) => Err(format!("no tab {index}")),
-                _ => Err(gone(tabs)),
             },
             Edit::Ended { sid } => {
                 let ids: Vec<NodeId> = self
@@ -826,9 +827,9 @@ mod tests {
             "[s1 s3 s2 s4*]",
             "a tab group given gets one more"
         );
-        t.apply(Edit::Show { tabs, index: 0 }).unwrap();
+        t.show(tabs, 0).unwrap();
         assert_eq!(shape(&t), "[s1* s3 s2 s4]");
-        assert!(t.apply(Edit::Show { tabs, index: 9 }).is_err());
+        assert!(t.show(tabs, 9).is_err());
     }
 
     fn tabs_of(t: &mut Tree, n: u8) {
@@ -1158,7 +1159,7 @@ mod tests {
             .unwrap();
         }
         let tabs = t.root.as_ref().unwrap().id;
-        t.apply(Edit::Show { tabs, index: 2 }).unwrap();
+        t.show(tabs, 2).unwrap();
         t.apply(Edit::Remove {
             node: id_of(&t, "s1"),
         })
@@ -1215,7 +1216,6 @@ mod tests {
                 split: 77,
                 sizes: vec![1],
             },
-            Edit::Show { tabs: 77, index: 0 },
             Edit::Split {
                 at: Some(77),
                 across: true,

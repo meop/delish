@@ -1383,10 +1383,7 @@ impl Server {
             match m {
                 Msg::LayoutEdit(e) => {
                     let what = e.said();
-                    // a tab shown is a window's look, and comes with every click
-                    let shown = matches!(e, crate::layout::Edit::Show { .. });
                     match self.layouts.edit(&lid, joined.app, e) {
-                        Ok(_) if shown => {}
                         Ok(name) => self.layout_event(format!("layout {name}: {what}, by {from}")),
                         Err(why) => log(&format!(
                             "layout {}: {what}, by {from}, not made: {why}",
