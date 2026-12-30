@@ -88,15 +88,22 @@ fn opened(
         gpui_kit::init(cx);
         look::start(cx);
     });
+    let want = layout.map(|n| Want::New {
+        name: Some(n.to_string()),
+        host: None,
+        root: None,
+    });
+    let (window, ws) = another(cx, want);
+    (window, ws, one)
+}
+
+/// one more window, on the daemon the first opened
+fn another(cx: &mut TestAppContext, layout: Option<Want>) -> (AnyWindowHandle, Entity<Workspace>) {
     let mut ws = None;
     let window = cx.open_window(size(px(1200.), px(760.)), |window, cx| {
         let w = workspace(
             Asked {
-                layout: layout.map(|n| Want::New {
-                    name: Some(n.to_string()),
-                    host: None,
-                    root: None,
-                }),
+                layout,
                 targets: Vec::new(),
                 foreground: true,
             },
@@ -106,7 +113,7 @@ fn opened(
         ws = Some(w.clone());
         gpui_kit::base::Root::new(w, window, cx)
     });
-    (window.into(), ws.unwrap(), one)
+    (window.into(), ws.unwrap())
 }
 
 /// the window run until `done` holds, the daemon's threads given real time; false after 10 s
@@ -359,6 +366,103 @@ fn a_tab_switched_is_this_windows_own_and_a_view_from_the_owner_keeps_it(cx: &mu
         Some((0, 2)),
         "{}",
         tree(&ws, cx)
+    );
+}
+
+#[gpui_kit::test]
+fn two_windows_on_a_layout_show_their_own_tabs_and_one_closed_gives_way_in_the_other(
+    cx: &mut TestAppContext,
+) {
+    let (a, wa, _one) = ready(cx, "e2e-two-windows");
+    press(cx, a, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &wa, 2);
+    let (b, wb) = another(
+        cx,
+        Some(Want::Join {
+            name: "e2e-two-windows".into(),
+            host: None,
+        }),
+    );
+    panes_come(cx, &wb, 2);
+    let shown =
+        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
+    let focused = |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).cur().and_then(|o| o.focused);
+    let comes = |cx: &mut TestAppContext, ws: &Entity<Workspace>, want: (usize, usize)| {
+        let w = ws.clone();
+        assert!(
+            until(cx, move |cx| shown(&w, cx) == Some(want)),
+            "{}",
+            tree(ws, cx)
+        );
+    };
+    comes(cx, &wb, (1, 2));
+    press(cx, a, "ctrl-alt-1", "cmd-1");
+    comes(cx, &wa, (0, 2));
+    assert_eq!(
+        cx.update(|cx| shown(&wb, cx)),
+        Some((1, 2)),
+        "b keeps its tab"
+    );
+    let wb2 = wb.clone();
+    assert!(
+        !until_briefly(cx, move |cx| shown(&wb2, cx) != Some((1, 2))),
+        "b keeps its tab: {}",
+        tree(&wb, cx)
+    );
+    let ids = pane_ids(&wa, cx);
+    press(cx, b, "ctrl-alt-1", "cmd-1");
+    comes(cx, &wb, (0, 2));
+    press(cx, b, "ctrl-shift-w", "cmd-w");
+    panes_come(cx, &wa, 1);
+    let wa2 = wa.clone();
+    let left = ids[1];
+    assert!(
+        until(cx, move |cx| focused(&wa2, cx) == Some(left)),
+        "a's tab closed by b: a shows and focuses the one left, {:?}",
+        cx.update(|cx| focused(&wa, cx))
+    );
+}
+
+#[gpui_kit::test]
+fn a_focused_pane_closed_by_another_window_gives_focus_to_what_is_left_of_its_group(
+    cx: &mut TestAppContext,
+) {
+    let (a, wa, _one) = ready(cx, "e2e-focus-near");
+    press(cx, a, "ctrl-shift-o", "cmd-d");
+    panes_come(cx, &wa, 2);
+    press(cx, a, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &wa, 3);
+    let ids = pane_ids(&wa, cx);
+    let focused = |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).cur().and_then(|o| o.focused);
+    assert_eq!(
+        cx.update(|cx| focused(&wa, cx)),
+        Some(ids[2]),
+        "{}",
+        tree(&wa, cx)
+    );
+    let (b, wb) = another(
+        cx,
+        Some(Want::Join {
+            name: "e2e-focus-near".into(),
+            host: None,
+        }),
+    );
+    panes_come(cx, &wb, 3);
+    let wb2 = wb.clone();
+    let gone = ids[2];
+    assert!(until(cx, move |cx| focused(&wb2, cx).is_some()));
+    win(cx, b, |window, cx| window.click(("pane", gone), cx));
+    let wb2 = wb.clone();
+    assert!(until(cx, move |cx| focused(&wb2, cx) == Some(gone)));
+    press(cx, b, "ctrl-shift-w", "cmd-w");
+    panes_come(cx, &wa, 2);
+    let wa2 = wa.clone();
+    let near = ids[1];
+    assert!(
+        until(cx, move |cx| focused(&wa2, cx) == Some(near)),
+        "not the pane its group was folded into: {:?} in {}",
+        cx.update(|cx| focused(&wa, cx)),
+        tree(&wa, cx)
     );
 }
 

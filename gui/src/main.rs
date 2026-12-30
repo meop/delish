@@ -234,8 +234,9 @@ struct Open {
     owner_shown: HashMap<NodeId, Option<NodeId>>,
     /// an edit sent since the last view that may show a tab, as a tab put or moved, which this window follows
     sent: bool,
-    /// the groups holding the focused pane in the last view, nearest last, to focus one near it once it is gone
-    trail: Vec<NodeId>,
+    /// the groups holding the focused pane in the last view and their panes, nearest last, to focus one near it once
+    /// it is gone
+    trail: Vec<(NodeId, Vec<NodeId>)>,
 }
 
 impl Open {
@@ -261,7 +262,11 @@ impl Open {
     /// a view from the owner, each group on the tab this window shows there
     fn take(&mut self, view: owner::View) {
         if let (Some(r), Some(f)) = (self.root(), self.focused) {
-            self.trail = above(r, f);
+            self.trail = above(r, f)
+                .into_iter()
+                .filter_map(|g| r.find(g))
+                .map(|g| (g.id, g.leaves().into_iter().map(|(id, _)| id).collect()))
+                .collect();
         }
         let seen = self.root().map_or_else(HashSet::new, |r| {
             let hidden = hidden_leaves(r);
@@ -1071,11 +1076,18 @@ impl Workspace {
                             .map(|(id, _)| id)
                             .find(|id| !hidden.contains(id))
                     };
+                    // a group gone was folded into what was left of it
                     o.focused = o
                         .trail
                         .iter()
                         .rev()
-                        .find_map(|g| r.find(*g).and_then(first))
+                        .find_map(|(g, panes)| match r.find(*g) {
+                            Some(g) => first(g),
+                            None => panes
+                                .iter()
+                                .copied()
+                                .find(|id| ids.contains(id) && !hidden.contains(id)),
+                        })
                         .or_else(|| first(r))
                 }
             }

@@ -117,9 +117,9 @@ impl Workspace {
                             .px_2()
                             .min_w_0()
                             .cursor_pointer()
-                            .when(shown, |d| d.bg(rgb(p.bg)).text_color(rgb(p.fg)))
-                            .when(shown && focused, |d| {
-                                d.border_t_2().border_color(rgb(p.accent))
+                            .when(shown, |d| {
+                                d.bg(rgb(if focused { p.raised } else { p.bg }))
+                                    .text_color(rgb(p.fg))
                             })
                             .hover(|s| s.bg(rgb(p.hover)))
                             .when(stirred, |d| {
@@ -286,12 +286,7 @@ impl Workspace {
                     .px_3()
                     .min_w_0()
                     .cursor_pointer()
-                    .when(shown, |d| {
-                        d.bg(rgb(p.bg))
-                            .text_color(rgb(p.fg))
-                            .border_b_2()
-                            .border_color(rgb(p.accent))
-                    })
+                    .when(shown, |d| d.bg(rgb(p.raised)).text_color(rgb(p.fg)))
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(div().truncate().child(o.title()))
                     .when(o.away.is_some(), |d| {
