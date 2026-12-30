@@ -48,8 +48,9 @@ fn quoted(path: &str) -> String {
 }
 
 /// whether a program is a build in a cargo target folder, which never becomes the desktop's
-/// the program as it was started, by name or path: a shim's path, which outlives the versioned program it runs, else
-/// this program's
+/// the program as it was started: a shim's path, which outlives the versioned program it runs. Started by its own path,
+/// as an entry written before there was a shim does, it is the program of its name on PATH, a shim's when there is one;
+/// else this program's
 fn started(exe: &std::path::Path) -> std::path::PathBuf {
     let path = std::env::var_os("PATH");
     launcher(std::env::args_os().next().as_deref(), path.as_deref(), exe)
@@ -63,13 +64,18 @@ fn launcher(
     let Some(arg0) = arg0.map(std::path::Path::new) else {
         return exe.to_path_buf();
     };
-    let found = if arg0.is_absolute() {
-        Some(arg0.to_path_buf())
-    } else if arg0.components().count() == 1 {
+    let on_path = |name: &std::ffi::OsStr| {
         path.into_iter()
             .flat_map(std::env::split_paths)
-            .map(|d| d.join(arg0))
+            .map(|d| d.join(name))
             .find(|p| p.is_file())
+    };
+    let itself =
+        |p: &std::path::Path| std::fs::canonicalize(p).ok() == std::fs::canonicalize(exe).ok();
+    let found = if arg0.is_absolute() && !itself(arg0) {
+        Some(arg0.to_path_buf())
+    } else if arg0.is_absolute() || arg0.components().count() == 1 {
+        arg0.file_name().and_then(on_path)
     } else {
         None
     };
@@ -159,6 +165,8 @@ mod tests {
         let shim = bin.join("delish-gui");
         std::fs::write(&shim, "").unwrap();
         let exe = dir.join("0.26.0/delish-gui");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
         let path = std::env::join_paths([dir.join("none"), bin.clone()]).unwrap();
         let by = |arg0: &str| launcher(Some(arg0.as_ref()), Some(&path), &exe);
         assert_eq!(by("delish-gui"), shim, "by name, found on PATH");
@@ -169,6 +177,13 @@ mod tests {
             "a relative path names no place to come back to"
         );
         assert_eq!(by("/nowhere/delish-gui"), exe);
+        assert_eq!(
+            by(exe.to_str().unwrap()),
+            shim,
+            "started by its own path, as an older entry does, it takes the one on PATH"
+        );
+        let bare = std::env::join_paths([dir.join("none")]).unwrap();
+        assert_eq!(launcher(Some(exe.as_os_str()), Some(&bare), &exe), exe);
         assert_eq!(launcher(None, Some(&path), &exe), exe);
         std::fs::remove_dir_all(&dir).unwrap();
     }

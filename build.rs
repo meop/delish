@@ -130,12 +130,12 @@ fn main() {
         h.text(&String::from_utf8_lossy(&fs::read(p).unwrap_or_default()));
     }
 
-    // the manifest without the package's version, which a release bumps whatever it changes
+    // the manifest without the version, the package's or its workspace's, which a release bumps whatever it changes
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     let mut in_package = false;
     for line in manifest.lines() {
         if line.starts_with('[') {
-            in_package = line.trim() == "[package]";
+            in_package = matches!(line.trim(), "[package]" | "[workspace.package]");
         }
         if !(in_package && line.trim_start().starts_with("version")) {
             h.text(line);
