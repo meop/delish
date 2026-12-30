@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use jiff::tz::TimeZone;
@@ -202,6 +203,7 @@ impl Render for LogView {
                     .h(height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .vertical_scrollbar(&self.scroll)
                     .font_family(family)
                     .text_sm()
                     .children(rows),

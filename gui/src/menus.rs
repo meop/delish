@@ -102,8 +102,10 @@ pub fn main_menu(
         }
         m
     })
-    .submenu("Font size", window, cx, move |mut m, _, _| {
-        m = m.max_h(px(420.)).scrollable(true);
+    .submenu("Font size", window, cx, move |mut m, window, _| {
+        m = m
+            .max_h(window.viewport_size().height - px(16.))
+            .scrollable(true);
         for s in look::SIZES {
             m = m.item(
                 PopupMenuItem::new(s.to_string())
