@@ -4,9 +4,9 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Selectable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 
@@ -146,10 +146,10 @@ impl Render for LogView {
         let sources: Vec<_> = Source::ALL
             .iter()
             .map(|&(s, label)| {
-                Button::new(label)
+                Checkbox::new(label)
                     .label(label)
                     .small()
-                    .selected(self.sources.contains(&s))
+                    .checked(self.sources.contains(&s))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         match v.sources.iter().position(|x| *x == s) {
                             Some(i) => {
@@ -187,9 +187,9 @@ impl Render for LogView {
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap_4()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&self.search)))
+                    .child(div().flex_1().child(Input::new(&self.search).focus_bordered(false)))
                     .children(sources),
             )
             .child(
