@@ -145,9 +145,11 @@ jobs:
         shell: bash
         run: |
           BIN=target/${{ matrix.gui }}/release/delish-gui
-          ldd "$BIN"
-          # glibc, libgcc and the desktop's X and keyboard libraries come from the host; Wayland and Vulkan are opened when run
-          if ldd "$BIN" | grep -vE 'linux-vdso|ld-linux|libc\.so|libm\.so|libgcc_s|libxcb|libxkbcommon|libXau|libXdmcp'; then
+          # what the GUI itself names, not what those libraries need in turn: glibc, libgcc and the desktop's X and
+          # keyboard libraries come from the host; Wayland and Vulkan are opened when run
+          NEEDED=$(readelf -d "$BIN" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          echo "$NEEDED"
+          if echo "$NEEDED" | grep -vE '^(libc|libm|libgcc_s|libxcb|libxkbcommon|libxkbcommon-x11)\.so\.[0-9]+$'; then
             echo "unexpected shared library dependency" >&2
             exit 1
           fi
