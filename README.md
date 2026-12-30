@@ -641,10 +641,10 @@ open layout's has New tab, New pane down, New pane right and Size (Auto), and an
 Close; a session's in the list has Join in tab, Join in pane down and Join in pane right. A right click in a program
 that asked for the mouse is the program's, unless Shift is held. Drag the line between panes to share their room, and
 the side panel's edge to widen it. A tab with a dot has had output since it was last shown. A layout whose host is out
-of reach keeps its last view, cannot be changed, and is joined again when the host is back. A pane whose stream is lost,
-as when a host drops off the network for a while, says so and picks its session up again where it was. Text is typed
-through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined,
-and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+of reach has a red dot on its tab, keeps its last view, cannot be changed, and is joined again when the host is back. A
+pane whose stream is lost, as when a host drops off the network for a while, says so and picks its session up again
+where it was. Text is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes
+at the cursor, underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 The keys are ghostty's, with Windows Terminal's for a tab by its number (Alt and a digit is a shell's):
 
