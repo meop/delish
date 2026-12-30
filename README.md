@@ -611,10 +611,10 @@ The window keeps its place, its size, whether it is maximized and the side panel
 `~/.delish/gui-state.toml` when it closes, and opens there again on the same display. When that display is gone or the
 place no longer fits it, the window opens centered, at the largest of 1920x1080, 1600x900 and 1280x720 that fits in 80%
 of the screen. Double-click the side panel's edge to give it its first width again. Which tab each group of a layout
-shows is kept in `~/.delish/gui-tabs.toml`, for the 64 layouts used last, so a layout opened again here shows what it
-showed. On Linux the window writes its icon and a desktop entry (`delish-gui`) under `~/.local/share` when they differ
-(a build run from its `target` folder leaves them be), so a Wayland desktop shows it with its icon. On macOS it gives
-the Dock its icon once it starts.
+shows is kept in `~/.delish/gui-tabs.toml` when a window leaves the layout, closes or quits, for the 64 layouts used
+last, so a layout opened again here shows what the last window to leave it showed. On Linux the window writes its icon
+and a desktop entry (`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves
+them be), so a Wayland desktop shows it with its icon. On macOS it gives the Dock its icon once it starts.
 
 The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
 the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and
