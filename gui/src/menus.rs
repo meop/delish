@@ -6,9 +6,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use delish::layout::{Edit, Kind, Node, NodeId, Shape};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 
 use crate::link::Target;
@@ -124,12 +125,25 @@ pub fn main_menu(
         m
     })
     .separator()
-    .item(
-        PopupMenuItem::new("Log alerts")
-            .checked(alerts)
-            .on_click(move |_, _, cx| look::set(cx, |l| l.log_alerts = !alerts)),
-    )
     .item(PopupMenuItem::new("Log").on_click(|_, window, cx| crate::logview::open(window, cx)))
+    .item(
+        PopupMenuItem::element(move |_, _| {
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .gap_4()
+                .justify_between()
+                .child("Log alerts")
+                .child(
+                    Switch::new("log-alerts")
+                        .checked(alerts)
+                        .small()
+                        .tab_stop(false),
+                )
+        })
+        .on_click(move |_, _, cx| look::set(cx, |l| l.log_alerts = !alerts)),
+    )
     .separator()
     .item(PopupMenuItem::new("About").on_click(|_, window, cx| about(window, cx)))
 }
