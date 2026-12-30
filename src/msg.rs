@@ -14,7 +14,7 @@ use crate::layout::{Edit, Lid, Node};
 /// the protocol's number, a literal so the ALPN is built from it
 macro_rules! protocol {
     () => {
-        14
+        15
     };
 }
 

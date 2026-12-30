@@ -4,6 +4,7 @@
 //! A client's terminal is on its alternate screen while it is attached, so what is drawn there never mixes with the
 //! terminal's own scrollback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,18 +32,28 @@ pub use alacritty_terminal::selection::Selection;
 
 /// what the program's events leave in a queue until the screen has been fed
 #[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<Event>>>);
+struct Events {
+    queue: Arc<Mutex<Vec<Event>>>,
+    /// whether the program asked to be told when the theme changes (`CSI ? 2031 h`), as of the byte being parsed
+    reports: Arc<AtomicBool>,
+}
 
 impl EventListener for Events {
     fn send_event(&self, event: Event) {
         match event {
+            // alacritty does not have mode 2031, which delish does
+            Event::PtyWrite(text) if text == "\x1b[?2031;0$y" => {
+                let state = 2 - u8::from(self.reports.load(Ordering::Relaxed));
+                let answer = format!("\x1b[?2031;{state}$y");
+                self.queue.lock().unwrap().push(Event::PtyWrite(answer));
+            }
             // the rest is read off the screen when it is drawn, or has nobody to tell
             Event::Wakeup
             | Event::MouseCursorDirty
             | Event::CursorBlinkingChange
             | Event::Exit
             | Event::ChildExit(_) => {}
-            e => self.0.lock().unwrap().push(e),
+            e => self.queue.lock().unwrap().push(e),
         }
     }
 }
@@ -75,10 +86,6 @@ pub struct Screen {
 /// asked for (`CSI ? 996 n`) are read too, as alacritty has neither. A sequence split across reads is joined.
 #[derive(Default)]
 struct Told {
-    /// whether the program asked to be told when the theme changes (`CSI ? 2031 h`)
-    reports: bool,
-    /// the program asked which theme it is in, since the clients' answer was last given
-    theme_asked: bool,
     cwd: Option<String>,
     /// the progress shown, as its OSC's body: none once the program clears it
     progress: Option<String>,
@@ -86,10 +93,21 @@ struct Told {
     progress_new: bool,
     /// the notifications the program sent since the clients were last told, as each is sent on
     notes: Vec<Vec<u8>>,
-    /// where in the bytes fed last a prompt began (true) or ended (false), as OSC 133 says, just past its sequence
-    prompts: Vec<(usize, bool)>,
+    /// what the bytes fed last said that is applied in its place among them, each just past its sequence
+    marks: Vec<(usize, Mark)>,
     state: Scan,
     body: Vec<u8>,
+}
+
+/// what is applied in its place in the output
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mark {
+    /// a prompt begins (true) or ends (false), as OSC 133 says
+    Prompt(bool),
+    /// theme reports turned on or off (`CSI ? 2031 h` or `l`, or a reset)
+    Reports(bool),
+    /// which theme it is (`CSI ? 996 n`)
+    AskTheme,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -118,7 +136,7 @@ pub fn theme_report(dark: bool) -> &'static [u8] {
 
 impl Told {
     fn feed(&mut self, bytes: &[u8]) {
-        self.prompts.clear();
+        self.marks.clear();
         for (i, &b) in bytes.iter().enumerate() {
             self.state = match (self.state, b) {
                 (Scan::Text | Scan::Esc | Scan::Csi, 0x1b) => Scan::Esc,
@@ -131,7 +149,7 @@ impl Told {
                     Scan::Csi
                 }
                 (Scan::Esc, b'c') => {
-                    self.reports = false;
+                    self.marks.push((i + 1, Mark::Reports(false)));
                     Scan::Text
                 }
                 (Scan::Csi, 0x20..=0x3f) => {
@@ -141,7 +159,9 @@ impl Told {
                     Scan::Csi
                 }
                 (Scan::Csi, 0x40..=0x7e) => {
-                    self.csi(b);
+                    if let Some(mark) = self.csi(b) {
+                        self.marks.push((i + 1, mark));
+                    }
                     Scan::Text
                 }
                 // other controls are carried out inside a CSI, but CAN and SUB end it
@@ -158,7 +178,7 @@ impl Told {
                     } else if let Some(note) = note_told(&self.body) {
                         self.notes.push(note);
                     } else if let Some(begins) = prompt_told(&self.body) {
-                        self.prompts.push((i + 1, begins));
+                        self.marks.push((i + 1, Mark::Prompt(begins)));
                     }
                     Scan::Text
                 }
@@ -178,20 +198,18 @@ impl Told {
         }
     }
 
-    /// a CSI ended by `last`, its parameters in `body`
-    fn csi(&mut self, last: u8) {
+    /// what a CSI ended by `last`, its parameters in `body`, says of the theme
+    fn csi(&self, last: u8) -> Option<Mark> {
         if self.body.len() > CSI_MAX {
-            return;
+            return None;
         }
-        let Some(params) = self.body.strip_prefix(b"?") else {
-            return;
-        };
+        let params = self.body.strip_prefix(b"?")?;
         match last {
             b'h' | b'l' if params.split(|&b| b == b';').any(|p| p == b"2031") => {
-                self.reports = last == b'h';
+                Some(Mark::Reports(last == b'h'))
             }
-            b'n' if params == b"996" => self.theme_asked = true,
-            _ => {}
+            b'n' if params == b"996" => Some(Mark::AskTheme),
+            _ => None,
         }
     }
 }
@@ -361,7 +379,7 @@ impl Screen {
     /// the theme a client's terminal is in, and what the program is told of it: a change, when it asked to be told
     pub fn set_theme(&mut self, dark: bool) -> &'static [u8] {
         let changed = self.dark.replace(dark) != Some(dark);
-        if changed && self.told.reports {
+        if changed && self.events.reports.load(Ordering::Relaxed) {
             theme_report(dark)
         } else {
             b""
@@ -423,9 +441,18 @@ impl Screen {
     pub fn feed(&mut self, bytes: &[u8]) -> Heard {
         self.told.feed(bytes);
         let mut from = 0;
-        for (at, begins) in std::mem::take(&mut self.told.prompts) {
+        for (at, mark) in std::mem::take(&mut self.told.marks) {
             self.parser.advance(&mut self.term, &bytes[from..at]);
-            self.prompt(begins);
+            match mark {
+                Mark::Prompt(begins) => self.prompt(begins),
+                Mark::Reports(on) => self.events.reports.store(on, Ordering::Relaxed),
+                Mark::AskTheme => {
+                    if let Some(dark) = self.dark {
+                        let report = String::from_utf8_lossy(theme_report(dark)).into_owned();
+                        self.events.send_event(Event::PtyWrite(report));
+                    }
+                }
+            }
             from = at;
         }
         self.parser.advance(&mut self.term, &bytes[from..]);
@@ -479,7 +506,7 @@ impl Screen {
     }
 
     fn heard(&mut self) -> Heard {
-        let events = std::mem::take(&mut *self.events.0.lock().unwrap());
+        let events = std::mem::take(&mut *self.events.queue.lock().unwrap());
         let mut heard = Heard::default();
         if std::mem::take(&mut self.told.progress_new) {
             heard.tell.extend(set_progress(self.progress()));
@@ -489,10 +516,6 @@ impl Screen {
         }
         for event in events {
             match event {
-                // alacritty does not have mode 2031, which delish does
-                Event::PtyWrite(text) if text == "\x1b[?2031;0$y" => heard
-                    .reply
-                    .extend(format!("\x1b[?2031;{}$y", 2 - u8::from(self.told.reports)).bytes()),
                 Event::PtyWrite(text) => heard.reply.extend(text.as_bytes()),
                 Event::ColorRequest(index, format) => {
                     heard.reply.extend(format(self.color(index)).as_bytes());
@@ -531,11 +554,6 @@ impl Screen {
                 | Event::Exit
                 | Event::ChildExit(_) => {}
             }
-        }
-        if std::mem::take(&mut self.told.theme_asked)
-            && let Some(dark) = self.dark
-        {
-            heard.reply.extend(theme_report(dark));
         }
         heard
     }
@@ -1618,6 +1636,21 @@ mod tests {
         assert_eq!(s.set_theme(true), b"", "a reset ends the reports");
         ask(&mut s, "\x1b[?20315h");
         assert_eq!(s.set_theme(false), b"", "another mode");
+    }
+
+    #[test]
+    fn the_theme_and_its_mode_are_answered_in_their_place_among_the_programs_queries() {
+        let mut s = Screen::new(10, 40);
+        s.set_theme(true);
+        let ask = |s: &mut Screen, q: &str| String::from_utf8(s.feed(q.as_bytes()).reply).unwrap();
+        assert_eq!(ask(&mut s, "\x1b[?996n\x1b[c"), "\x1b[?997;1n\x1b[?6c");
+        assert_eq!(
+            ask(
+                &mut s,
+                "\x1b[?2031$p\x1b[?2031h\x1b[?2031$p\x1bc\x1b[?2031$p"
+            ),
+            "\x1b[?2031;2$y\x1b[?2031;1$y\x1b[?2031;2$y"
+        );
     }
 
     #[test]

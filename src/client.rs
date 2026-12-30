@@ -1097,7 +1097,7 @@ fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
             i += report.len();
             continue;
         }
-        if rest.len() > 2 && (DARK.starts_with(rest) || LIGHT.starts_with(rest)) {
+        if rest.len() > 3 && (DARK.starts_with(rest) || LIGHT.starts_with(rest)) {
             *held = rest.to_vec();
             break;
         }
@@ -1507,8 +1507,13 @@ impl Live {
         let mut typed = Vec::new();
         for piece in pieces {
             match piece {
-                Pressed::Typed(b) | Pressed::Theme(b) => typed.extend(b),
+                Pressed::Typed(b) => typed.extend(b),
                 Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
+                // never the pane's, even with Ctrl+` in the same read
+                Pressed::Theme(b) => {
+                    let m = self.out.input(&b);
+                    self.send(&m);
+                }
             }
         }
         // Ctrl+` opens the pane only over a session drawn here: piped keys go as they come

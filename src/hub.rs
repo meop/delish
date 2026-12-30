@@ -326,9 +326,9 @@ enum Nav {
 }
 
 /// what a client typed, for the program, and the moves of its view it asked for: the page keys when `ours`, the pane's
-/// prompt jumps and its terminal's theme always. One cut off at the end waits in `held`; a lone ESC, ESC [ or ESC _
-/// goes on at once
-fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
+/// prompt jumps always, and its terminal's theme when the session has a screen (`drawn`). One cut off at the end waits
+/// in `held`; a lone ESC, ESC [, ESC [ ? or ESC _ goes on at once
+fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool, drawn: bool) -> (Vec<u8>, Vec<Nav>) {
     use crate::draw::{DARK, LIGHT};
     use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
     let mut all = std::mem::take(held);
@@ -336,9 +336,10 @@ fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
     let mut found = vec![
         (PROMPT_BACK, Nav::Prompt(true)),
         (PROMPT_ON, Nav::Prompt(false)),
-        (DARK, Nav::Theme(true)),
-        (LIGHT, Nav::Theme(false)),
     ];
+    if drawn {
+        found.extend([(DARK, Nav::Theme(true)), (LIGHT, Nav::Theme(false))]);
+    }
     if ours {
         found.extend([(PAGE_UP, Nav::Page(true)), (PAGE_DOWN, Nav::Page(false))]);
     }
@@ -349,7 +350,10 @@ fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
         if let Some((key, nav)) = found.iter().find(|(k, _)| rest.starts_with(k)) {
             navs.push(*nav);
             i += key.len();
-        } else if rest.len() > 2 && found.iter().any(|(k, _)| k.starts_with(rest)) {
+        } else if found
+            .iter()
+            .any(|(k, _)| k.starts_with(rest) && rest.len() > held_from(k))
+        {
             *held = rest.to_vec();
             break;
         } else {
@@ -358,6 +362,12 @@ fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
         }
     }
     (typed, navs)
+}
+
+/// how much of a key cut off at the end is held for its rest: past `ESC [ ?` for a theme report, as the terminal's other
+/// answers begin so too
+fn held_from(key: &[u8]) -> usize {
+    if key.starts_with(b"\x1b[?") { 3 } else { 2 }
 }
 
 /// whether typed bytes are more than the terminal telling the program it was focused or not
@@ -626,7 +636,12 @@ impl Shared {
                     .as_ref()
                     .map_or(crate::keyboard::Asked::Alternates, |screen| screen.asked());
                 let fresh = typed.legacy.feed(fresh, asked);
-                keys(&mut typed.held, &fresh, self.pages_are_ours(&s))
+                keys(
+                    &mut typed.held,
+                    &fresh,
+                    self.pages_are_ours(&s),
+                    s.screen.is_some(),
+                )
             };
             let said = navs.iter().any(|n| matches!(n, Nav::Theme(_)));
             for nav in navs {
@@ -2546,18 +2561,27 @@ mod tests {
     #[test]
     fn a_page_key_cut_in_two_is_still_one_key() {
         let mut held = Vec::new();
-        assert_eq!(keys(&mut held, b"a\x1b[5", true), (b"a".to_vec(), vec![]));
         assert_eq!(
-            keys(&mut held, b";2~b\x1b[6;2~", true),
+            keys(&mut held, b"a\x1b[5", true, true),
+            (b"a".to_vec(), vec![])
+        );
+        assert_eq!(
+            keys(&mut held, b";2~b\x1b[6;2~", true, true),
             (b"b".to_vec(), vec![Nav::Page(true), Nav::Page(false)])
         );
         assert!(held.is_empty());
         // a lone ESC or ESC [ is a key of its own, at once
-        assert_eq!(keys(&mut held, b"\x1b[", true), (b"\x1b[".to_vec(), vec![]));
+        assert_eq!(
+            keys(&mut held, b"\x1b[", true, true),
+            (b"\x1b[".to_vec(), vec![])
+        );
         // held bytes go on to the program once the keys are not ours
-        keys(&mut held, b"\x1b[5", true);
-        assert_eq!(keys(&mut held, b"x", false), (b"\x1b[5x".to_vec(), vec![]));
-        assert_eq!(keys(&mut held, b"\x1b[5;2~", false).0, b"\x1b[5;2~");
+        keys(&mut held, b"\x1b[5", true, true);
+        assert_eq!(
+            keys(&mut held, b"x", false, true),
+            (b"\x1b[5x".to_vec(), vec![])
+        );
+        assert_eq!(keys(&mut held, b"\x1b[5;2~", false, true).0, b"\x1b[5;2~");
     }
 
     #[test]
@@ -2570,19 +2594,19 @@ mod tests {
             typed.push(b'b');
             typed.extend(PROMPT_ON);
             assert_eq!(
-                keys(&mut held, &typed, ours),
+                keys(&mut held, &typed, ours, true),
                 (b"ab".to_vec(), vec![Nav::Prompt(true), Nav::Prompt(false)])
             );
         }
         let (start, end) = PROMPT_BACK.split_at(6);
-        assert_eq!(keys(&mut held, start, false), (vec![], vec![]));
+        assert_eq!(keys(&mut held, start, false, true), (vec![], vec![]));
         assert_eq!(
-            keys(&mut held, end, false),
+            keys(&mut held, end, false, true),
             (vec![], vec![Nav::Prompt(true)])
         );
         // an APC that is not delish's goes to the program as it came
         assert_eq!(
-            keys(&mut held, b"\x1b_other\x1b\\", true).0,
+            keys(&mut held, b"\x1b_other\x1b\\", true, true).0,
             b"\x1b_other\x1b\\"
         );
     }
@@ -2608,16 +2632,26 @@ mod tests {
     fn a_theme_report_cut_in_two_is_still_one_and_never_reaches_the_program_as_keys() {
         let mut held = Vec::new();
         assert_eq!(
-            keys(&mut held, b"a\x1b[?99", false),
+            keys(&mut held, b"a\x1b[?99", false, true),
             (b"a".to_vec(), vec![])
         );
         assert_eq!(
-            keys(&mut held, b"7;2nb", false),
+            keys(&mut held, b"7;2nb", false, true),
             (b"b".to_vec(), vec![Nav::Theme(false)])
         );
         assert_eq!(
-            keys(&mut held, b"\x1b[?997;1n", true),
+            keys(&mut held, b"\x1b[?997;1n", true, true),
             (vec![], vec![Nav::Theme(true)])
+        );
+        assert_eq!(
+            keys(&mut held, b"\x1b[?", true, true),
+            (b"\x1b[?".to_vec(), vec![]),
+            "the start of any of the terminal's answers goes on at once"
+        );
+        assert_eq!(
+            keys(&mut held, b"\x1b[?997;1n\x1b[?9", false, false),
+            (b"\x1b[?997;1n\x1b[?9".to_vec(), vec![]),
+            "a session on pipes gets its input byte for byte"
         );
     }
 
