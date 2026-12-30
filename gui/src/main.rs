@@ -232,7 +232,7 @@ struct Open {
     shown: HashMap<NodeId, (NodeId, usize)>,
     /// the tab the owner's last view showed in each group, to tell what an edit changed
     owner_shown: HashMap<NodeId, Option<NodeId>>,
-    /// an edit sent since the last view, whose tabs it shows this window follows
+    /// an edit sent since the last view that may show a tab, as a tab put or moved, which this window follows
     sent: bool,
     /// the groups holding the focused pane in the last view, nearest last, to focus one near it once it is gone
     trail: Vec<NodeId>,
@@ -396,8 +396,11 @@ impl Open {
     fn edit(&mut self, e: Edit) -> Result<(), String> {
         match &self.held {
             Some(h) => {
+                self.sent |= !matches!(
+                    e,
+                    Edit::Sizes { .. } | Edit::Rename { .. } | Edit::Show { .. }
+                );
                 h.edit(e);
-                self.sent = true;
                 Ok(())
             }
             None => Err(self.unreached()),
@@ -2607,6 +2610,91 @@ mod tests {
         assert_eq!(dragged(&shares, 1, 2.), [250, 700, 50]);
         let d = dragged(&shares, 1, 0.6);
         assert_eq!(d.iter().sum::<u16>(), WHOLE);
+    }
+
+    #[test]
+    fn nested_groups_keep_their_own_tabs_as_others_close_and_fold_them() {
+        let pane = |id: NodeId| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Pane(leaf(id as u8)),
+        };
+        let tabs = |id: NodeId, active: usize, tabs: Vec<Node>| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Tabs { active, tabs },
+        };
+        let split = |id: NodeId, parts: Vec<Node>| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Split {
+                across: true,
+                sizes: vec![WHOLE / parts.len() as u16; parts.len()],
+                parts,
+            },
+        };
+        let view = |root: Node| crate::owner::View {
+            lid: [0; 16],
+            name: "l".into(),
+            host: "h".into(),
+            root: Some(root),
+        };
+        let shown = |o: &crate::Open| {
+            let r = o.root().unwrap();
+            let hidden = hidden_leaves(r);
+            let mut s: Vec<_> = r
+                .leaves()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !hidden.contains(id))
+                .collect();
+            s.sort();
+            s
+        };
+        let inner = |active, ps: Vec<Node>| tabs(20, active, ps);
+        let mut o = crate::Open::new(1);
+        o.take(view(tabs(
+            9,
+            0,
+            vec![
+                split(30, vec![pane(1), inner(0, vec![pane(2), pane(3)])]),
+                pane(4),
+            ],
+        )));
+        o.show(20, 1);
+        assert_eq!(shown(&o), [1, 3]);
+        o.take(view(tabs(
+            9,
+            1,
+            vec![
+                pane(5),
+                split(30, vec![pane(1), inner(0, vec![pane(2), pane(3)])]),
+                pane(4),
+            ],
+        )));
+        assert_eq!(
+            shown(&o),
+            [1, 3],
+            "a tab put before the one shown, by another, moves nothing"
+        );
+        o.take(view(tabs(
+            9,
+            0,
+            vec![split(30, vec![pane(1), inner(0, vec![pane(3)])]), pane(4)],
+        )));
+        assert_eq!(
+            shown(&o),
+            [1, 3],
+            "a tab not shown here closed, both groups keep theirs"
+        );
+        o.take(view(tabs(
+            9,
+            0,
+            vec![split(30, vec![pane(1), pane(3)]), pane(4)],
+        )));
+        assert_eq!(shown(&o), [1, 3], "a group of one folded into its pane");
+        o.take(view(tabs(9, 0, vec![pane(4)])));
+        assert_eq!(shown(&o), [4], "the tab shown closed: the one in its place");
     }
 
     #[test]
