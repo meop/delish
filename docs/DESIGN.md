@@ -254,12 +254,12 @@ dropped so nothing a client names can forge a line.
   only by its app id; on macOS given to the Dock at start (`setApplicationIconImage`), as a program run bare has none
   there. Finder and Launchpad show only an app bundle's.
 - **Started from a terminal** on Unix, it runs itself again with `--foreground` in a session of its own (`setsid`), its
-  stdin null, its stdout a pipe it says `ready` on two frames in (the first frame's present is where a GPU that cannot
-  draw fails, as Venus did) and its stderr appended to `delish-gui.err`, a file of its own since the log is renamed as
-  it rotates, under any process holding it open; the terminal waits for `ready` or the pipe's end, at most 10 s, and a
-  window gone first says how it ended and exits 1. So the terminal is free, as a Windows program's is, and a closed
-  terminal's hangup never reaches it. With no terminal on stdin, as from a desktop entry or over delish, it runs in
-  place. Zed's CLI does the same, with the same flag to stay.
+  stdin null, its stdout a pipe it says `ready` on a second after its first frame (a GPU that cannot draw fails as
+  frames are presented, after they are drawn: Venus aborted just after a second frame's signal) and its stderr appended
+  to `delish-gui.err`, a file of its own since the log is renamed as it rotates, under any process holding it open; the
+  terminal waits for `ready` or the pipe's end, at most 10 s, and a window gone first says how it ended and exits 1. So
+  the terminal is free, as a Windows program's is, and a closed terminal's hangup never reaches it. With no terminal on
+  stdin, as from a desktop entry or over delish, it runs in place. Zed's CLI does the same, with the same flag to stay.
 - **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
   the hub's, the pane's grid only mirrors it.
 - **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.

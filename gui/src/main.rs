@@ -1810,6 +1810,10 @@ fn detach() {
     }
 }
 
+/// how long after its first frame a detached window is taken to be drawn
+#[cfg(unix)]
+const PRESENTED: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// a detached window drawn: its terminal is told and let go
 #[cfg(unix)]
 fn drawn() {
@@ -1917,10 +1921,17 @@ fn main() {
                 cx,
                 move |window, cx| {
                     look::system(window.appearance(), cx);
-                    // the first frame's present is where a GPU that cannot draw it fails
+                    // a GPU that cannot draw fails as its first frames are presented, which is after they are drawn
                     #[cfg(unix)]
                     if detached {
-                        window.on_next_frame(|window, _| window.on_next_frame(|_, _| drawn()));
+                        window.on_next_frame(|window, cx| {
+                            window
+                                .spawn(cx, async |cx| {
+                                    cx.background_executor().timer(PRESENTED).await;
+                                    drawn();
+                                })
+                                .detach();
+                        });
                     }
                     workspace(asked, window, cx)
                 },
