@@ -237,7 +237,8 @@ dropped so nothing a client names can forge a line.
   writes keep that table. Ctrl+Alt that types a character is AltGr, as Windows reports it, and is the pane's, as Windows
   Terminal has it. Copy is the hub's (OSC 52), so only paste is the window's, and only into a pane that has the keys.
   Keys reach only what has focus, and a pane in a tab not shown is not drawn, so a view that hides the focused pane
-  gives focus to the pane shown in its place: the shown tab's in the same group, else the first shown.
+  gives focus to the pane shown in its place: the shown tab's in the same group, else the first shown. One that takes it
+  out gives focus to the first pane shown in the nearest group still holding where it was, not the layout's first.
 - **Which tab each group shows is the window's, as its focus is.** A layout is shared by every window on it to be worked
   in, so one host types in one tab while another types in another; a switch shown in every window took that away. A
   window sends no `Show` (it stays in the protocol, unused) and keeps the tab it shows in each group, by id and place,

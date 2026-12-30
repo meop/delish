@@ -234,6 +234,8 @@ struct Open {
     owner_shown: HashMap<NodeId, Option<NodeId>>,
     /// an edit sent since the last view, whose tabs it shows this window follows
     sent: bool,
+    /// the groups holding the focused pane in the last view, nearest last, to focus one near it once it is gone
+    trail: Vec<NodeId>,
 }
 
 impl Open {
@@ -252,11 +254,15 @@ impl Open {
             shown: HashMap::new(),
             owner_shown: HashMap::new(),
             sent: false,
+            trail: Vec::new(),
         }
     }
 
     /// a view from the owner, each group on the tab this window shows there
     fn take(&mut self, view: owner::View) {
+        if let (Some(r), Some(f)) = (self.root(), self.focused) {
+            self.trail = above(r, f);
+        }
         let seen = self.root().map_or_else(HashSet::new, |r| {
             let hidden = hidden_leaves(r);
             r.leaves()
@@ -1056,11 +1062,18 @@ impl Workspace {
                 Some(f) if ids.contains(&f) && !hidden.contains(&f) => {}
                 Some(f) if ids.contains(&f) => o.focused = focus_instead(r, f),
                 _ => {
-                    o.focused = r
-                        .leaves()
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .find(|id| !hidden.contains(id))
+                    let first = |n: &Node| {
+                        n.leaves()
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .find(|id| !hidden.contains(id))
+                    };
+                    o.focused = o
+                        .trail
+                        .iter()
+                        .rev()
+                        .find_map(|g| r.find(*g).and_then(first))
+                        .or_else(|| first(r))
                 }
             }
         } else {
@@ -1751,6 +1764,24 @@ fn hidden_leaves(root: &Node) -> HashSet<NodeId> {
 
 /// the pane to focus in place of `at`, hidden in a tab not shown: the first shown pane of the tab shown in its
 /// nearest group, else the first shown anywhere
+/// the groups holding `id`, the root first
+fn above(root: &Node, id: NodeId) -> Vec<NodeId> {
+    fn go(n: &Node, id: NodeId, out: &mut Vec<NodeId>) -> bool {
+        if n.id == id {
+            return true;
+        }
+        out.push(n.id);
+        if n.children().iter().any(|c| go(c, id, out)) {
+            return true;
+        }
+        out.pop();
+        false
+    }
+    let mut out = Vec::new();
+    go(root, id, &mut out);
+    out
+}
+
 fn focus_instead(root: &Node, at: NodeId) -> Option<NodeId> {
     let hidden = hidden_leaves(root);
     let first = |n: &Node| {
@@ -2576,6 +2607,35 @@ mod tests {
         assert_eq!(dragged(&shares, 1, 2.), [250, 700, 50]);
         let d = dragged(&shares, 1, 0.6);
         assert_eq!(d.iter().sum::<u16>(), WHOLE);
+    }
+
+    #[test]
+    fn the_groups_above_a_pane_go_from_the_root_down() {
+        let pane = |id: NodeId| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Pane(leaf(id as u8)),
+        };
+        let inner = Node {
+            name: String::new(),
+            id: 20,
+            kind: Kind::Tabs {
+                active: 0,
+                tabs: vec![pane(3), pane(4)],
+            },
+        };
+        let root = Node {
+            name: String::new(),
+            id: 10,
+            kind: Kind::Split {
+                across: true,
+                parts: vec![pane(1), inner],
+                sizes: vec![WHOLE / 2; 2],
+            },
+        };
+        assert_eq!(super::above(&root, 4), [10, 20]);
+        assert_eq!(super::above(&root, 1), [10]);
+        assert!(super::above(&root, 99).is_empty());
     }
 
     #[test]
