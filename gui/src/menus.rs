@@ -55,7 +55,7 @@ pub fn item(
     })
 }
 
-/// the ☰ menu: the theme and its colors, the font, the panel's side and notifications, then the log and About, each
+/// the ☰ menu: the theme and its colors, the font, the panel's side and alerts, then the log and About, each
 /// its own section
 pub fn main_menu(
     menu: PopupMenu,
@@ -68,7 +68,7 @@ pub fn main_menu(
     let fonts = cx.global::<look::Fonts>().0.clone();
     let (size, family) = (l.size, l.family.to_string());
     let (dark, light, appearance, side) = (l.dark, l.light, l.appearance, l.side);
-    let notifications = l.notifications;
+    let alerts = l.alerts;
     menu.submenu("Theme", window, cx, move |mut m, _, _| {
         for (a, label) in look::Appearance::ALL {
             m = m.item(
@@ -79,10 +79,10 @@ pub fn main_menu(
         }
         m
     })
-    .submenu("Color dark", window, cx, move |m, _, _| {
+    .submenu("Theme dark", window, cx, move |m, _, _| {
         colors(m, dark, |l, i| l.dark = i)
     })
-    .submenu("Color light", window, cx, move |m, _, _| {
+    .submenu("Theme light", window, cx, move |m, _, _| {
         colors(m, light, |l, i| l.light = i)
     })
     .separator()
@@ -124,9 +124,9 @@ pub fn main_menu(
         m
     })
     .item(
-        PopupMenuItem::new("Notifications")
-            .checked(notifications)
-            .on_click(move |_, _, cx| look::set(cx, |l| l.notifications = !notifications)),
+        PopupMenuItem::new("Alerts")
+            .checked(alerts)
+            .on_click(move |_, _, cx| look::set(cx, |l| l.alerts = !alerts)),
     )
     .separator()
     .item(PopupMenuItem::new("Log").on_click(|_, window, cx| crate::logview::open(window, cx)))

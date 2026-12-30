@@ -142,7 +142,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let width = (window.viewport_size().width * 0.8).min(px(1100.));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
-            .title("Log")
+            .title(div().w_full().text_center().child("Log"))
             .w(width)
             .overlay_closable(true)
             .child(view.clone())

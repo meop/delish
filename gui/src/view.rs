@@ -351,13 +351,13 @@ impl Workspace {
             }))
     }
 
-    /// what the window has to say since it was drawn last, popped up at its top right if notifications are on
+    /// what the window has to say since it was drawn last, popped up at its top right if alerts are on
     fn notify_said(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.said.is_empty() {
             return;
         }
         let said = std::mem::take(&mut self.said);
-        if !look::get(cx).notifications {
+        if !look::get(cx).alerts {
             return;
         }
         window.defer(cx, move |window, cx| {

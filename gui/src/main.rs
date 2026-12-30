@@ -459,7 +459,7 @@ struct Workspace {
     /// the index in `open` of the layout shown
     shown: usize,
     next: u64,
-    /// what the window has to say and has not shown yet: each goes on the log, and pops up if notifications are on
+    /// what the window has to say and has not shown yet: each goes on the log, and pops up if alerts are on
     said: Vec<String>,
     /// why the sessions cannot be listed, until they can
     unlisted: Option<String>,
