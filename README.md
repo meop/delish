@@ -574,15 +574,19 @@ in a new one if there is none; a command after `--` is for the last session name
 
 Started from a terminal, the window does not hold it: on Windows, as a windowed program, it is not waited for (the text
 comes after the prompt, and the exit code is seen only through a pipe or `Start-Process -Wait`); on Linux and macOS it
-runs on in a session of its own, its errors on its log, and the terminal is free at once. `--foreground` keeps it on the
-terminal until the window closes, as a program run there is.
+runs on in a session of its own, and the terminal is free once the window has drawn; a window that ends before that says
+so there, with its exit, and exits 1. What it writes to stderr, as a graphics driver's abort, goes to
+`~/.delish/delish-gui.err`. `--foreground` keeps it on the terminal until the window closes, as a program run there is.
 
 The window draws its own title bar: the top row holds the side panel's button, which hides it and shows it again, then
 `☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
 there). With the panel on the right, its two buttons go to the right, the other way round. Drag the row's empty room to
 move the window; click it twice to maximize. `☰` has Theme (System, Dark or Light), Color dark and Color light (the
 colors drawn in each: Tokyo Night Day, Moon, Night and Storm), Font (this machine's monospaced families), Font size (in
-points, as other terminals count them), Panel (Left or Right) and About.
+points, as other terminals count them), Panel (Left or Right), Notifications, Log and About. With Notifications checked,
+what the window has to say (a join that failed, a host out of reach and back, a session closed by another) pops up at
+its top right and goes after five seconds; it is off at first. Everything said goes on the log either way, and Log shows
+it over the window, oldest first in local time, the last thousand lines found by what is typed in its search.
 
 The settings are `~/.delish/gui.toml`, which `☰` writes and which may be written by anything else, as a dotfile: the
 window takes an edit to it within two seconds. A key it does not know, or a value it cannot use, is let go. `dark` and
@@ -595,6 +599,7 @@ light = "Tokyo Night Day"
 font = "Hack Nerd Font Mono"
 size = 10
 side = "left"
+notifications = false
 ```
 
 The window keeps its place, its size, whether it is maximized and the side panel's width as last dragged apart, in
@@ -633,10 +638,9 @@ Close; a session's in the list has Join in tab, Join in pane down and Join in pa
 that asked for the mouse is the program's, unless Shift is held. Drag the line between panes to share their room, and
 the side panel's edge to widen it. A tab with a dot has had output since it was last shown. A layout whose host is out
 of reach keeps its last view, cannot be changed, and is joined again when the host is back. A pane whose stream is lost,
-as when a host drops off the network for a while, says so and picks its session up again where it was. What went wrong
-last shows on a line under the layout until it is clicked. Text is typed through the system's input method, so an IME
-(Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it commits is sent. On Linux it
-needs Wayland or X11 and Vulkan.
+as when a host drops off the network for a while, says so and picks its session up again where it was. Text is typed
+through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined,
+and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 The keys are ghostty's, with Windows Terminal's for a tab by its number (Alt and a digit is a shell's):
 

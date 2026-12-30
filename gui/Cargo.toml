@@ -12,6 +12,11 @@ gpui-kit = "1"
 smol = "2"
 toml = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+jiff = { version = "1", default-features = false, features = [
+  "std",
+  "tz-system",
+  "tzdb-bundle-platform",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

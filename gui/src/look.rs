@@ -1,5 +1,5 @@
 //! How the window looks: a theme for it and its terminals, light, dark or as the system is, the terminals' font and
-//! size, and the side panel's side. They are settings, in `~/.delish/gui.toml`, which the menu writes and anything else
+//! size, the side panel's side, and whether notifications pop up. They are settings, in `~/.delish/gui.toml`, which the menu writes and anything else
 //! may: the window takes an edit to the file as it comes.
 
 use std::collections::BTreeMap;
@@ -191,6 +191,8 @@ pub struct Look {
     /// in points
     pub size: u32,
     pub side: Side,
+    /// whether what the window says pops up at its top right, besides going on the log
+    pub notifications: bool,
     /// the keys `[keys]` changes from their defaults, as written there
     pub changed: BTreeMap<String, Vec<String>>,
     /// the keys in force
@@ -210,6 +212,7 @@ impl Default for Look {
             font: None,
             size: if cfg!(target_os = "macos") { 14 } else { 10 },
             side: Side::Left,
+            notifications: false,
             changed: BTreeMap::new(),
             keys: Keys::new(&BTreeMap::new(), cfg!(target_os = "macos")),
             family: "monospace".into(),
@@ -291,6 +294,9 @@ pub fn parse(text: &str) -> Look {
         Some("right") => l.side = Side::Right,
         _ => {}
     }
+    if let Some(n) = t.get("notifications").and_then(|v| v.as_bool()) {
+        l.notifications = n;
+    }
     l.changed = keys::changed(t.get("keys"));
     l.keys = Keys::new(&l.changed, cfg!(target_os = "macos"));
     l
@@ -315,6 +321,7 @@ pub fn shown(l: &Look) -> String {
     }
     kv.push(("size", i64::from(l.size).into()));
     kv.push(("side", side.into()));
+    kv.push(("notifications", l.notifications.into()));
     let mut out = lines_of(kv);
     if !l.changed.is_empty() {
         let keys = l
@@ -629,11 +636,12 @@ mod tests {
             font: Some("Hack Nerd Font Mono".into()),
             size: 16,
             side: Side::Right,
+            notifications: true,
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
         let odd = parse(
-            "theme = \"dim\"\ndark = \"Paisley\"\nsize = 99\nfont = \"\"\nnonsense = 1\nside = \"up\"\n",
+            "theme = \"dim\"\ndark = \"Paisley\"\nsize = 99\nfont = \"\"\nnonsense = 1\nside = \"up\"\nnotifications = \"yes\"\n",
         );
         assert_eq!(odd, Look::default());
         assert_eq!(
@@ -688,7 +696,7 @@ mod tests {
                 size: 10,
                 ..Look::default()
             }),
-            "theme = \"system\"\ndark = \"Tokyo Night Night\"\nlight = \"Tokyo Night Day\"\nfont = \"Hack Nerd Font Mono\"\nsize = 10\nside = \"left\"\n"
+            "theme = \"system\"\ndark = \"Tokyo Night Night\"\nlight = \"Tokyo Night Day\"\nfont = \"Hack Nerd Font Mono\"\nsize = 10\nside = \"left\"\nnotifications = false\n"
         );
     }
 

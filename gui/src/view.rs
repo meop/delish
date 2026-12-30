@@ -1,7 +1,9 @@
 //! What the window draws: the list, the layouts' bar, and the layout shown, its splits, tab groups and panes.
 
 use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{InteractiveElementExt as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -349,39 +351,20 @@ impl Workspace {
             }))
     }
 
-    /// what went wrong, last: a line under the layout, gone when clicked
-    fn status(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let p = look::palette(cx);
-        let away = self.cur().and_then(|o| {
-            o.away
-                .as_ref()
-                .map(|why| format!("{} is out of reach, its last view shown: {why}", o.title()))
+    /// what the window has to say since it was drawn last, popped up at its top right if notifications are on
+    fn notify_said(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.said.is_empty() {
+            return;
+        }
+        let said = std::mem::take(&mut self.said);
+        if !look::get(cx).notifications {
+            return;
+        }
+        window.defer(cx, move |window, cx| {
+            for what in said {
+                window.push_notification(Notification::new().message(what), cx);
+            }
         });
-        let lines: Vec<String> = self
-            .unlisted
-            .iter()
-            .chain(&away)
-            .chain(&self.said)
-            .cloned()
-            .collect();
-        (!lines.is_empty()).then(|| {
-            div()
-                .id("status")
-                .flex_none()
-                .px_2()
-                .py_1()
-                .bg(rgb(p.panel))
-                .border_t_1()
-                .border_color(rgb(p.line))
-                .text_sm()
-                .text_color(rgb(p.bad))
-                .cursor_pointer()
-                .children(lines.into_iter().map(|l| div().truncate().child(l)))
-                .on_click(cx.listener(|w, _, _, cx| {
-                    w.said = None;
-                    cx.notify();
-                }))
-        })
     }
 }
 
@@ -515,6 +498,7 @@ fn divider(split: NodeId, part: usize, across: bool, p: &Palette) -> impl IntoEl
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notify_said(window, cx);
         if !cx.has_active_drag() {
             self.zone = None;
             self.over_bar = false;
@@ -571,8 +555,7 @@ impl Render for Workspace {
             .flex_1()
             .h_full()
             .min_w_0()
-            .child(div().flex_1().min_h_0().child(body))
-            .children(self.status(cx));
+            .child(div().flex_1().min_h_0().child(body));
         let top = div()
             .flex()
             .flex_none()

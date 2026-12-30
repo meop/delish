@@ -55,7 +55,8 @@ pub fn item(
     })
 }
 
-/// the ☰ menu: the theme and its colors, the font, the panel's side, and About, each its own section
+/// the ☰ menu: the theme and its colors, the font, the panel's side and notifications, then the log and About, each
+/// its own section
 pub fn main_menu(
     menu: PopupMenu,
     _: &WeakEntity<Workspace>,
@@ -67,6 +68,7 @@ pub fn main_menu(
     let fonts = cx.global::<look::Fonts>().0.clone();
     let (size, family) = (l.size, l.family.to_string());
     let (dark, light, appearance, side) = (l.dark, l.light, l.appearance, l.side);
+    let notifications = l.notifications;
     menu.submenu("Theme", window, cx, move |mut m, _, _| {
         for (a, label) in look::Appearance::ALL {
             m = m.item(
@@ -121,7 +123,13 @@ pub fn main_menu(
         }
         m
     })
+    .item(
+        PopupMenuItem::new("Notifications")
+            .checked(notifications)
+            .on_click(move |_, _, cx| look::set(cx, |l| l.notifications = !notifications)),
+    )
     .separator()
+    .item(PopupMenuItem::new("Log").on_click(|_, window, cx| crate::logview::open(window, cx)))
     .item(PopupMenuItem::new("About").on_click(|_, window, cx| about(window, cx)))
 }
 

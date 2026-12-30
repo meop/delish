@@ -7,6 +7,7 @@ mod icon;
 mod keys;
 mod link;
 mod log;
+mod logview;
 mod look;
 mod menus;
 mod owner;
@@ -458,8 +459,8 @@ struct Workspace {
     /// the index in `open` of the layout shown
     shown: usize,
     next: u64,
-    /// why the last thing asked failed
-    said: Option<String>,
+    /// what the window has to say and has not shown yet: each goes on the log, and pops up if notifications are on
+    said: Vec<String>,
     /// why the sessions cannot be listed, until they can
     unlisted: Option<String>,
     sidebar_w: f32,
@@ -515,7 +516,7 @@ impl Workspace {
             open: Vec::new(),
             shown: 0,
             next: 0,
-            said: None,
+            said: Vec::new(),
             unlisted: None,
             sidebar_w: look::kept().width.unwrap_or(look::WIDTH),
             moving_window: false,
@@ -547,7 +548,10 @@ impl Workspace {
     fn listed(&mut self, got: std::io::Result<link::Graph>, cx: &mut Context<Self>) {
         let why = got.as_ref().err().map(|e| format!("no delishd here: {e}"));
         if why != self.unlisted {
-            log(why.as_deref().unwrap_or("delishd lists the sessions again"));
+            self.tell(
+                why.clone()
+                    .unwrap_or_else(|| "delishd lists the sessions again".into()),
+            );
             self.unlisted = why;
         }
         if let Ok(link::Graph {
@@ -645,7 +649,7 @@ impl Workspace {
                     }
                     Err(why) => {
                         w.drop_layout(id, cx);
-                        w.said = Some(why);
+                        w.tell(why);
                     }
                 }
                 cx.notify();
@@ -714,7 +718,10 @@ impl Workspace {
         let heard = held.heard.clone();
         let Some(o) = self.by(id) else { return };
         o.held = Some(held);
-        o.away = None;
+        if o.away.take().is_some() {
+            let back = format!("{} is back", o.title());
+            self.tell(back);
+        }
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(h) = heard.recv().await {
                 let gone = this
@@ -756,7 +763,7 @@ impl Workspace {
                     }
                     o.following.retain(|f| f.sid != sid);
                 }
-                self.said = Some(why);
+                self.tell(why);
                 false
             }
             owner::Heard::Closed(by) => {
@@ -764,14 +771,16 @@ impl Workspace {
                 log(&format!("layout {name} closed by {by}"));
                 self.drop_layout(id, cx);
                 self.show_layout(self.shown, window, cx);
-                self.said = Some(format!("{name} was closed by {by}"));
+                self.tell(format!("{name} was closed by {by}"));
                 true
             }
             owner::Heard::Lost(why) => {
                 if let Some(o) = self.by(id) {
                     log(&format!("layout {}: lost: {why}", o.title()));
                     o.held = None;
+                    let lost = format!("{} is out of reach, its last view shown: {why}", o.title());
                     o.away = Some(why);
+                    self.said.push(lost);
                 }
                 self.rejoin(id, window, cx);
                 true
@@ -811,7 +820,7 @@ impl Workspace {
                                 log(&why);
                                 w.drop_layout(id, cx);
                                 w.show_layout(w.shown, window, cx);
-                                w.said = Some(why);
+                                w.tell(why);
                             };
                         match got {
                             Ok((view, held)) if view.lid == v.lid => {
@@ -968,7 +977,7 @@ impl Workspace {
                         w.hidden(cx);
                     }
                     Ok(joined) => joined.link.leave(),
-                    Err(why) => w.said = Some(format!("{}: {why}", leaf.label)),
+                    Err(why) => w.tell(format!("{}: {why}", leaf.label)),
                 }
                 cx.notify();
             });
@@ -976,12 +985,18 @@ impl Workspace {
         .detach();
     }
 
+    /// something the window has to say, put on the log and shown once drawn
+    fn tell(&mut self, what: String) {
+        log(&what);
+        self.said.push(what);
+    }
+
     /// an edit of the layout shown
     fn edit(&mut self, e: Edit) {
         match self.cur().map(|o| o.edit(e)) {
             Some(Ok(())) => {}
-            Some(Err(why)) => self.said = Some(why),
-            None => self.said = Some("no layout is open".into()),
+            Some(Err(why)) => self.tell(why),
+            None => self.tell("no layout is open".into()),
         }
     }
 
@@ -1010,12 +1025,12 @@ impl Workspace {
                 };
                 return self.open_layout(want, vec![target], window, cx);
             }
-            self.said = Some("no layout is open".into());
+            self.tell("no layout is open".into());
             cx.notify();
             return;
         };
         if o.held.is_none() {
-            self.said = Some(o.unreached());
+            self.tell(o.unreached());
             cx.notify();
             return;
         }
@@ -1046,10 +1061,11 @@ impl Workspace {
                             pane,
                             made,
                         });
-                        let r = o.edit(placed(place, at, leaf));
-                        w.said = r.err();
+                        if let Err(why) = o.edit(placed(place, at, leaf)) {
+                            w.tell(why);
+                        }
                     }
-                    Err(e) => w.said = Some(e),
+                    Err(e) => w.tell(e),
                 }
                 cx.notify();
             });
@@ -1101,7 +1117,7 @@ impl Workspace {
         match got {
             Ok(Some(e)) => self.edit(e),
             Ok(None) => {}
-            Err(why) => self.said = Some(why),
+            Err(why) => self.tell(why),
         }
         cx.notify();
     }
@@ -1204,6 +1220,10 @@ impl Workspace {
 
     /// what a drag carried, dropped on a layout with no panes
     fn drop_in_empty(&mut self, c: &Carried, window: &mut Window, cx: &mut Context<Self>) {
+        // with no layout open, what is dropped is one of its own, as on the layouts' bar
+        if self.cur().is_none() {
+            return self.open_layout(c.wanted(), Vec::new(), window, cx);
+        }
         match c.clone() {
             Carried::Session(leaf) | Carried::Pane { leaf, .. } => {
                 self.edit(placed(Place::Tab, None, leaf))
@@ -1259,7 +1279,7 @@ impl Workspace {
         let edits = o.root().map(arrange::even).unwrap_or_default();
         for e in edits {
             if let Err(why) = o.edit(e) {
-                self.said = Some(why);
+                self.tell(why);
                 break;
             }
         }
@@ -1710,33 +1730,50 @@ fn say(text: &str, code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// started from a terminal, the window runs on in a session of its own and the terminal is let go, as a Windows
-/// program's is
+/// set in a detached window's environment: its stdout is the pipe its terminal waits on
+#[cfg(unix)]
+const READY: &str = "DELISH_GUI_READY";
+
+/// a detached window's stderr: what a crash below Rust says, as a driver's abort, kept apart from the log, which is
+/// rotated by name under a file held open
+#[cfg(unix)]
+fn err_path() -> std::path::PathBuf {
+    delish::sock::dir().join("delish-gui.err")
+}
+
+/// started from a terminal, the window runs on in a session of its own and the terminal is let go once it has drawn,
+/// as a Windows program's is; one that ends before that says so there
 #[cfg(unix)]
 fn detach() {
-    use std::io::IsTerminal;
+    use std::io::{BufRead, IsTerminal};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
     if !std::io::stdin().is_terminal() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    // what a crash below Rust says, as a driver's abort, lands on the log
-    let err = std::fs::create_dir_all(delish::sock::dir())
-        .and_then(|_| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log::path())
-        })
+    let Ok((ready, told)) = std::io::pipe() else {
+        return;
+    };
+    let path = err_path();
+    let _ = std::fs::create_dir_all(delish::sock::dir());
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::rename(&path, path.with_extension("err.1"));
+    }
+    let err = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
         .map_or_else(|_| Stdio::null(), Stdio::from);
     let mut cmd = Command::new(exe);
     cmd.arg("--foreground")
         .args(std::env::args_os().skip(1))
+        .env(READY, "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(told)
         .stderr(err);
     // SAFETY: setsid is async-signal-safe
     unsafe {
@@ -1747,8 +1784,42 @@ fn detach() {
             Ok(())
         });
     }
-    if cmd.spawn().is_ok() {
-        std::process::exit(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    // this end of the pipe let go, its end comes when the window's is
+    drop(cmd);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(ready).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(line) if line.trim() != "ready" => {
+            let ended = child
+                .wait()
+                .map_or_else(|e| e.to_string(), |s| s.to_string());
+            eprintln!(
+                "delish-gui: the window ended as it started ({ended}): {}",
+                path.display()
+            );
+            std::process::exit(1)
+        }
+        _ => std::process::exit(0),
+    }
+}
+
+/// a detached window drawn: its terminal is told and let go
+#[cfg(unix)]
+fn drawn() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "ready").and_then(|_| out.flush());
+    if let Ok(null) = std::fs::File::open("/dev/null") {
+        // SAFETY: both descriptors are open, and stdout is written nowhere else
+        unsafe { libc::dup2(null.as_raw_fd(), 1) };
     }
 }
 
@@ -1770,12 +1841,19 @@ fn main() {
     if !asked.foreground {
         detach();
     }
+    #[cfg(unix)]
+    let detached = std::env::var_os(READY).is_some();
+    #[cfg(unix)]
+    // SAFETY: no other thread has started yet
+    unsafe {
+        std::env::remove_var(READY)
+    };
     log::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         // macOS would otherwise keep the app running with no window
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             look::start(cx);
             icon::install();
@@ -1837,8 +1915,13 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     look::system(window.appearance(), cx);
+                    // the first frame's present is where a GPU that cannot draw it fails
+                    #[cfg(unix)]
+                    if detached {
+                        window.on_next_frame(|window, _| window.on_next_frame(|_, _| drawn()));
+                    }
                     workspace(asked, window, cx)
                 },
             )

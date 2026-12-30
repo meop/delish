@@ -654,7 +654,9 @@ impl Workspace {
                 .spawn(async move { crate::link::ask(m) })
                 .await;
             let _ = this.update(cx, |w, cx| {
-                w.said = got.err();
+                if let Err(why) = got {
+                    w.tell(why);
+                }
                 cx.notify();
             });
         })
@@ -756,7 +758,7 @@ impl Workspace {
             let _ = this.update(cx, |w, cx| {
                 match got {
                     Ok(joined) => joined.link.close(),
-                    Err(why) => w.said = Some(why),
+                    Err(why) => w.tell(why),
                 }
                 cx.notify();
             });
