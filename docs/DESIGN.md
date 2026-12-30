@@ -90,6 +90,13 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
   screen and never passed to a client; what it tells its terminal (title, bell, clipboard, hyperlinks, cursor shape) is
   passed to every client. A pty session's command gets `TERM=xterm-256color` and `COLORTERM=truecolor`, whatever the
   client has.
+- **The theme is the client's** (mode 2031), the one exception: a client's terminal reports its light or dark theme as
+  input (`CSI ? 997 ; 1|2 n`), which the hub takes out of the keys and keeps with the screen, so it is no message of the
+  protocol and any client that passes its terminal's reports on has it. The TUI client turns the reports on while it is
+  attached and asks again on each attach; a GUI pane says its window's theme as it changes. The screen answers `CSI ?
+  996 n` and tells a program that set `?2031` of each change; with clients in two themes, the one that last said or
+  typed wins, as the program follows the screen the user is at. alacritty has neither, so the hub's scan of the output
+  reads `?2031` and `?996` and fixes alacritty's DECRQM answer for 2031.
 - **Selection, scrollback and copy are the hub's.** A client forwards SGR mouse reports; the hub selects, scrolls and
   copies with OSC 52, which the client puts on its clipboard. Every client gets them without code of its own.
 - **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it. A hidden client (a GUI pane in
@@ -382,5 +389,4 @@ bare `join gumbo` that finds two lists them to choose by host. A name left out i
 
 ### Not started
 
-- Theme change reports (mode 2031), so programs follow the desktop's light or dark theme.
 - Images (kitty graphics, sixel) through the session's screen: large, and wants a real use first.

@@ -65,13 +65,20 @@ pub struct Screen {
     told: Told,
     /// which of the two marks the last prompt had
     prompts: usize,
+    /// whether the client that last said is dark, which the program is told when it asks
+    dark: Option<bool>,
 }
 
 /// The directory a shell says it is in (OSC 9;9), the program's progress (OSC 9;4), its notifications (OSC 9 and
 /// OSC 777) and where its prompts begin and end (OSC 133): alacritty drops them, so the output is read for them first.
-/// OSC 7 is not read: its host may be another machine, and ConPTY drops it. A sequence split across reads is joined.
+/// OSC 7 is not read: its host may be another machine, and ConPTY drops it. Theme reports (mode 2031) and the theme
+/// asked for (`CSI ? 996 n`) are read too, as alacritty has neither. A sequence split across reads is joined.
 #[derive(Default)]
 struct Told {
+    /// whether the program asked to be told when the theme changes (`CSI ? 2031 h`)
+    reports: bool,
+    /// the program asked which theme it is in, since the clients' answer was last given
+    theme_asked: bool,
     cwd: Option<String>,
     /// the progress shown, as its OSC's body: none once the program clears it
     progress: Option<String>,
@@ -92,21 +99,55 @@ enum Scan {
     Esc,
     Osc,
     OscEsc,
+    Csi,
 }
 
 /// longer than any path a shell tells; an OSC past it is some other program's and is skipped
 const TOLD_MAX: usize = 4096;
+/// longer than the parameters of any CSI read here
+const CSI_MAX: usize = 64;
+
+/// what a client's terminal sends when it is dark or light, and what a program is told (mode 2031)
+pub const DARK: &[u8] = b"\x1b[?997;1n";
+pub const LIGHT: &[u8] = b"\x1b[?997;2n";
+
+/// what a program is told of the theme
+pub fn theme_report(dark: bool) -> &'static [u8] {
+    if dark { DARK } else { LIGHT }
+}
 
 impl Told {
     fn feed(&mut self, bytes: &[u8]) {
         self.prompts.clear();
         for (i, &b) in bytes.iter().enumerate() {
             self.state = match (self.state, b) {
-                (Scan::Text | Scan::Esc, 0x1b) => Scan::Esc,
+                (Scan::Text | Scan::Esc | Scan::Csi, 0x1b) => Scan::Esc,
                 (Scan::Esc, b']') => {
                     self.body.clear();
                     Scan::Osc
                 }
+                (Scan::Esc, b'[') => {
+                    self.body.clear();
+                    Scan::Csi
+                }
+                (Scan::Esc, b'c') => {
+                    self.reports = false;
+                    Scan::Text
+                }
+                (Scan::Csi, 0x20..=0x3f) => {
+                    if self.body.len() <= CSI_MAX {
+                        self.body.push(b);
+                    }
+                    Scan::Csi
+                }
+                (Scan::Csi, 0x40..=0x7e) => {
+                    self.csi(b);
+                    Scan::Text
+                }
+                // other controls are carried out inside a CSI, but CAN and SUB end it
+                (Scan::Csi, 0x18 | 0x1a) => Scan::Text,
+                (Scan::Csi, ..0x20 | 0x7f) => Scan::Csi,
+                (Scan::Csi, _) => Scan::Text,
                 (Scan::Text | Scan::Esc, _) => Scan::Text,
                 (Scan::Osc, 0x07) | (Scan::OscEsc, b'\\') => {
                     if let Some(cwd) = cwd_told(&self.body) {
@@ -134,6 +175,23 @@ impl Told {
                     Scan::Osc
                 }
             };
+        }
+    }
+
+    /// a CSI ended by `last`, its parameters in `body`
+    fn csi(&mut self, last: u8) {
+        if self.body.len() > CSI_MAX {
+            return;
+        }
+        let Some(params) = self.body.strip_prefix(b"?") else {
+            return;
+        };
+        match last {
+            b'h' | b'l' if params.split(|&b| b == b';').any(|p| p == b"2031") => {
+                self.reports = last == b'h';
+            }
+            b'n' if params == b"996" => self.theme_asked = true,
+            _ => {}
         }
     }
 }
@@ -264,6 +322,7 @@ impl Screen {
             title: None,
             told: Told::default(),
             prompts: 0,
+            dark: None,
         }
     }
 
@@ -297,6 +356,16 @@ impl Screen {
     /// the directory the shell last said it is in (OSC 9;9), if it says
     pub fn told_cwd(&self) -> Option<&str> {
         self.told.cwd.as_deref()
+    }
+
+    /// the theme a client's terminal is in, and what the program is told of it: a change, when it asked to be told
+    pub fn set_theme(&mut self, dark: bool) -> &'static [u8] {
+        let changed = self.dark.replace(dark) != Some(dark);
+        if changed && self.told.reports {
+            theme_report(dark)
+        } else {
+            b""
+        }
     }
 
     /// whether the program asked for the kitty keyboard's keys: else its keys are turned back into a terminal's own
@@ -420,6 +489,10 @@ impl Screen {
         }
         for event in events {
             match event {
+                // alacritty does not have mode 2031, which delish does
+                Event::PtyWrite(text) if text == "\x1b[?2031;0$y" => heard
+                    .reply
+                    .extend(format!("\x1b[?2031;{}$y", 2 - u8::from(self.told.reports)).bytes()),
                 Event::PtyWrite(text) => heard.reply.extend(text.as_bytes()),
                 Event::ColorRequest(index, format) => {
                     heard.reply.extend(format(self.color(index)).as_bytes());
@@ -458,6 +531,11 @@ impl Screen {
                 | Event::Exit
                 | Event::ChildExit(_) => {}
             }
+        }
+        if std::mem::take(&mut self.told.theme_asked)
+            && let Some(dark) = self.dark
+        {
+            heard.reply.extend(theme_report(dark));
         }
         heard
     }
@@ -1518,6 +1596,28 @@ mod tests {
         s.feed(b"more\r\nmore\r\n");
         let moved = s.scrolled(p.selection.clone().unwrap(), s.scrollback() - before);
         assert_eq!(s.text(&moved.unwrap()), "line 8\nline ");
+    }
+
+    #[test]
+    fn the_theme_is_told_once_it_changes_when_the_program_asked_and_given_when_it_asks() {
+        let mut s = Screen::new(10, 40);
+        let ask = |s: &mut Screen, q: &str| String::from_utf8(s.feed(q.as_bytes()).reply).unwrap();
+        assert_eq!(ask(&mut s, "\x1b[?996n"), "", "no client has said yet");
+        assert_eq!(ask(&mut s, "\x1b[?2031$p"), "\x1b[?2031;2$y");
+        assert_eq!(s.set_theme(true), b"", "not asked to be told");
+        assert_eq!(ask(&mut s, "\x1b[?996n"), "\x1b[?997;1n");
+        assert_eq!(ask(&mut s, "\x1b[?1049;20"), "");
+        assert_eq!(ask(&mut s, "31h"), "", "a CSI split across reads is joined");
+        assert_eq!(ask(&mut s, "\x1b[?2031$p"), "\x1b[?2031;1$y");
+        assert_eq!(s.set_theme(true), b"", "no change");
+        assert_eq!(s.set_theme(false), LIGHT);
+        assert_eq!(s.set_theme(true), DARK);
+        ask(&mut s, "\x1b[?2031l");
+        assert_eq!(s.set_theme(false), b"");
+        ask(&mut s, "\x1b[?2031h\x1bc");
+        assert_eq!(s.set_theme(true), b"", "a reset ends the reports");
+        ask(&mut s, "\x1b[?20315h");
+        assert_eq!(s.set_theme(false), b"", "another mode");
     }
 
     #[test]

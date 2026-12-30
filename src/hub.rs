@@ -306,6 +306,8 @@ struct Typed {
     at: u64,
     held: Vec<u8>,
     legacy: crate::keyboard::Legacy,
+    /// the theme the client's terminal last said it is in (true: dark)
+    dark: Option<bool>,
 }
 
 /// Shift+PageUp and Shift+PageDown, as a terminal sends them
@@ -319,17 +321,23 @@ enum Nav {
     Page(bool),
     /// the pane's jump to the prompt before or after the view's top
     Prompt(bool),
+    /// the client's terminal is dark (true) or light
+    Theme(bool),
 }
 
 /// what a client typed, for the program, and the moves of its view it asked for: the page keys when `ours`, the pane's
-/// prompt jumps always. One cut off at the end waits in `held`; a lone ESC, ESC [ or ESC _ goes on at once
+/// prompt jumps and its terminal's theme always. One cut off at the end waits in `held`; a lone ESC, ESC [ or ESC _
+/// goes on at once
 fn keys(held: &mut Vec<u8>, bytes: &[u8], ours: bool) -> (Vec<u8>, Vec<Nav>) {
+    use crate::draw::{DARK, LIGHT};
     use crate::keyboard::{PROMPT_BACK, PROMPT_ON};
     let mut all = std::mem::take(held);
     all.extend_from_slice(bytes);
     let mut found = vec![
         (PROMPT_BACK, Nav::Prompt(true)),
         (PROMPT_ON, Nav::Prompt(false)),
+        (DARK, Nav::Theme(true)),
+        (LIGHT, Nav::Theme(false)),
     ];
     if ours {
         found.extend([(PAGE_UP, Nav::Page(true)), (PAGE_DOWN, Nav::Page(false))]);
@@ -620,14 +628,22 @@ impl Shared {
                 let fresh = typed.legacy.feed(fresh, asked);
                 keys(&mut typed.held, &fresh, self.pages_are_ours(&s))
             };
-            if typing(&bytes) {
-                self.unscroll_cid(cid);
-            }
+            let said = navs.iter().any(|n| matches!(n, Nav::Theme(_)));
             for nav in navs {
                 match nav {
                     Nav::Page(up) => self.page(cid, up),
                     Nav::Prompt(back) => self.prompt(cid, back),
+                    Nav::Theme(dark) => typed.dark = Some(dark),
                 }
+            }
+            // the theme is the one of the client that last typed or said it
+            if let Some(dark) = typed.dark
+                && (said || typing(&bytes))
+            {
+                self.theme(dark);
+            }
+            if typing(&bytes) {
+                self.unscroll_cid(cid);
             }
             if !bytes.is_empty()
                 && let Some(session) = self.session.get()
@@ -636,6 +652,17 @@ impl Shared {
             }
         }
         typed.at
+    }
+
+    /// the theme the program is in, which it is told of if it asked to be
+    fn theme(&self, dark: bool) {
+        let report = {
+            let mut s = self.state.lock().unwrap();
+            s.screen
+                .as_mut()
+                .map_or(&b""[..], |screen| screen.set_theme(dark))
+        };
+        self.reply(report);
     }
 
     /// the client counted under `cid`: the newest of them still here
@@ -2557,6 +2584,40 @@ mod tests {
         assert_eq!(
             keys(&mut held, b"\x1b_other\x1b\\", true).0,
             b"\x1b_other\x1b\\"
+        );
+    }
+
+    #[test]
+    fn the_program_is_told_the_theme_of_the_client_that_last_said_or_typed_once_it_changes() {
+        let h = hub();
+        let sh = "stty raw -echo; printf '\\033[?2031hR'; exec cat -v";
+        let s = h.open("a".into(), spawn(&["sh", "-c", sh], false)).unwrap();
+        let (mut a, b) = (attach(&s), attach(&s));
+        let mut t = term(SMALL);
+        until_shows(&mut a, &mut t, "R");
+        a.input(0, b"\x1b[?997;1n");
+        b.input(0, b"\x1b[?997;2n");
+        a.input(9, b"x");
+        b.input(9, b"\x1b[?997;2");
+        b.input(17, b"n");
+        until_shows(&mut a, &mut t, "R^[[?997;1n^[[?997;2n^[[?997;1nx^[[?997;2n");
+        s.close("test");
+    }
+
+    #[test]
+    fn a_theme_report_cut_in_two_is_still_one_and_never_reaches_the_program_as_keys() {
+        let mut held = Vec::new();
+        assert_eq!(
+            keys(&mut held, b"a\x1b[?99", false),
+            (b"a".to_vec(), vec![])
+        );
+        assert_eq!(
+            keys(&mut held, b"7;2nb", false),
+            (b"b".to_vec(), vec![Nav::Theme(false)])
+        );
+        assert_eq!(
+            keys(&mut held, b"\x1b[?997;1n", true),
+            (vec![], vec![Nav::Theme(true)])
         );
     }
 

@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{self, Command};
+use crate::draw::{DARK, LIGHT};
 use crate::keyboard::{self, Got};
 use crate::menu::{self, Choice, Item, Menu, Piece};
 use crate::msg::{self, Cid, Entry, Key, LayoutEntry, Msg, Resume, Sid, Size, Spawn};
@@ -980,17 +981,21 @@ struct Taken {
     drawn: bool,
 }
 
-/// the terminal's title kept (to be given back), the alternate screen, and the mouse reported: buttons, drags with one
-/// held, in SGR's encoding
-const TAKE: &str = "\x1b[22;0t\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+/// the terminal's title kept (to be given back), the alternate screen, the mouse reported (buttons, drags with one
+/// held, in SGR's encoding), and its theme reported as it changes
+const TAKE: &str = "\x1b[22;0t\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h";
+/// which theme the terminal is in, for the session attached
+const ASK_THEME: &[u8] = b"\x1b[?996n";
 /// everything the session's frames may have set on the terminal, undone: the mouse, focus reports, the cursor's shape,
-/// the keyboard's extended keys, the title, the progress shown; then the alternate screen is left
-const GIVE: &str = "\x1b]9;4;0\x1b\\\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[0 q\x1b[=0;1u\x1b[?2004l\x1b[?1l\x1b>\x1b[23;0t\x1b[?1049l";
+/// the keyboard's extended keys, the title, the progress shown, theme reports; then the alternate screen is left
+const GIVE: &str = "\x1b]9;4;0\x1b\\\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[0 q\x1b[=0;1u\x1b[?2004l\x1b[?1l\x1b>\x1b[23;0t\x1b[?1049l";
 
 impl Taken {
     fn new(raw: term::Raw, drawn: bool) -> Taken {
         if drawn {
-            let _ = write_all(&mut io::stdout().lock(), TAKE.as_bytes());
+            let mut out = io::stdout().lock();
+            let _ =
+                write_all(&mut out, TAKE.as_bytes()).and_then(|_| write_all(&mut out, ASK_THEME));
         }
         Taken { _raw: raw, drawn }
     }
@@ -1011,6 +1016,8 @@ enum Pressed {
     Typed(Vec<u8>),
     /// a mouse report (`ESC [ < b ; x ; y M` or `m`)
     Mouse(Vec<u8>),
+    /// the terminal's theme report, for the session even while the pane is open
+    Theme(Vec<u8>),
 }
 
 /// whether bytes from the terminal hold a key typed, and not only: the terminal reporting its focus (`ESC [ I`,
@@ -1081,6 +1088,18 @@ fn split_keys(held: &mut Vec<u8>, bytes: &[u8]) -> Vec<Pressed> {
                 }
             }
             continue;
+        }
+        if let Some(report) = [DARK, LIGHT].into_iter().find(|r| rest.starts_with(r)) {
+            if !typed.is_empty() {
+                out.push(Pressed::Typed(std::mem::take(&mut typed)));
+            }
+            out.push(Pressed::Theme(report.to_vec()));
+            i += report.len();
+            continue;
+        }
+        if rest.len() > 2 && (DARK.starts_with(rest) || LIGHT.starts_with(rest)) {
+            *held = rest.to_vec();
+            break;
         }
         typed.push(all[i]);
         i += 1;
@@ -1460,8 +1479,13 @@ impl Live {
         if matches!(self.overlay, Overlay::Menu(_)) {
             let mut typed = Vec::new();
             for piece in split_keys(&mut self.held, bytes) {
-                if let Pressed::Typed(b) = piece {
-                    typed.extend(b);
+                match piece {
+                    Pressed::Typed(b) => typed.extend(b),
+                    Pressed::Theme(b) => {
+                        let m = self.out.input(&b);
+                        self.send(&m);
+                    }
+                    Pressed::Mouse(_) => {}
                 }
             }
             return self.menu_keys(&typed);
@@ -1483,7 +1507,7 @@ impl Live {
         let mut typed = Vec::new();
         for piece in pieces {
             match piece {
-                Pressed::Typed(b) => typed.extend(b),
+                Pressed::Typed(b) | Pressed::Theme(b) => typed.extend(b),
                 Pressed::Mouse(data) => self.send(&Msg::Mouse { data }),
             }
         }
@@ -1759,7 +1783,9 @@ impl Live {
         self.pane_held.clear();
         self.overlay = Overlay::None;
         if self.drawn() {
-            let _ = write_all(&mut io::stdout().lock(), b"\x1b]9;4;0\x1b\\");
+            let mut out = io::stdout().lock();
+            let _ = write_all(&mut out, b"\x1b]9;4;0\x1b\\")
+                .and_then(|_| write_all(&mut out, ASK_THEME));
         }
         self.connected(stream);
     }
@@ -1874,6 +1900,25 @@ mod tests {
             "the page keys and the terminal's focus reports are the session's to read"
         );
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_terminals_theme_report_is_apart_from_the_keys_and_waits_when_cut_in_two() {
+        let mut held = Vec::new();
+        assert_eq!(
+            split_keys(&mut held, b"a\x1b[?997;2nb\x1b[?99"),
+            [
+                Pressed::Typed(b"a".to_vec()),
+                Pressed::Theme(LIGHT.to_vec()),
+                Pressed::Typed(b"b".to_vec()),
+            ]
+        );
+        assert_eq!(
+            split_keys(&mut held, b"7;1n"),
+            [Pressed::Theme(DARK.to_vec())]
+        );
+        assert!(held.is_empty());
+        assert!(TAKE.contains("\x1b[?2031h") && GIVE.contains("\x1b[?2031l"));
     }
 
     #[test]

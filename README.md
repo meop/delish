@@ -406,6 +406,10 @@ terminal shows them, the same in every terminal at every size.
 - What a program asks its terminal is answered by delish's own screen, never by the client's terminal: the cursor's
   position, the device attributes, the colours (`OSC 4`, `10`, `11`; a dark theme with xterm's palette unless the
   program set them), the window's size in cells and pixels.
+- A program follows the theme of the terminal or the GUI window it is shown in, light or dark, when it asks (`CSI ? 996
+  n`, and reports as it changes with mode 2031). With clients in two themes, the one that last said its theme or was
+  typed in is the theme. A terminal without mode 2031 (Windows Terminal, Konsole, Terminal.app) says nothing, and a
+  program asking is not answered.
 - A session on pipes is not drawn: its output is byte for byte, as above.
 - A 4 MB window of output is kept, numbered by offset, and each client acknowledges what it has.
 - With no client attached, a session on a pty keeps running; its output keeps the screen current and is otherwise
@@ -428,7 +432,8 @@ nobody claimed, which it decides in `delishd`, where the program's state is know
 - `~~` after Enter sends a `~` on (as ssh's does): the next delish in gets `Enter ~` and acts on the key after it.
 - A clipboard copy made in an inner layer is the outer layer's program's own OSC 52, so it reaches the outermost
   terminal through every layer; the same for hyperlinks, the title, the bell and the cursor's shape. A query is answered
-  by the innermost screen and never passed up.
+  by the innermost screen and never passed up. A theme change reaches the innermost program through every delish layer,
+  as each client turns on the reports of the screen it is drawn on.
 
 ### Resume
 

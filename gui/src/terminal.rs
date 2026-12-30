@@ -46,6 +46,8 @@ pub struct TerminalView {
     parser: Processor<StdSyncHandler>,
     replies: Replies,
     link: Link,
+    /// the theme the session was last told the pane is in (true: dark)
+    told_dark: Option<bool>,
     size: Size,
     /// in a tab not shown
     hidden: bool,
@@ -157,6 +159,7 @@ impl TerminalView {
             parser: Processor::new(),
             replies,
             link: joined.link,
+            told_dark: None,
             size,
             hidden: false,
             showing: false,
@@ -604,6 +607,10 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (look, p) = (look::get(cx).clone(), look::palette(cx));
         let view = cx.entity();
+        // a theme change draws every window again, so the session hears of it here
+        if self.told_dark.replace(p.dark) != Some(p.dark) {
+            self.link.input(delish::draw::theme_report(p.dark));
+        }
         if self.focus.is_focused(window) {
             let at = self.term.grid().cursor.point;
             let at = Some((at.line.0, at.column.0));
