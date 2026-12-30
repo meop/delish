@@ -252,6 +252,21 @@ fn heard(part: &str) -> bool {
 }
 
 /// the shown tab of the first tab group, and how many it has
+/// the place of the tab shown, and how many tabs, of the first group of tabs in the layout shown
+fn shown(ws: &Entity<Workspace>, cx: &mut App) -> Option<(usize, usize)> {
+    ws.read(cx).shown_root().as_ref().and_then(tabs_at)
+}
+
+/// the sessions of the layout shown's panes, by name, sorted
+fn sessions_shown(ws: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<String> {
+    let mut names: Vec<String> = pane_ids(ws, cx)
+        .into_iter()
+        .map(|id| session_of(ws, id, cx))
+        .collect();
+    names.sort();
+    names
+}
+
 fn tabs_at(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
         Kind::Tabs { active, tabs } => Some((*active, tabs.len())),
@@ -318,13 +333,14 @@ fn the_tab_keys_go_to_the_next_the_one_before_a_numbered_one_and_the_last(cx: &m
     panes_come(cx, &ws, 2);
     press(cx, w, "ctrl-shift-t", "cmd-t");
     panes_come(cx, &ws, 3);
-    let shown = |cx: &mut TestAppContext| root(&ws, cx).as_ref().and_then(tabs_at);
     let wait = |cx: &mut TestAppContext, want: usize| {
         let w = ws.clone();
-        let ok = until(cx, move |cx| {
-            w.read(cx).shown_root().as_ref().and_then(tabs_at) == Some((want, 3))
-        });
-        assert!(ok, "tab {want} not shown: {:?}", shown(cx));
+        let ok = until(cx, move |cx| shown(&w, cx) == Some((want, 3)));
+        assert!(
+            ok,
+            "tab {want} not shown: {:?}",
+            cx.update(|cx| shown(&ws, cx))
+        );
     };
     wait(cx, 2);
     press(cx, w, "ctrl-alt-1", "cmd-1");
@@ -345,8 +361,6 @@ fn a_tab_switched_is_this_windows_own_and_a_view_from_the_owner_keeps_it(cx: &mu
     press(cx, w, "ctrl-shift-t", "cmd-t");
     panes_come(cx, &ws, 2);
     press(cx, w, "ctrl-alt-1", "cmd-1");
-    let shown =
-        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
     let w2 = ws.clone();
     assert!(
         until(cx, move |cx| shown(&w2, cx) == Some((0, 2))),
@@ -384,8 +398,6 @@ fn two_windows_on_a_layout_show_their_own_tabs_and_one_closed_gives_way_in_the_o
         }),
     );
     panes_come(cx, &wb, 2);
-    let shown =
-        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
     let focused = |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).cur().and_then(|o| o.focused);
     let comes = |cx: &mut TestAppContext, ws: &Entity<Workspace>, want: (usize, usize)| {
         let w = ws.clone();
@@ -431,8 +443,6 @@ fn a_session_put_in_a_tab_beside_the_focused_pane_is_shown_and_takes_focus(
     press(cx, w, "ctrl-shift-t", "cmd-t");
     panes_come(cx, &ws, 2);
     press(cx, w, "ctrl-alt-1", "cmd-1");
-    let shown =
-        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
     let w2 = ws.clone();
     assert!(until(cx, move |cx| shown(&w2, cx) == Some((0, 2))));
     let before = pane_ids(&ws, cx);
@@ -462,8 +472,6 @@ fn a_layout_opened_again_shows_the_tabs_it_showed_on_this_machine(cx: &mut TestA
     press(cx, a, "ctrl-shift-t", "cmd-t");
     panes_come(cx, &wa, 2);
     press(cx, a, "ctrl-alt-1", "cmd-1");
-    let shown =
-        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
     let wa2 = wa.clone();
     assert!(until(cx, move |cx| shown(&wa2, cx) == Some((0, 2))));
     let (view, _held) = crate::owner::join(Want::Join {
@@ -747,14 +755,9 @@ fn a_layout_forked_from_its_tab_is_a_new_one_with_the_same_sessions_and_tabs_and
     press(cx, w, "ctrl-shift-t", "cmd-t");
     panes_come(cx, &ws, 2);
     press(cx, w, "ctrl-alt-1", "cmd-1");
-    let shown =
-        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
     let w2 = ws.clone();
     assert!(until(cx, move |cx| shown(&w2, cx) == Some((0, 2))));
-    let had: Vec<String> = pane_ids(&ws, cx)
-        .into_iter()
-        .map(|id| session_of(&ws, id, cx))
-        .collect();
+    let had = sessions_shown(&ws, cx);
     let first = ws.read_with(cx, |w, _| {
         w.cur().and_then(|o| o.view.as_ref()).map(|v| v.lid)
     });
@@ -770,13 +773,7 @@ fn a_layout_forked_from_its_tab_is_a_new_one_with_the_same_sessions_and_tabs_and
     });
     assert!(forked, "{}", tree(&ws, cx));
     panes_come(cx, &ws, 2);
-    let mut has: Vec<String> = pane_ids(&ws, cx)
-        .into_iter()
-        .map(|id| session_of(&ws, id, cx))
-        .collect();
-    let mut had = had;
-    had.sort();
-    has.sort();
+    let has = sessions_shown(&ws, cx);
     assert_eq!(has, had);
     assert!(layouts().contains(&"e2e-fork".to_string()));
     assert_eq!(
@@ -793,10 +790,7 @@ fn a_layout_not_open_forked_from_its_row_is_a_new_one_with_its_sessions_and_the_
     let (w, ws, _one) = ready(cx, "e2e-fork-row");
     press(cx, w, "ctrl-shift-o", "cmd-d");
     panes_come(cx, &ws, 2);
-    let mut had: Vec<String> = pane_ids(&ws, cx)
-        .into_iter()
-        .map(|id| session_of(&ws, id, cx))
-        .collect();
+    let had = sessions_shown(&ws, cx);
     right_click(cx, w, ("layout-tab", 0usize));
     pick(cx, w, "Leave");
     let ws2 = ws.clone();
@@ -811,12 +805,7 @@ fn a_layout_not_open_forked_from_its_row_is_a_new_one_with_its_sessions_and_the_
     right_click(cx, w, SharedString::from(format!("Le2e-fork-row@{host}")));
     pick(cx, w, "Fork");
     panes_come(cx, &ws, 2);
-    let mut has: Vec<String> = pane_ids(&ws, cx)
-        .into_iter()
-        .map(|id| session_of(&ws, id, cx))
-        .collect();
-    had.sort();
-    has.sort();
+    let has = sessions_shown(&ws, cx);
     assert_eq!(has, had);
     let ws3 = ws.clone();
     let left = until(cx, move |cx| {

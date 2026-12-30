@@ -64,10 +64,34 @@ pub struct View {
     pub done: u64,
 }
 
+impl View {
+    /// the view a `Layout` message holds, else the message
+    fn of(m: Msg) -> Result<View, Box<Msg>> {
+        match m {
+            Msg::Layout {
+                lid,
+                name,
+                host,
+                key,
+                root,
+                done,
+                ..
+            } => Ok(View {
+                lid,
+                name,
+                host,
+                key,
+                root,
+                done,
+            }),
+            other => Err(Box::new(other)),
+        }
+    }
+}
+
 pub enum Heard {
     View(View),
     /// an edit of this window's the owner could not make, and why
-    /// an edit of this window's refused, and why
     Unedited(String, Edit),
     /// the layout was closed, by whom
     Closed(String),
@@ -104,25 +128,15 @@ fn joining(want: Want) -> Result<(View, Held), String> {
     let mut stream = sock::connect().map_err(|e| format!("no delishd here: {e}"))?;
     msg::check_hello(msg::read(&mut stream).map_err(|e| e.to_string())?)?;
     msg::write(&mut stream, &want.request()).map_err(|e| e.to_string())?;
-    let first = match msg::read(&mut stream).map_err(|e| e.to_string())? {
-        Some(Msg::Layout {
-            lid,
-            name,
-            host,
-            key,
-            root,
-            done,
-            ..
-        }) => View {
-            lid,
-            name,
-            host,
-            key,
-            root,
-            done,
+    let first = match msg::read(&mut stream)
+        .map_err(|e| e.to_string())?
+        .map(View::of)
+    {
+        Some(Ok(view)) => view,
+        Some(Err(m)) => match *m {
+            Msg::Error(why) | Msg::Lost { why } => return Err(why),
+            other => return Err(format!("delishd answered with {other:?}")),
         },
-        Some(Msg::Error(why) | Msg::Lost { why }) => return Err(why),
-        Some(other) => return Err(format!("delishd answered with {other:?}")),
         None => return Err("delishd closed the stream".into()),
     };
     let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
@@ -134,27 +148,12 @@ fn joining(want: Want) -> Result<(View, Held), String> {
                 Ok(None) => break Heard::Lost("delishd closed the stream".into()),
                 Err(e) => break Heard::Lost(e.to_string()),
             };
-            let h = match m {
-                Msg::Layout {
-                    lid,
-                    name,
-                    host,
-                    key,
-                    root,
-                    done,
-                    ..
-                } => Heard::View(View {
-                    lid,
-                    name,
-                    host,
-                    key,
-                    root,
-                    done,
-                }),
-                Msg::Unedited { why, edit } => Heard::Unedited(why, edit),
-                Msg::Closed { by } => break Heard::Closed(by),
-                Msg::Lost { why } => break Heard::Lost(why),
-                other => {
+            let h = match View::of(m).map_err(|m| *m) {
+                Ok(view) => Heard::View(view),
+                Err(Msg::Unedited { why, edit }) => Heard::Unedited(why, edit),
+                Err(Msg::Closed { by }) => break Heard::Closed(by),
+                Err(Msg::Lost { why }) => break Heard::Lost(why),
+                Err(other) => {
                     log(&format!("the layout's owner sent {other:?}: not taken"));
                     continue;
                 }

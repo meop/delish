@@ -626,14 +626,12 @@ impl Server {
             Msg::List => {
                 // this host's own sessions as they are now, so a cwd moved since the last announcement shows
                 // one look at the directory, so a host heard is listed with its layouts
-                let (mut entries, mut layouts, heard) = {
+                let (mut entries, layouts, heard) = {
                     let dir = self.dir.lock().unwrap();
                     (dir.entries(), dir.layouts(), dir.heard())
                 };
+                let layouts = self.with_own_layouts(layouts);
                 entries.retain(|e| e.host != self.me);
-                layouts.retain(|l| l.host != self.me);
-                layouts.extend(self.layouts.entries());
-                layouts.sort_by(|a, b| (&a.name, a.host).cmp(&(&b.name, b.host)));
                 entries.extend(self.hub.entries());
                 entries.sort_by(|a, b| (&a.name, a.host, a.sid).cmp(&(&b.name, b.host, b.sid)));
                 let mut names: Vec<(Key, String)> = entries
@@ -1275,7 +1273,12 @@ impl Server {
 
     /// every layout in the graph, this host's as they are now
     fn layout_entries(&self) -> Vec<msg::LayoutEntry> {
-        let mut all = self.dir.lock().unwrap().layouts();
+        let heard = self.dir.lock().unwrap().layouts();
+        self.with_own_layouts(heard)
+    }
+
+    /// the layouts other hosts announced, and this host's as they are now in place of its own announced
+    fn with_own_layouts(&self, mut all: Vec<msg::LayoutEntry>) -> Vec<msg::LayoutEntry> {
         all.retain(|l| l.host != self.me);
         all.extend(self.layouts.entries());
         all.sort_by(|a, b| (&a.name, a.host).cmp(&(&b.name, b.host)));
