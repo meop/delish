@@ -300,9 +300,13 @@ dropped so nothing a client names can forge a line.
 - **Drawing:** an alacritty_terminal grid per pane, fed the hub's frames, painted cell by cell; the session's screen is
   the hub's, the pane's grid only mirrors it.
 - **Stack** (decided 2026-12-16): Rust in delish's workspace, gpui 0.3 with gpui-kit, alacritty_terminal as the hub has.
-  Tauri with xterm.js (WebKitGTK slow on Linux) and libghostty-vt (young bindings) were the alternatives. Crates to
-  publish once the seams show: the wire messages, the client's session logic, the gpui terminal view (MIT; Zed's is
-  GPL).
+  Tauri with xterm.js (WebKitGTK slow on Linux) and libghostty-vt (young bindings) were the alternatives.
+- **No crate of its own** (decided 2026-12-30): the wire messages and the client's session logic are delish's protocol,
+  and gpui terminal views are already published (gpui-terminal, gpui_xterm, bezel-terminal, boltz-terminal,
+  ely-terminal, gpui-rio, gpui-libghostty). None fits in place of ours: each is on another gpui than gpui-kit's 0.3 or
+  brings its own PTY or component framework, where a pane's bytes come from the hub, and none is widely used. The one to
+  look at again is gpui-libghostty, as the grid under the pane in place of alacritty_terminal, once it is cross-platform
+  and stable.
 - **Released with delish** (decided 2026-12-30, after it was built natively on each host while it was tested): in each
   archive beside `delish` and `delishd`, at the workspace's one version. Each target's job builds it on its own runner;
   on Linux it links glibc and the desktop's X and keyboard libraries, so it is built for the gnu target where the CLI is
