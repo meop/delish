@@ -176,11 +176,13 @@ pub enum Msg {
         host: String,
     },
     /// the layout `name` (on `host` when given), or the part of it `path` names, joined: its tree now and on every
-    /// change, until either side ends it
+    /// change, until either side ends it. `lid` names it whatever it is called now, as a window that had it joins it
+    /// again
     LayoutJoin {
         name: String,
         host: Option<String>,
         path: Vec<String>,
+        lid: Option<Lid>,
     },
     /// a new layout named `name` (a dish's when none) on `host` (this machine when none), holding `root` (a fork's)
     /// or nothing, joined

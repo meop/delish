@@ -694,7 +694,12 @@ impl Server {
                 };
                 msg::write(&mut w, &answer)
             }
-            Msg::LayoutJoin { name, host, path } => {
+            Msg::LayoutJoin {
+                name,
+                host,
+                path,
+                lid,
+            } => {
                 let owner = match who {
                     Who::Local => match self.layout_host(&name, host.as_deref()) {
                         Ok(k) => k,
@@ -707,10 +712,15 @@ impl Server {
                         name,
                         host: None,
                         path,
+                        lid,
                     };
                     return self.pass_on(owner, m, false, r, w);
                 }
-                match self.layouts.by_name(&name) {
+                let found = match lid {
+                    Some(lid) => self.layouts.name(&lid).map(|_| lid),
+                    None => self.layouts.by_name(&name),
+                };
+                match found {
                     Some(lid) => self.serve_layout(lid, &path, &from, r, w),
                     None => refuse(
                         &mut w,
@@ -1903,6 +1913,7 @@ mod tests {
                 name: "work".into(),
                 host: None,
                 path: vec![],
+                lid: None,
             },
         ] {
             assert_eq!(super::summary(&reads), None, "{reads:?}");

@@ -987,9 +987,10 @@ impl Workspace {
         let Some(v) = self.by(id).and_then(|o| o.view.clone()) else {
             return;
         };
-        let want = Want::Join {
+        let want = Want::Again {
             name: v.name.clone(),
-            host: Some(v.host.clone()),
+            host: v.host.clone(),
+            lid: v.lid,
         };
         cx.spawn_in(window, async move |this, cx| {
             loop {

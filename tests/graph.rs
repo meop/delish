@@ -965,6 +965,7 @@ fn a_layout_lives_on_its_host_is_joined_from_anywhere_and_loses_a_pane_when_its_
             name: "work".into(),
             host: None,
             path: vec![],
+            lid: None,
         },
     );
     assert_eq!(from_b.view(), ["gumbo"]);
@@ -1040,7 +1041,9 @@ fn edits_sent_from_two_hosts_at_once_all_land_and_both_see_one_layout() {
             root: None,
         },
     );
-    assert!(matches!(from_a.next(), Some(Msg::Layout { .. })));
+    let Some(Msg::Layout { lid, .. }) = from_a.next() else {
+        panic!("not a layout")
+    };
     from_a.send(&Msg::LayoutEdit(Edit::Split {
         at: None,
         across: true,
@@ -1055,6 +1058,7 @@ fn edits_sent_from_two_hosts_at_once_all_land_and_both_see_one_layout() {
             name: "race".into(),
             host: None,
             path: vec![],
+            lid: None,
         },
     );
     assert_eq!(from_b.view(), ["first"]);
@@ -1094,4 +1098,27 @@ fn edits_sent_from_two_hosts_at_once_all_land_and_both_see_one_layout() {
         "each host's edits in the order it sent them"
     );
     assert_eq!(order('b'), ["b0", "b1", "b2", "b3", "b4"]);
+
+    let renamed = g.delish("a", &["rename", "--layout", "race", "raced"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    let again = |lid| {
+        App::on(
+            &g,
+            "a",
+            &Msg::LayoutJoin {
+                name: "race".into(),
+                host: Some("b".into()),
+                path: vec![],
+                lid: Some(lid),
+            },
+        )
+        .next()
+    };
+    assert!(
+        matches!(again(lid), Some(Msg::Layout { name, .. }) if name == "raced"),
+        "joined again by its id, renamed meanwhile"
+    );
+    assert!(
+        matches!(again([9; 16]), Some(Msg::Error(why)) if why.starts_with("no layout is named race"))
+    );
 }

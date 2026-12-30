@@ -166,9 +166,10 @@ dropped so nothing a client names can forge a line.
   hidden, as panes in tabs not shown are, so they do not size their sessions. The same layout opened twice at once is
   kept once, by its lid. A pane it opens itself is joined first and its edit sent after, so the view adopts it by sid
   rather than joining twice. Edits wait on the owner; a drag shows its shares at once and sends them on drop. A lost
-  owner leaves the last view up, edits refused, and is joined again every 2 s by name; a layout by that name with
-  another id, or none by that name, means the one lost is gone, and its tab goes. A session this window opened for a
-  refused edit is closed. An app joined to a group that collapses into its last node follows that node.
+  owner leaves the last view up, edits refused, and is joined again every 2 s by its id (`LayoutJoin`'s `lid`, since
+  protocol 14), so one renamed meanwhile is found and another that took its name is never joined; none with that id
+  means the one lost is gone, and its tab goes. A session this window opened for a refused edit is closed. An app joined
+  to a group that collapses into its last node follows that node.
 - **Keys:** typed text goes through the system's input method (gpui's input handler), so an IME composes it at the
   cursor and what it commits is sent. A held key repeats its text itself, not through the input method, as a terminal
   must: macOS would offer accents in place of the repeats. A composition belongs to the focused pane only. Other keys

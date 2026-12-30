@@ -17,6 +17,12 @@ pub enum Want {
         name: String,
         host: Option<String>,
     },
+    /// a layout the window had, by its id, whatever it is called now
+    Again {
+        name: String,
+        host: String,
+        lid: Lid,
+    },
     /// a new layout, named or given a dish's name, on a host or this machine, holding a fork's nodes or nothing
     New {
         name: Option<String>,
@@ -32,6 +38,13 @@ impl Want {
                 name,
                 host,
                 path: Vec::new(),
+                lid: None,
+            },
+            Want::Again { name, host, lid } => Msg::LayoutJoin {
+                name,
+                host: Some(host),
+                path: Vec::new(),
+                lid: Some(lid),
             },
             Want::New { name, host, root } => Msg::LayoutNew { name, host, root },
         }
@@ -70,16 +83,15 @@ impl Held {
 }
 
 pub fn join(want: Want) -> Result<(View, Held), String> {
-    let shown = format!("{want:?}");
-    let shown = shown
-        .split([' ', '{'])
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
+    let (done, asked) = match want {
+        Want::Join { .. } => ("joined", "join"),
+        Want::Again { .. } => ("joined again", "join"),
+        Want::New { .. } => ("made", "making"),
+    };
     let r = joining(want);
     match &r {
-        Ok((v, _)) => log(&format!("layout {}@{} {shown}ed", v.name, v.host)),
-        Err(why) => log(&format!("a layout's {shown} failed: {why}")),
+        Ok((v, _)) => log(&format!("layout {}@{} {done}", v.name, v.host)),
+        Err(why) => log(&format!("a layout's {asked} failed: {why}")),
     }
     r
 }
