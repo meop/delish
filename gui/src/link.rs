@@ -580,8 +580,8 @@ pub struct Graph {
     /// the answering host's own name
     pub here: String,
     pub layouts: Vec<msg::LayoutEntry>,
-    /// the hosts out of reach, by name, and why
-    pub unreachable: Vec<(String, String)>,
+    /// the hosts whose sessions and layouts are listed
+    pub heard: Vec<msg::Key>,
     /// when it was asked for, in milliseconds since the epoch
     pub asked: u64,
 }
@@ -597,13 +597,14 @@ pub fn list() -> io::Result<Graph> {
             names,
             here,
             layouts,
-            unreachable,
+            heard,
+            ..
         }) => Ok(Graph {
             entries,
             names,
             here,
             layouts,
-            unreachable,
+            heard,
             asked,
         }),
         other => Err(io::Error::other(format!("delishd answered with {other:?}"))),

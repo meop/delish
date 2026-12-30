@@ -667,6 +667,7 @@ fn list(hosts: &[String], as_json: bool, show: cli::Show) -> i32 {
             here,
             names,
             layouts,
+            ..
         }) => (entries, unreachable, here, names, layouts),
         Ok(m) => return unexpected(&m),
         Err(code) => return code,

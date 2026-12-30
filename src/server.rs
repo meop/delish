@@ -639,11 +639,13 @@ impl Server {
                 names.sort();
                 names.dedup();
                 let unreachable = self.unreachable();
+                let heard = self.dir.lock().unwrap().heard();
                 msg::write(
                     &mut w,
                     &Msg::Sessions {
                         entries,
                         unreachable,
+                        heard,
                         here: self.name.clone(),
                         names,
                         layouts,

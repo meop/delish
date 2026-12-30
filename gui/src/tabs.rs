@@ -14,8 +14,8 @@ use crate::log::log;
 /// a group's id, and the tab it showed with its place among the group's tabs
 pub type Shown = HashMap<NodeId, (NodeId, usize)>;
 
-/// what the listing says: the hosts in reach, listing their layouts or having none, and the layouts they have, as of
-/// when it was asked for
+/// what the listing says: the hosts whose layouts it holds, none or some, and those layouts, as of when it was asked
+/// for
 #[derive(Default)]
 pub struct Listed {
     pub asked: u64,
@@ -92,9 +92,13 @@ pub fn now() -> u64 {
 /// reaches the listing with that host's next announcement
 const LISTED_WITHIN: u64 = 120_000;
 
-/// this machine and its hosts, from its hosts file, if it can be read
+/// this machine and its hosts, from its hosts file, none when it is missing, unless it cannot be read
 fn hosts() -> Option<HashSet<Key>> {
-    let hosts = delish::keys::read_hosts().ok()?.into_iter().map(|h| h.key);
+    let file = match delish::keys::read_hosts() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        got => got.ok()?,
+    };
+    let hosts = file.into_iter().map(|h| h.key);
     Some(hosts.chain(delish::keys::public().ok()).collect())
 }
 

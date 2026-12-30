@@ -477,6 +477,7 @@ fn list_prints_the_table_and_json_prints_an_array() {
                 here: "stone".into(),
                 names: vec![],
                 layouts: vec![],
+                heard: vec![],
             };
             msg::write(c, &m).unwrap();
         })

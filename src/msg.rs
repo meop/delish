@@ -212,6 +212,8 @@ pub enum Msg {
         /// each entry's host, by key, as the answering host names it
         names: Vec<(Key, String)>,
         layouts: Vec<LayoutEntry>,
+        /// the hosts whose sessions and layouts the answering host holds, its own among them
+        heard: Vec<Key>,
     },
     /// what a close or detach did, one line each, and whether everything named was found
     Done {

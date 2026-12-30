@@ -83,6 +83,13 @@ impl Layouts {
     ) -> Result<(Lid, String), String> {
         crate::names::valid(name)?;
         let tree = Tree::from_root(root)?;
+        // a fork's panes are of sessions that were: one of this host's its hub has no more ended
+        let seen = tree
+            .leaves()
+            .iter()
+            .filter(|(_, l)| l.host == self.me)
+            .map(|(_, l)| l.sid)
+            .collect();
         let mut held = self.held.lock().unwrap();
         let taken = |n: &str| held.values().any(|h| h.name == n);
         let name = if taken(name) {
@@ -101,7 +108,7 @@ impl Layouts {
                 version: 0,
                 used: now,
                 apps: Vec::new(),
-                seen: HashSet::new(),
+                seen,
                 unlisted: HashMap::new(),
             },
         );
@@ -642,5 +649,15 @@ mod tests {
             "the fork follows the original no more"
         );
         assert!(matches!(root(&f.first).unwrap().kind, Kind::Split { .. }));
+        let at = Instant::now();
+        assert_eq!(
+            ls.prune(at, |sid, _| if sid[0] == 2 {
+                Known::Gone
+            } else {
+                Known::There
+            }),
+            1,
+            "a fork's pane of a session this host's hub had and has no more goes at once, the first's never seen waits"
+        );
     }
 }

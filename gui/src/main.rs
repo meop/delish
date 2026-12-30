@@ -743,21 +743,13 @@ impl Workspace {
             names,
             here,
             layouts,
-            unreachable,
+            heard,
             asked,
         }) = got
         {
-            let file = delish::keys::hosts().into_iter().map(|h| (h.key, h.name));
             self.known = tabs::Listed {
                 asked,
-                hosts: names
-                    .iter()
-                    .cloned()
-                    .chain(file)
-                    .filter(|(_, n)| !unreachable.iter().any(|(u, _)| u == n))
-                    .map(|(k, _)| k)
-                    .chain(delish::keys::public().ok())
-                    .collect(),
+                hosts: heard.into_iter().collect(),
                 layouts: layouts.iter().map(|l| l.lid).collect(),
             };
             let host_of = |k: &Key| host_name(&names, &here, k);

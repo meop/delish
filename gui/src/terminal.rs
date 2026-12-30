@@ -49,8 +49,11 @@ pub struct TerminalView {
     size: Size,
     /// in a tab not shown
     hidden: bool,
-    /// shown again, said to the hub once its size is: the hub sizes the session by the panes shown
+    /// shown again, said to the hub at the next layout, after its size if that fits: the hub sizes the session by the
+    /// panes shown
     showing: bool,
+    /// the size owed to the session since the pane was shown, sent once one fits
+    owed: bool,
     pub ended: Option<String>,
     /// the stream is lost and being picked up again
     down: bool,
@@ -157,6 +160,7 @@ impl TerminalView {
             size,
             hidden: false,
             showing: false,
+            owed: false,
             ended: None,
             down: false,
             focus: cx.focus_handle(),
@@ -211,6 +215,7 @@ impl TerminalView {
             self.link.hide(true);
         } else {
             self.showing = true;
+            self.owed = true;
         }
     }
 
@@ -218,7 +223,8 @@ impl TerminalView {
     /// its smallest client, every other client's too
     fn resize(&mut self, size: Size) {
         let fits = size.rows >= MIN.rows && size.cols >= MIN.cols;
-        if fits && (size != self.size || self.showing) {
+        if fits && (size != self.size || self.owed) {
+            self.owed = false;
             self.size = size;
             self.term.resize(dims(size));
             self.link.resize(size);

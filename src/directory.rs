@@ -188,6 +188,13 @@ impl Directory {
             .map(|r| (r.seq, r.sessions.as_slice()))
     }
 
+    /// every host whose listing is held, this one first
+    pub fn heard(&self) -> Vec<Key> {
+        std::iter::once(self.me)
+            .chain(self.remotes.keys().copied())
+            .collect()
+    }
+
     pub fn sessions_of(&self, host: &Key) -> Option<&[Entry]> {
         if host == &self.me {
             return Some(&self.sessions);
