@@ -424,6 +424,42 @@ fn two_windows_on_a_layout_show_their_own_tabs_and_one_closed_gives_way_in_the_o
 }
 
 #[gpui_kit::test]
+fn a_layout_opened_again_shows_the_tabs_it_showed_on_this_machine(cx: &mut TestAppContext) {
+    let (a, wa, _one) = ready(cx, "e2e-tabs-kept");
+    press(cx, a, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &wa, 2);
+    press(cx, a, "ctrl-alt-1", "cmd-1");
+    let shown =
+        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
+    let wa2 = wa.clone();
+    assert!(until(cx, move |cx| shown(&wa2, cx) == Some((0, 2))));
+    let (view, _held) = crate::owner::join(Want::Join {
+        name: "e2e-tabs-kept".into(),
+        host: None,
+    })
+    .unwrap();
+    assert_eq!(
+        view.root.as_ref().and_then(tabs_at),
+        Some((1, 2)),
+        "the owner's is the tab put last"
+    );
+    let (_b, wb) = another(
+        cx,
+        Some(Want::Join {
+            name: "e2e-tabs-kept".into(),
+            host: None,
+        }),
+    );
+    panes_come(cx, &wb, 2);
+    assert_eq!(
+        cx.update(|cx| shown(&wb, cx)),
+        Some((0, 2)),
+        "{}",
+        tree(&wb, cx)
+    );
+}
+
+#[gpui_kit::test]
 fn a_focused_pane_closed_by_another_window_gives_focus_to_what_is_left_of_its_group(
     cx: &mut TestAppContext,
 ) {

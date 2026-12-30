@@ -12,6 +12,7 @@ mod look;
 mod menus;
 mod owner;
 mod side;
+mod tabs;
 mod terminal;
 mod view;
 
@@ -242,6 +243,8 @@ struct Open {
     shown: HashMap<NodeId, (NodeId, usize)>,
     /// what this window's edits put in or moved, shown once a view has it there
     puts: Vec<Made>,
+    /// `shown` as this machine keeps it for the layout
+    kept: tabs::Shown,
     /// the groups holding the focused pane in the last view and their panes, nearest last, to focus one near it once
     /// it is gone
     trail: Vec<(NodeId, Vec<NodeId>)>,
@@ -262,6 +265,7 @@ impl Open {
             following: Vec::new(),
             shown: HashMap::new(),
             puts: Vec::new(),
+            kept: HashMap::new(),
             trail: Vec::new(),
         }
     }
@@ -363,6 +367,16 @@ impl Open {
         });
         for id in found {
             self.reveal(id);
+        }
+    }
+
+    /// `shown` kept on this machine, when it changed
+    fn keep_tabs(&mut self) {
+        if let Some(v) = &self.view
+            && self.shown != self.kept
+        {
+            tabs::keep(&v.lid, &self.shown);
+            self.kept = self.shown.clone();
         }
     }
 
@@ -1062,6 +1076,10 @@ impl Workspace {
                 None => {}
             }
         }
+        if o.view.is_none() {
+            o.shown = tabs::kept(&view.lid);
+            o.kept = o.shown.clone();
+        }
         o.take(view);
         o.dragged.clear();
         let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
@@ -1103,6 +1121,7 @@ impl Workspace {
     ) {
         let shown = self.cur().is_some_and(|o| o.id == id);
         let Some(o) = self.by(id) else { return };
+        o.keep_tabs();
         let ids: HashSet<NodeId> = o.root().map_or_else(HashSet::new, |r| {
             r.leaves().into_iter().map(|(id, _)| id).collect()
         });
