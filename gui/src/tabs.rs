@@ -14,7 +14,8 @@ use crate::log::log;
 /// a group's id, and the tab it showed with its place among the group's tabs
 pub type Shown = HashMap<NodeId, (NodeId, usize)>;
 
-/// what the listing says: the hosts it lists, and the layouts they have, as of when it was asked for
+/// what the listing says: the hosts in reach, listing their layouts or having none, and the layouts they have, as of
+/// when it was asked for
 #[derive(Default)]
 pub struct Listed {
     pub asked: u64,
@@ -66,7 +67,7 @@ pub fn keep(lid: &Lid, host: Key, shown: &Shown, listed: &Listed) {
         shown: shown.clone(),
     };
     all.insert(*lid, k);
-    if let Err(e) = write(&p, tidy(all, listed, &hosts())) {
+    if let Err(e) = write(&p, tidy(all, listed, hosts().as_ref())) {
         log(&format!("which tabs are shown is not kept: {e}"));
     }
 }
@@ -76,7 +77,7 @@ pub fn forget(lid: &Lid, listed: &Listed) {
     let p = path();
     let mut all = read(&p);
     let had = all.remove(lid).is_some();
-    if had && let Err(e) = write(&p, tidy(all, listed, &hosts())) {
+    if had && let Err(e) = write(&p, tidy(all, listed, hosts().as_ref())) {
         log(&format!("a closed layout's tabs are not let go: {e}"));
     }
 }
@@ -87,19 +88,27 @@ pub fn now() -> u64 {
     since.map_or(0, |d| d.as_millis() as u64)
 }
 
-/// this machine and its hosts, from its hosts file
-fn hosts() -> HashSet<Key> {
-    let hosts = delish::keys::hosts().into_iter().map(|h| h.key);
-    hosts.chain(delish::keys::public().ok()).collect()
+/// how long a layout kept may be missing from a listing before it is taken as closed: a layout new on another host
+/// reaches the listing with that host's next announcement
+const LISTED_WITHIN: u64 = 120_000;
+
+/// this machine and its hosts, from its hosts file, if it can be read
+fn hosts() -> Option<HashSet<Key>> {
+    let hosts = delish::keys::read_hosts().ok()?.into_iter().map(|h| h.key);
+    Some(hosts.chain(delish::keys::public().ok()).collect())
 }
 
 /// every layout let go whose host is listed without it (closed, or gone with its host's restart) by a listing asked
-/// for after it was kept, or whose host is neither listed nor one of `hosts` (taken from them). A host of `hosts` not
-/// listed is out of reach: its layouts stay
-fn tidy(mut all: HashMap<Lid, Kept>, listed: &Listed, hosts: &HashSet<Key>) -> HashMap<Lid, Kept> {
+/// for well after it was kept, or whose host is neither listed nor one of `hosts` (taken from them). A host of `hosts`
+/// not listed is out of reach, and with no `hosts` to go by every host not listed is: their layouts stay
+fn tidy(
+    mut all: HashMap<Lid, Kept>,
+    listed: &Listed,
+    hosts: Option<&HashSet<Key>>,
+) -> HashMap<Lid, Kept> {
     all.retain(|lid, k| match listed.hosts.contains(&k.host) {
-        true => listed.layouts.contains(lid) || k.at >= listed.asked,
-        false => hosts.contains(&k.host),
+        true => listed.layouts.contains(lid) || k.at + LISTED_WITHIN >= listed.asked,
+        false => hosts.is_none_or(|h| h.contains(&k.host)),
     });
     all
 }
@@ -180,31 +189,47 @@ mod tests {
     #[test]
     fn a_layout_is_let_go_once_its_host_lists_it_no_more_or_is_no_host_and_kept_while_its_host_is_out_of_reach()
      {
+        let asked = 1_000_000;
         let kept = |host: u8| Kept {
-            at: 10,
+            at: asked - LISTED_WITHIN - 1,
             host: [host; 32],
             shown: Shown::new(),
         };
-        let all: HashMap<Lid, Kept> = [
-            ([1; 16], kept(1)),
-            ([2; 16], kept(1)),
-            ([3; 16], kept(2)),
-            ([4; 16], kept(3)),
-            ([5; 16], Kept { at: 20, ..kept(1) }),
-        ]
-        .into();
+        let all = || -> HashMap<Lid, Kept> {
+            [
+                ([1; 16], kept(1)),
+                ([2; 16], kept(1)),
+                ([3; 16], kept(2)),
+                ([4; 16], kept(3)),
+                (
+                    [5; 16],
+                    Kept {
+                        at: asked - LISTED_WITHIN,
+                        ..kept(1)
+                    },
+                ),
+            ]
+            .into()
+        };
         let listed = Listed {
-            asked: 15,
+            asked,
             hosts: [[1; 32]].into(),
             layouts: [[1; 16]].into(),
         };
-        let hosts = [[1; 32], [2; 32]].into();
-        let mut left: Vec<_> = tidy(all, &listed, &hosts).into_keys().collect();
-        left.sort();
+        let left = |hosts: Option<&HashSet<Key>>| {
+            let mut left: Vec<_> = tidy(all(), &listed, hosts).into_keys().collect();
+            left.sort();
+            left
+        };
         assert_eq!(
-            left,
+            left(Some(&[[1; 32], [2; 32]].into())),
             [[1; 16], [3; 16], [5; 16]],
-            "2 closed on a host listed, 4 on a host taken from the hosts, 5 kept since the listing"
+            "2 closed on a host listed, 4 on a host taken from the hosts, 5 too new to be listed yet"
+        );
+        assert_eq!(
+            left(None),
+            [[1; 16], [3; 16], [4; 16], [5; 16]],
+            "with no hosts file to go by, a host not listed may only be out of reach"
         );
     }
 }

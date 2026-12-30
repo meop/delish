@@ -747,12 +747,16 @@ impl Workspace {
             asked,
         }) = got
         {
+            let file = delish::keys::hosts().into_iter().map(|h| (h.key, h.name));
             self.known = tabs::Listed {
                 asked,
                 hosts: names
                     .iter()
+                    .cloned()
+                    .chain(file)
                     .filter(|(_, n)| !unreachable.iter().any(|(u, _)| u == n))
-                    .map(|(k, _)| *k)
+                    .map(|(k, _)| k)
+                    .chain(delish::keys::public().ok())
                     .collect(),
                 layouts: layouts.iter().map(|l| l.lid).collect(),
             };

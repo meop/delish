@@ -47,7 +47,7 @@ pub struct Joined {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Known {
     There,
-    /// not in this host's own hub: ended, for certain
+    /// not in this host's own hub: ended, if it was there before, else once it has stayed away a while
     Gone,
     /// not in its host's announcement numbered so: ended, if the host has listed it before
     Unlisted(u64),
@@ -299,8 +299,15 @@ impl Layouts {
                         h.seen.insert(l.sid);
                         h.unlisted.remove(&l.sid);
                     }
-                    Known::Gone => ended.push(l.sid),
-                    Known::Unlisted(_) if h.seen.contains(&l.sid) => ended.push(l.sid),
+                    Known::Gone | Known::Unlisted(_) if h.seen.contains(&l.sid) => {
+                        ended.push(l.sid)
+                    }
+                    Known::Gone => {
+                        let (_, since) = *h.unlisted.entry(l.sid).or_insert((0, now));
+                        if now.duration_since(since) >= UNLISTED_FOR {
+                            ended.push(l.sid);
+                        }
+                    }
                     Known::Unlisted(seq) => {
                         let (first, since) = *h.unlisted.entry(l.sid).or_insert((seq, now));
                         if seq >= first + UNLISTED_OVER && now.duration_since(since) >= UNLISTED_FOR
@@ -536,8 +543,29 @@ mod tests {
             } else {
                 Known::There
             }),
+            0,
+            "a session this host's hub never had may be on its way"
+        );
+        let later = now + UNLISTED_FOR;
+        assert_eq!(
+            ls.prune(later, |sid, _| if sid[0] == 3 {
+                Known::Gone
+            } else {
+                Known::There
+            }),
             1,
-            "this host's own hub is sure, listed or not"
+            "nor once it has stayed away a while"
+        );
+        let _ = ls.edit(&lid, app.app, split(None, 4));
+        assert_eq!(ls.prune(later, |_, _| Known::There), 0);
+        assert_eq!(
+            ls.prune(later, |sid, _| if sid[0] == 4 {
+                Known::Gone
+            } else {
+                Known::There
+            }),
+            1,
+            "a session gone from this host's hub after it was there ended"
         );
     }
 

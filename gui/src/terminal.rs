@@ -218,10 +218,7 @@ impl TerminalView {
     /// its smallest client, every other client's too
     fn resize(&mut self, size: Size) {
         let fits = size.rows >= MIN.rows && size.cols >= MIN.cols;
-        if !fits {
-            return;
-        }
-        if size != self.size || self.showing {
+        if fits && (size != self.size || self.showing) {
             self.size = size;
             self.term.resize(dims(size));
             self.link.resize(size);

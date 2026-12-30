@@ -112,13 +112,17 @@ impl Host {
 
 /// a file of whitespace separated fields, one entry a line; `#` starts a comment
 fn lines(name: &str) -> Vec<Vec<String>> {
-    std::fs::read_to_string(path(name))
-        .unwrap_or_default()
+    read_lines(name).unwrap_or_default()
+}
+
+/// as `lines`, but a file that cannot be read, missing or not, is an error and not empty
+fn read_lines(name: &str) -> io::Result<Vec<Vec<String>>> {
+    Ok(std::fs::read_to_string(path(name))?
         .lines()
         .map(|l| l.split('#').next().unwrap_or(""))
         .map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>())
         .filter(|f| !f.is_empty())
-        .collect()
+        .collect())
 }
 
 fn write_lines(name: &str, rows: impl Iterator<Item = String>) -> io::Result<()> {
@@ -132,6 +136,14 @@ fn write_lines(name: &str, rows: impl Iterator<Item = String>) -> io::Result<()>
 /// `<name> <key> [address[:port]]`
 pub fn hosts() -> Vec<Host> {
     lines("hosts").iter().filter_map(|f| host_line(f)).collect()
+}
+
+/// the hosts file's hosts, or why it cannot be read
+pub fn read_hosts() -> io::Result<Vec<Host>> {
+    Ok(read_lines("hosts")?
+        .iter()
+        .filter_map(|f| host_line(f))
+        .collect())
 }
 
 fn host_line(fields: &[String]) -> Option<Host> {
