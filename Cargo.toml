@@ -1,9 +1,12 @@
 [workspace]
 members = ["gui"]
 
+[workspace.package]
+version = "0.25.0"
+
 [package]
 name = "delish"
-version = "0.25.0"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 

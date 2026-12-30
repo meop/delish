@@ -564,7 +564,9 @@ and tokio are in it; `delish` talks only to its own `delishd` over the socket an
 
 `gui/` is delish-gui, a window of layouts, each in a tab of its own across the top: its panes, splits and tabs, each
 pane a session, kept by a host's `delishd` so another window, on any machine, can open the same layout. It is a client
-like `delish`, to this machine's `delishd`. Not released yet; build and run it with
+like `delish`, to this machine's `delishd`. It comes in each release's archive beside `delish` and `delishd` (on Linux
+it needs glibc 2.39 or later, as Debian 13 and Rocky Linux 10 have, and the desktop's X and keyboard libraries), or run
+it from a checkout with
 
 ```sh
 cargo run -p delish-gui --release -- [--layout name[@host]] [--foreground] [name][@host]... [-- command...]
@@ -614,8 +616,9 @@ of the screen. Double-click the side panel's edge to give it its first width aga
 shows is kept in `~/.delish/gui-tabs.toml` when a window leaves the layout, closes or quits, so a layout opened again
 here shows what the last window to leave it showed. A layout's entry goes once the layout is closed, once its host is
 listed without it, or once its host is no longer in the hosts file. On Linux the window writes its icon and a desktop
-entry (`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves them be), so a
-Wayland desktop shows it with its icon. On macOS it gives the Dock its icon once it starts.
+entry (`delish-gui`, run by the path it was started by, so a shim's that outlives each version) under `~/.local/share`
+when they differ (a build run from its `target` folder leaves them be), so a Wayland desktop shows it with its icon. On
+macOS it gives the Dock its icon once it starts.
 
 The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
 the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and

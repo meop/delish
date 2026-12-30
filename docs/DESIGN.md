@@ -303,8 +303,11 @@ dropped so nothing a client names can forge a line.
   Tauri with xterm.js (WebKitGTK slow on Linux) and libghostty-vt (young bindings) were the alternatives. Crates to
   publish once the seams show: the wire messages, the client's session logic, the gpui terminal view (MIT; Zed's is
   GPL).
-- **Not released** (decided 2026-12-18): CI and the release archives are `delish` and `delishd`'s alone. While it is
-  being built and tested, `delish-gui` is built natively on each host from the branch and installed there.
+- **Released with delish** (decided 2026-12-30, after it was built natively on each host while it was tested): in each
+  archive beside `delish` and `delishd`, at the workspace's one version. Each target's job builds it on its own runner;
+  on Linux it links glibc and the desktop's X and keyboard libraries, so it is built for the gnu target where the CLI is
+  static musl, on Ubuntu 24.04 for a glibc baseline of 2.39 (Debian 13, Rocky Linux 10), and the job checks it links
+  nothing else.
 
 ## Limits
 

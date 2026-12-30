@@ -74,7 +74,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Format check
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Markdown format check
         uses: dprint/check@v2.7
       - name: Lint
@@ -89,20 +89,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # the GUI links glibc and the desktop's libraries, so it is built where the CLI is static musl; Ubuntu 24.04
+          # keeps its glibc baseline at 2.39 for Debian 13 and Rocky Linux 10
           - os: macos-latest
             target: aarch64-apple-darwin
+            gui: aarch64-apple-darwin
             artifact: darwin-aarch64
-          - os: ubuntu-26.04-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            gui: aarch64-unknown-linux-gnu
             artifact: linux-aarch64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+            gui: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            gui: aarch64-pc-windows-msvc
             artifact: windows-aarch64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            gui: x86_64-pc-windows-msvc
             artifact: windows-x86_64
     runs-on: ${{ matrix.os }}
     env:
@@ -113,20 +120,37 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},${{ matrix.gui }}
           components: clippy
-      - name: Install musl tools
+      - name: Install musl tools and the GUI's libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
       - name: Lint
         run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo test --locked --target ${{ matrix.target }}
+      - name: Lint the GUI
+        run: cargo clippy --locked -p delish-gui --all-targets --target ${{ matrix.gui }} -- -D warnings
+      - name: Test the GUI
+        run: cargo test --locked -p delish-gui --target ${{ matrix.gui }}
       - name: Build
         if: env.RELEASE == 'true'
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          cargo build --locked --release -p delish-gui --target ${{ matrix.gui }}
+      - name: Check the GUI's linked libraries
+        if: env.RELEASE == 'true' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          BIN=target/${{ matrix.gui }}/release/delish-gui
+          ldd "$BIN"
+          # glibc, libgcc and the desktop's X and keyboard libraries come from the host; Wayland and Vulkan are opened when run
+          if ldd "$BIN" | grep -vE 'linux-vdso|ld-linux|libc\.so|libm\.so|libgcc_s|libxcb|libxkbcommon|libXau|libXdmcp'; then
+            echo "unexpected shared library dependency" >&2
+            exit 1
+          fi
       - name: Package (Unix)
         if: env.RELEASE == 'true' && runner.os != 'Windows'
         shell: bash
@@ -136,6 +160,7 @@ jobs:
           mkdir -p dist/$ARTIFACT
           cp target/${{ matrix.target }}/release/delish dist/$ARTIFACT/
           cp target/${{ matrix.target }}/release/delishd dist/$ARTIFACT/
+          cp target/${{ matrix.gui }}/release/delish-gui dist/$ARTIFACT/
           cp LICENSE dist/$ARTIFACT/
           tar -czf dist/$ARTIFACT.tar.gz -C dist $ARTIFACT
       - name: Package (Windows)
@@ -147,6 +172,7 @@ jobs:
           New-Item -ItemType Directory -Path "dist/$ARTIFACT" -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/delish.exe" "dist/$ARTIFACT/"
           Copy-Item "target/${{ matrix.target }}/release/delishd.exe" "dist/$ARTIFACT/"
+          Copy-Item "target/${{ matrix.gui }}/release/delish-gui.exe" "dist/$ARTIFACT/"
           Copy-Item "LICENSE" "dist/$ARTIFACT/"
           Compress-Archive -Path "dist/$ARTIFACT" -DestinationPath "dist/$ARTIFACT.zip"
       - name: Upload artifact

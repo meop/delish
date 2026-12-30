@@ -48,6 +48,36 @@ fn quoted(path: &str) -> String {
 }
 
 /// whether a program is a build in a cargo target folder, which never becomes the desktop's
+/// the program as it was started, by name or path: a shim's path, which outlives the versioned program it runs, else
+/// this program's
+fn started(exe: &std::path::Path) -> std::path::PathBuf {
+    let path = std::env::var_os("PATH");
+    launcher(std::env::args_os().next().as_deref(), path.as_deref(), exe)
+}
+
+fn launcher(
+    arg0: Option<&std::ffi::OsStr>,
+    path: Option<&std::ffi::OsStr>,
+    exe: &std::path::Path,
+) -> std::path::PathBuf {
+    let Some(arg0) = arg0.map(std::path::Path::new) else {
+        return exe.to_path_buf();
+    };
+    let found = if arg0.is_absolute() {
+        Some(arg0.to_path_buf())
+    } else if arg0.components().count() == 1 {
+        path.into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|d| d.join(arg0))
+            .find(|p| p.is_file())
+    } else {
+        None
+    };
+    found
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
 fn built_in_place(exe: &std::path::Path) -> bool {
     exe.components().any(|c| c.as_os_str() == "target")
 }
@@ -91,7 +121,7 @@ pub fn install() {
         ),
         (
             share.join(format!("applications/{APP_ID}.desktop")),
-            entry(&exe.to_string_lossy()).into_bytes(),
+            entry(&started(&exe).to_string_lossy()).into_bytes(),
         ),
     ];
     for (path, bytes) in files {
@@ -110,7 +140,7 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_ID, PNG, built_in_place, entry, quoted};
+    use super::{APP_ID, PNG, built_in_place, entry, launcher, quoted};
 
     #[test]
     fn the_desktop_entry_runs_this_program_and_names_the_windows_app_id() {
@@ -119,6 +149,28 @@ mod tests {
         assert!(!e.contains("TerminalEmulator"), "it takes no -e");
         assert!(e.contains(&format!("\nIcon={APP_ID}\n")));
         assert!(e.contains(&format!("\nStartupWMClass={APP_ID}\n")));
+    }
+
+    #[test]
+    fn the_entry_runs_the_program_as_it_was_started_a_shim_by_name_or_path_else_this_one() {
+        let dir = std::env::temp_dir().join(format!("delish-launcher-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("delish-gui");
+        std::fs::write(&shim, "").unwrap();
+        let exe = dir.join("0.26.0/delish-gui");
+        let path = std::env::join_paths([dir.join("none"), bin.clone()]).unwrap();
+        let by = |arg0: &str| launcher(Some(arg0.as_ref()), Some(&path), &exe);
+        assert_eq!(by("delish-gui"), shim, "by name, found on PATH");
+        assert_eq!(by(shim.to_str().unwrap()), shim, "by its path");
+        assert_eq!(
+            by("./delish-gui"),
+            exe,
+            "a relative path names no place to come back to"
+        );
+        assert_eq!(by("/nowhere/delish-gui"), exe);
+        assert_eq!(launcher(None, Some(&path), &exe), exe);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

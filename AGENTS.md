@@ -19,7 +19,8 @@ cargo clippy -p delish-gui --all-targets -- -D warnings
 
 The repo is a workspace: the root package is delish (`delish`, `delishd` and the library), and `gui/` is delish-gui, the
 GUI, a client like the CLI with a window of its own. A command at the root without `-p` or `--workspace` builds delish
-alone, so its CI and releases leave the GUI out. The GUI is not released yet.
+alone, so CI lints, tests and builds the GUI by `-p delish-gui`, for the gnu target on Linux. Both take the one version
+in `[workspace.package]`.
 
 Each OS is checked on its own CI runner, where its clippy and its tests run. Locally, clippy and the tests cover this
 machine's target only: `ring` compiles C, which a Windows target cannot do from Linux without Microsoft's SDK, so the
@@ -49,8 +50,9 @@ requirement.
 
 Releases follow the `git` skill: the version bump goes in the commit with the change, CI tags and publishes a version
 that has no tag yet, a stable version from `main` and a pre-release version only from its `rc-<version>` branch. Here
-the version is `version` in `Cargo.toml`, and a release is signed archives of `delish` and `delishd` for macOS arm64,
-Linux x86_64 and arm64 (musl), and Windows x86_64 and arm64, each built and tested on a runner of its own.
+the version is `[workspace.package]`'s `version` in `Cargo.toml`, and a release is signed archives of `delish`,
+`delishd` and `delish-gui` for macOS arm64, Linux x86_64 and arm64 (musl, the GUI glibc), and Windows x86_64 and arm64,
+each built and tested on a runner of its own.
 
 ## Where things are
 

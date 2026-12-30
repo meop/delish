@@ -1320,14 +1320,7 @@ fn main() {
     let asked = match asked(std::env::args().skip(1).collect()) {
         Ok(Start::Open(a)) => a,
         Ok(Start::Help) => say(USAGE, 0),
-        Ok(Start::Version) => say(
-            &format!(
-                "delish-gui {} (delish {})",
-                env!("CARGO_PKG_VERSION"),
-                delish::msg::VERSION
-            ),
-            0,
-        ),
+        Ok(Start::Version) => say(&format!("delish-gui {}", env!("CARGO_PKG_VERSION")), 0),
         Err(why) => say(&format!("delish-gui: {why}\n{USAGE}"), 2),
     };
     #[cfg(unix)]
