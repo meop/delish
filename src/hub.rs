@@ -407,7 +407,7 @@ impl Shared {
         self.pipes
     }
 
-    /// the session's pty size: the smallest of its clients'
+    /// the session's pty size: the smallest of its clients shown
     pub fn size(&self) -> Size {
         self.state.lock().unwrap().size
     }
@@ -802,10 +802,12 @@ impl Shared {
         }
     }
 
-    /// after the set of clients changed: the size, and whether a session on pipes is idle
+    /// after the set of clients changed: the size, and whether a session on pipes is idle. A hidden client's pane is
+    /// not drawn, so it sizes the session only while every client's is hidden
     fn changed(&self, s: &mut State) {
         let size = {
-            let mut live = s.clients.iter().filter(|c| c.gone.is_none());
+            let shown = s.clients.iter().any(|c| c.gone.is_none() && !c.hidden);
+            let mut live = s.clients.iter().filter(|c| c.gone.is_none() && (!shown || !c.hidden));
             live.next().map(|first| {
                 live.fold(first.size, |a, c| Size {
                     rows: a.rows.min(c.size.rows),
@@ -888,7 +890,11 @@ impl Shared {
             if c.hidden && !hidden {
                 c.redraw = true;
             }
+            let was = c.hidden;
             (c.hidden, c.stirred) = (hidden, false);
+            if was != hidden {
+                self.changed(&mut s);
+            }
             self.cv.notify_all();
         }
     }
@@ -1991,6 +1997,24 @@ mod tests {
         assert!(h.by_name("a").is_some());
         assert!(!s.session.get().unwrap().has_ended());
         s.close("test");
+    }
+
+    #[test]
+    fn a_hidden_client_sizes_the_session_only_while_every_client_is_hidden() {
+        let h = hub();
+        let s = h.open("a".into(), pipes_or_sleep(false)).unwrap();
+        let big = Size { rows: 40, cols: 120 };
+        let a = s.attach(big, None, false).unwrap();
+        let b = s.attach(TEN, None, false).unwrap();
+        assert_eq!(s.size(), TEN);
+        b.hide(true);
+        assert_eq!(s.size(), big, "a pane not drawn leaves the session to the one shown");
+        a.hide(true);
+        assert_eq!(s.size(), TEN, "every one hidden: all of them");
+        a.hide(false);
+        assert_eq!(s.size(), big);
+        b.hide(false);
+        assert_eq!(s.size(), TEN);
     }
 
     #[test]

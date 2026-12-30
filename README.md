@@ -373,8 +373,9 @@ terminal shows them, the same in every terminal at every size.
   all of it, then the rows that changed. Nothing leans on a terminal wrapping or scrolling at the session's width, so
   text is cell for cell the same in every terminal. The command's `TERM` is `xterm-256color` and `COLORTERM` is
   `truecolor`, whatever the client's terminal is: it describes delish's screen, as tmux's does.
-- Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's. A larger terminal
-  shows the session in its top left corner. `join -s` detaches the others first, so the size is this one's.
+- Its size is the smallest of its attached clients' terminals, in rows and in columns, as zellij's; a GUI pane in a tab
+  not shown counts only while every client's is hidden. A larger terminal shows the session in its top left corner.
+  `join -s` detaches the others first, so the size is this one's.
 - While attached, the client's terminal is on its alternate screen: what it showed before comes back when the client
   detaches or exits, and the session's output is not in the terminal's own scrollback, which delish's takes the place
   of.

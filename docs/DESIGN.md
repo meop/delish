@@ -91,7 +91,9 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
   client has.
 - **Selection, scrollback and copy are the hub's.** A client forwards SGR mouse reports; the hub selects, scrolls and
   copies with OSC 52, which the client puts on its clipboard. Every client gets them without code of its own.
-- **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it.
+- **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it. A hidden client (a GUI pane in
+  a tab not shown) is left out while any client is shown: it draws nothing, and its last size, kept from another layout
+  of its window, would shrink the session for the windows showing it.
 - **Prompt marks** come from delish's own hooks in the shells it starts (zsh through `ZDOTDIR`, pwsh after the profile;
   nushell marks itself), never from the user's dotfiles, so a terminal's own shell integration is never doubled.
 - **Each session in a cgroup of its own** on Linux: started through `systemd-run --user --scope` under `delish.slice`
