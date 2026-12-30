@@ -227,8 +227,13 @@ struct Open {
     dragged: HashMap<NodeId, Vec<u16>>,
     /// sessions to put in tabs beside a pane once a view has it
     following: Vec<Following>,
-    /// the tab each group shows in this window, by the group's id: which tab is shown is each window's own
-    shown: HashMap<NodeId, NodeId>,
+    /// the tab each group shows in this window and where it was, by the group's id: which tab is shown is each window's
+    /// own
+    shown: HashMap<NodeId, (NodeId, usize)>,
+    /// the tab the owner's last view showed in each group, to tell what an edit changed
+    owner_shown: HashMap<NodeId, Option<NodeId>>,
+    /// an edit sent since the last view, whose tabs it shows this window follows
+    sent: bool,
 }
 
 impl Open {
@@ -245,51 +250,112 @@ impl Open {
             dragged: HashMap::new(),
             following: Vec::new(),
             shown: HashMap::new(),
+            owner_shown: HashMap::new(),
+            sent: false,
         }
     }
 
-    /// each group of the view on the tab this window showed; one new to it, or whose tab is gone, on the owner's
-    fn keep_shown(&mut self) {
-        fn go(n: &mut Node, was: &HashMap<NodeId, NodeId>, now: &mut HashMap<NodeId, NodeId>) {
+    /// a view from the owner, each group on the tab this window shows there
+    fn take(&mut self, view: owner::View) {
+        let seen = self.root().map_or_else(HashSet::new, |r| {
+            let hidden = hidden_leaves(r);
+            r.leaves()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !hidden.contains(id))
+                .collect()
+        });
+        self.view = Some(view);
+        self.keep_shown(&seen);
+    }
+
+    /// each group of a new view on the tab this window showed. A group whose tab is gone goes to the one in its place; one
+    /// new to the window to the tab holding a pane it showed (`seen`); either changed by this window's own edit, and
+    /// any other new one, to the owner's tab
+    fn keep_shown(&mut self, seen: &HashSet<NodeId>) {
+        struct Was<'a> {
+            shown: HashMap<NodeId, (NodeId, usize)>,
+            owner: HashMap<NodeId, Option<NodeId>>,
+            seen: &'a HashSet<NodeId>,
+            own: bool,
+        }
+        fn holds(n: &Node, seen: &HashSet<NodeId>) -> bool {
+            n.leaves().iter().any(|(id, _)| seen.contains(id))
+        }
+        fn go(
+            n: &mut Node,
+            was: &Was,
+            shown: &mut HashMap<NodeId, (NodeId, usize)>,
+            owner: &mut HashMap<NodeId, Option<NodeId>>,
+        ) {
             let id = n.id;
             let parts = match &mut n.kind {
                 Kind::Pane(_) => return,
                 Kind::Split { parts, .. } => parts,
                 Kind::Tabs { active, tabs } => {
-                    if let Some(i) = was
-                        .get(&id)
-                        .and_then(|t| tabs.iter().position(|c| c.id == *t))
-                    {
-                        *active = i;
-                    }
+                    let theirs = tabs.get(*active).map(|t| t.id);
+                    let changed = was.owner.get(&id).is_none_or(|t| *t != theirs);
+                    let mine = was.shown.get(&id).map(|&(t, i)| {
+                        tabs.iter()
+                            .position(|c| c.id == t)
+                            .unwrap_or(i.min(tabs.len().saturating_sub(1)))
+                    });
+                    *active = match mine {
+                        _ if was.own && changed => *active,
+                        Some(i) => i,
+                        None => tabs
+                            .iter()
+                            .position(|t| holds(t, was.seen))
+                            .unwrap_or(*active),
+                    };
+                    owner.insert(id, theirs);
                     if let Some(t) = tabs.get(*active) {
-                        now.insert(id, t.id);
+                        shown.insert(id, (t.id, *active));
                     }
                     tabs
                 }
             };
             for c in parts {
-                go(c, was, now);
+                go(c, was, shown, owner);
             }
         }
-        let was = std::mem::take(&mut self.shown);
+        let was = Was {
+            shown: std::mem::take(&mut self.shown),
+            owner: std::mem::take(&mut self.owner_shown),
+            seen,
+            own: std::mem::take(&mut self.sent),
+        };
         if let Some(r) = self.view.as_mut().and_then(|v| v.root.as_mut()) {
-            go(r, &was, &mut self.shown);
+            go(r, &was, &mut self.shown, &mut self.owner_shown);
         }
     }
 
     /// a tab of a group shown in this window
     fn show(&mut self, tabs: NodeId, index: u32) {
-        let tab = self
-            .root()
-            .and_then(|r| r.find(tabs))
-            .and_then(|n| match &n.kind {
-                Kind::Tabs { tabs, .. } => tabs.get(index as usize).map(|t| t.id),
-                _ => None,
-            });
-        if let Some(t) = tab {
-            self.shown.insert(tabs, t);
-            self.keep_shown();
+        fn find(n: &mut Node, id: NodeId) -> Option<&mut Node> {
+            if n.id == id {
+                return Some(n);
+            }
+            match &mut n.kind {
+                Kind::Pane(_) => None,
+                Kind::Split { parts: c, .. } | Kind::Tabs { tabs: c, .. } => {
+                    c.iter_mut().find_map(|c| find(c, id))
+                }
+            }
+        }
+        let group = self
+            .view
+            .as_mut()
+            .and_then(|v| v.root.as_mut())
+            .and_then(|r| find(r, tabs));
+        if let Some(Node {
+            kind: Kind::Tabs { active, tabs: t },
+            ..
+        }) = group
+            && let Some(tab) = t.get(index as usize)
+        {
+            *active = index as usize;
+            self.shown.insert(tabs, (tab.id, *active));
         }
     }
 
@@ -321,10 +387,11 @@ impl Open {
         )
     }
 
-    fn edit(&self, e: Edit) -> Result<(), String> {
+    fn edit(&mut self, e: Edit) -> Result<(), String> {
         match &self.held {
             Some(h) => {
                 h.edit(e);
+                self.sent = true;
                 Ok(())
             }
             None => Err(self.unreached()),
@@ -939,9 +1006,8 @@ impl Workspace {
                 None => {}
             }
         }
-        o.view = Some(view);
+        o.take(view);
         o.dragged.clear();
-        o.keep_shown();
         let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
         for node in o.panes.keys().copied().collect::<Vec<_>>() {
             if sids.get(&node) != Some(&o.panes[&node].read(cx).sid) {
@@ -1067,7 +1133,7 @@ impl Workspace {
 
     /// an edit of the layout shown
     fn edit(&mut self, e: Edit) {
-        match self.cur().map(|o| o.edit(e)) {
+        match self.cur_mut().map(|o| o.edit(e)) {
             Some(Ok(())) => {}
             Some(Err(why)) => self.tell(why),
             None => self.tell("no layout is open".into()),
@@ -1347,7 +1413,7 @@ impl Workspace {
 
     /// every split of an open layout shared evenly
     fn even_layout(&mut self, oid: u64, cx: &mut Context<Self>) {
-        let Some(o) = self.open.iter().find(|o| o.id == oid) else {
+        let Some(o) = self.open.iter_mut().find(|o| o.id == oid) else {
             return;
         };
         let edits = o.root().map(arrange::even).unwrap_or_default();
@@ -2510,6 +2576,54 @@ mod tests {
         assert_eq!(dragged(&shares, 1, 2.), [250, 700, 50]);
         let d = dragged(&shares, 1, 0.6);
         assert_eq!(d.iter().sum::<u16>(), WHOLE);
+    }
+
+    #[test]
+    fn a_windows_tabs_are_its_own_and_follow_only_its_own_edits() {
+        let pane = |id: NodeId| Node {
+            name: String::new(),
+            id,
+            kind: Kind::Pane(leaf(id as u8)),
+        };
+        let tabs = |active: usize, tabs: Vec<Node>| Node {
+            name: String::new(),
+            id: 9,
+            kind: Kind::Tabs { active, tabs },
+        };
+        let view = |root: Node| crate::owner::View {
+            lid: [0; 16],
+            name: "l".into(),
+            host: "h".into(),
+            root: Some(root),
+        };
+        let shown = |o: &crate::Open| match &o.root().unwrap().kind {
+            Kind::Tabs { active, .. } => Some(*active),
+            _ => None,
+        };
+        let mut o = crate::Open::new(1);
+        o.take(view(pane(1)));
+        o.take(view(tabs(1, vec![pane(1), pane(2)])));
+        assert_eq!(
+            shown(&o),
+            Some(0),
+            "a group made around a pane shown shows it"
+        );
+        o.show(9, 1);
+        o.take(view(tabs(2, vec![pane(1), pane(2), pane(3)])));
+        assert_eq!(shown(&o), Some(1), "another's new tab leaves it be");
+        o.take(view(tabs(2, vec![pane(1), pane(3)])));
+        assert_eq!(shown(&o), Some(1), "its tab gone, the one in its place");
+        o.sent = true;
+        o.take(view(tabs(2, vec![pane(1), pane(3), pane(4)])));
+        assert_eq!(shown(&o), Some(2), "its own edit's new tab shown");
+        o.show(9, 0);
+        o.sent = true;
+        o.take(view(tabs(2, vec![pane(1), pane(3), pane(4)])));
+        assert_eq!(
+            shown(&o),
+            Some(0),
+            "an edit of its own that shows nothing new leaves it be"
+        );
     }
 
     fn leaf(n: u8) -> Leaf {

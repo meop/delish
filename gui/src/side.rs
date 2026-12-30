@@ -623,6 +623,7 @@ impl Workspace {
     pub fn show_pane(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(o) = self.cur_mut() {
             o.reveal(id);
+            o.focused = Some(id);
             let oid = o.id;
             self.settle(oid, Vec::new(), window, cx);
         }
