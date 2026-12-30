@@ -44,10 +44,10 @@ delish <host> [command...]               # `join @host -- [command...]`, as ssh 
 delish list [sessions|layouts] [@host...] [--json]
                                          # every session (name, host, command, cwd, age, clients, layouts)
                                          #   and every layout (host, apps joined, tab groups, panes, sessions)
-delish leave name...                     # leave it running
-delish rename name[@host] new-name       # a new name, refused when a session on any host has it
+delish leave name[@host]...              # leave it running
+delish rename name[@host] new-name       # a new name, unique on its host
 delish rename --layout name[@host] new   # a layout's, unique on its host
-delish close name...                     # end it: the command gets a hangup, every client exits
+delish close name[@host]...              # end it: the command gets a hangup, every client exits
 delish close --detached [@host...]       # end every session with no client attached
 delish close --all [@host...]            # end every session
 delish close --layout name[@host]...     # a layout gone, its sessions kept
@@ -76,11 +76,11 @@ A host of `.` is this machine.
   comes after `--`.
 - `join gumbo` finds gumbo wherever it is, and opens it on this machine when no host has it; `join gumbo@stone` looks on
   stone, and opens it there. While a listed host cannot be reached, it may have gumbo: `join gumbo` then refuses to open
-  one here (`no host reached has gumbo, and glass cannot be reached: join gumbo@. opens it here`). Two sessions with one
-  name (see Names) make `join` stop and list them as `gumbo@stone, gumbo@glass`, to be told apart by host. A command
+  one here (`no host reached has gumbo, and glass cannot be reached: join gumbo@. opens it here`). Two hosts with a
+  gumbo (see Names) make `join`, `leave`, `rename` and `close` stop and say which, to be told apart by host. A command
   after `--` always opens a new session: `join build@stone -- make` refuses a name already in use (`build is open on
   stone`) rather than joining a session that would not run it.
-- A session opened without a name gets a dish's name that is free across the graph: `ramen`, `gumbo`, `taco`.
+- A session opened without a name gets a dish's name that no host has: `ramen`, `gumbo`, `taco`.
 - A command is the words after `--` (or after the host, in `delish <host> [command...]`), joined with spaces as ssh
   joins them, and run by the login shell: `delish stone ls -l | wc -l` runs `ls -l` there. With none, the session is an
   interactive login shell. The command travels in the messages, not as a command line for anyone's shell, so nothing in
@@ -147,7 +147,7 @@ alternate keys for one that did not ask for them. The end of a terminal's input 
 | another client made it leave (`leave`, `-s`)     | `left ramen: metal had every client leave`            | 0             |
 | the session was closed (the pane's `c`, `close`) | `ramen was closed by metal`                           | 129           |
 | the host's `delishd` was stopped                 | `ramen was closed by delishd on stone, which stopped` | 129           |
-| renamed after a split healed                     | `this session is now gumbo-2` (and carries on)        | —             |
+| renamed (`rename`, the pane's `r`)               | `this session is now okra` (and carries on)           | —             |
 | no such session, refused key, cannot start       | `delish: ` and why                                    | 255           |
 | a wrong command line                             | `delish: ` and why, then the usage                    | 2             |
 
@@ -347,19 +347,14 @@ one). Whoever is attached, the command runs on in the desktop session with its e
 
 ### Names
 
-A session's name is unique across the graph.
+A session's name is unique on its host, as a layout's is: `gumbo@stone` and `gumbo@glass` are two sessions.
 
-1. Opening a name checks the directory: `join gumbo` joins the gumbo already there, and `join gumbo@glass` refuses one
-   that is on another host (`gumbo is open on stone`), as `rename` refuses a name in use.
-2. Otherwise it announces a claim, and waits 300 ms for an objection from a host that already has the name or claimed it
-   first (`gumbo was taken on another host at the same moment`). A name delish chose itself is dropped for another dish,
-   up to four times; a name you gave fails.
-3. With none, the session starts under the name.
-
-Two hosts can still end up with one name: one opened while the graph was split, both sides unaware. When the halves hear
-each other, every host settles it the same way: the session started first keeps the name, the lower host key when they
-started in the same second, and the other is renamed with the next free `-2`, `-3`, its clients told. `join gumbo`
-always means one session.
+- A name in use on a host is refused there: `join build@stone -- make` and `rename okra@stone build` say `build is open
+  on stone`.
+- A bare `gumbo` is the one gumbo on any host. With two, `join`, `leave`, `rename` and `close` stop and say which
+  (`gumbo is a session on glass, stone: say which, as gumbo@<host>`).
+- A name delish chooses is a dish no host has, as the hosts last listed theirs. Two hosts opening at the same moment can
+  choose the same one, and are told apart by host.
 
 A name is free the moment its session is gone: closed, or its command exited with no client to hear it.
 

@@ -63,7 +63,7 @@ bytes, and `Hello` comes back after.
 `delishd`s on different protocols never connect. A protocol change means every host upgrades together, so changes are
 batched: protocol 11 brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits
 `Move` and `Reshape`; 13 the layout events an announcement carries; 14 `Show` gone, which tab is shown being each
-window's own.
+window's own; 15 the system's mode (below) and names per host, the claims gone from announcements.
 
 ## The graph
 
@@ -76,9 +76,11 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
 - **Announcements are signed** by their origin, so a hop cannot forge another host's sessions or neighbors.
 - **Routing** sends datagrams through at most 8 hops, cut into pieces where a hop's datagrams are smaller and put back
   together only at the far end.
-- **Names are graph-wide claims.** A session's name is claimed across the graph; when a split graph heals, the older
-  session keeps the name and the other is renamed. Unnamed sessions get a dish name free across the graph. This is to
-  change: see [Where it is going](#where-it-is-going).
+- **Names are a host's own.** A session's name is unique on its host, as a layout's, which its hub enforces under one
+  lock; a bare name on two hosts is refused with both, to be said by host. A split graph has nothing to settle when it
+  heals. An unnamed session gets a dish no host listed, so two opening at once may share one. Names were graph-wide
+  claims to protocol 14, each open waiting 300 ms for objections and the later of two renamed `-2` when a split healed:
+  a session renamed under its user, to save a host qualifier that tells them apart anyway.
 
 ## Sessions
 
@@ -192,12 +194,11 @@ dropped so nothing a client names can forge a line.
   show. A tab holding a group is named for its pane in focus, else the one it shows first; the tree's `Rename` of a node
   stays in the protocol, unused. Rows are the tree's order, depth first: a 2x2 grid reads top left, bottom left, top
   right, bottom right when split across first, as a drop on a row puts a node there in the tree. Sessions and panes are
-  `name@host` there as on the tabs: a session's name is unique across hosts, but the host is what tells a reader where
-  it runs. A row's right click is the same menu as on the layout; on a layout not shown it shows that layout first, as
-  the menus act on the layout shown. Renames are `delishd`'s `Rename` and `LayoutRename`, a layout's close its
-  `LayoutClose`. A session is closed through a stream to it by sid, its pane's or one joined for the close at the
-  largest size (the session is as small as its smallest client), never by `Close`'s name, which finds this machine's
-  session of that name first.
+  `name@host` there as on the tabs: a session's name is unique on its host only. A row's right click is the same menu as
+  on the layout; on a layout not shown it shows that layout first, as the menus act on the layout shown. Renames are
+  `delishd`'s `Rename` and `LayoutRename`, a layout's close its `LayoutClose`. A session is closed through a stream to
+  it by sid, its pane's or one joined for the close at the largest size (the session is as small as its smallest
+  client), never by `Close`'s name, which another host's session may share.
 - **Words are delish's:** a pane, tab, group or layout is left (`Leave`), its sessions running on; a session is closed
   (`Close`), its programs ended. The menus never say "take out", "kill" or "session" where the row says which. Help
   lines are one short clause, with no comma or semicolon, and the same in the CLI, the pane and the GUI. Close means it
@@ -383,11 +384,6 @@ panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in pro
 ### Layouts, later
 
 - If far hosts feel slow: apply edits at once and correct, rather than waiting a round trip to the owner.
-
-### Sessions by id, names per host (after layouts)
-
-A session's name unique on its host only, as a layout's: the graph-wide claims and the renames after a split heals go. A
-bare `join gumbo` that finds two lists them to choose by host. A name left out is still a dish free across the graph.
 
 ### Not started
 

@@ -797,3 +797,25 @@ fn a_name_no_host_reached_has_is_opened_only_where_asked_while_a_host_is_out_of_
     );
     let _ = std::fs::remove_dir_all(&elsewhere);
 }
+
+#[test]
+fn unnamed_sessions_opened_at_once_on_one_host_all_open() {
+    let s = server("dishes");
+    let outs: Vec<Output> = std::thread::scope(|t| {
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                t.spawn(|| {
+                    delish(&s)
+                        .args(["join", "@.", "--", "sleep 1"])
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap()
+                })
+            })
+            .collect();
+        opens.into_iter().map(|o| o.join().unwrap()).collect()
+    });
+    for o in &outs {
+        assert!(o.status.success(), "{}", text(o));
+    }
+}

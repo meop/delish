@@ -267,47 +267,56 @@ fn piped_input_reaches_a_command_on_another_host_and_ends_with_it() {
 }
 
 #[test]
-fn a_session_is_listed_on_every_host_and_its_name_is_taken_across_the_graph() {
+fn a_session_is_listed_on_every_host_and_its_name_is_its_hosts_alone() {
     let g = Graph::new("names", &["a", "b", "c"]);
     for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
         g.trust_both(x, y);
     }
     let home = g.home("a");
-    let mut long = Kill(
-        Command::new(bin("delish"))
-            .args(["join", "gumbo@b", "--", "sleep 30"])
-            .env("HOME", &home)
-            .env("DELISH_SOCKET", home.join("s.sock"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    until("gumbo listed on c", 15, || {
-        g.list("c")
-            .lines()
-            .any(|l| l.starts_with("gumbo") && l.contains(" b "))
+    let mut long: Vec<Kill> = ["gumbo@b", "gumbo@c"]
+        .iter()
+        .map(|t| {
+            Kill(
+                Command::new(bin("delish"))
+                    .args(["join", t, "--", "sleep 30"])
+                    .env("HOME", &home)
+                    .env("DELISH_SOCKET", home.join("s.sock"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    until("gumbo on b and on c listed on a", 15, || {
+        let l = g.list("a");
+        [" b ", " c "]
+            .iter()
+            .all(|h| l.lines().any(|l| l.starts_with("gumbo") && l.contains(h)))
     });
-    let again = g.run("c", &["join", "gumbo@c", "--", "true"], Some(b""));
-    assert_eq!(again.status.code(), Some(255), "{}", text(&again));
+    let which = g.delish("a", &["close", "gumbo"]);
+    assert_eq!(which.status.code(), Some(1), "{}", text(&which));
     assert!(
-        String::from_utf8_lossy(&again.stderr).contains("gumbo is open on b"),
+        text(&which).contains("gumbo is a session on b, c: say which, as gumbo@<host>"),
         "{}",
-        text(&again)
+        text(&which)
     );
 
-    let closed = g.delish("c", &["close", "gumbo"]);
+    let closed = g.delish("a", &["close", "gumbo@b"]);
     assert!(closed.status.success(), "{}", text(&closed));
     let mut status = None;
     until("the client of the closed session to end", 15, || {
-        status = long.0.try_wait().unwrap();
+        status = long[0].0.try_wait().unwrap();
         status.is_some()
     });
     assert_eq!(status.unwrap().code(), Some(129));
-    until("gumbo gone from a's list", 15, || {
-        !g.list("a").contains("gumbo")
+    until("only c's gumbo left on a's list", 15, || {
+        let l = g.list("a");
+        let gumbos: Vec<&str> = l.lines().filter(|l| l.starts_with("gumbo")).collect();
+        gumbos.len() == 1 && gumbos[0].contains(" c ")
     });
+    assert!(long[1].0.try_wait().unwrap().is_none(), "c's gumbo runs on");
 }
 
 #[test]
@@ -346,7 +355,7 @@ fn sessions_opened_unnamed_on_several_hosts_at_once_all_open() {
 }
 
 #[test]
-fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
+fn a_session_on_another_host_is_renamed_to_a_name_another_host_has() {
     let g = Graph::new("rename", &["a", "b", "c"]);
     for (x, y) in [("a", "b"), ("b", "c"), ("a", "c")] {
         g.trust_both(x, y);
@@ -373,20 +382,28 @@ fn a_session_on_another_host_is_renamed_only_to_a_name_no_host_has() {
         let l = g.list("a");
         l.contains("gumbo") && l.contains("okra")
     });
-    let taken = g.delish("a", &["rename", "gumbo", "okra"]);
-    assert_eq!(taken.status.code(), Some(1), "{}", text(&taken));
-    assert!(
-        text(&taken).contains("okra is open on c"),
-        "{}",
-        text(&taken)
-    );
-    let renamed = g.delish("a", &["rename", "gumbo@b", "bisque"]);
+    let renamed = g.delish("a", &["rename", "gumbo", "okra"]);
     assert!(renamed.status.success(), "{}", text(&renamed));
-    until("bisque listed on c in gumbo's place", 15, || {
+    until("okra on b and on c listed on a", 15, || {
+        let l = g.list("a");
+        [" b ", " c "]
+            .iter()
+            .all(|h| l.lines().any(|l| l.starts_with("okra") && l.contains(h)))
+    });
+    let which = g.delish("a", &["rename", "okra", "bisque"]);
+    assert_eq!(which.status.code(), Some(1), "{}", text(&which));
+    assert!(
+        text(&which).contains("say which, as okra@<host>"),
+        "{}",
+        text(&which)
+    );
+    let renamed = g.delish("a", &["rename", "okra@b", "bisque"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    until("bisque listed on c in b's okra's place", 15, || {
         let l = g.list("c");
         l.lines()
             .any(|l| l.starts_with("bisque") && l.contains(" b "))
-            && !l.contains("gumbo")
+            && l.lines().filter(|l| l.starts_with("okra")).count() == 1
     });
 }
 

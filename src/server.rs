@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iroh::{PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::directory::{Announcement, Directory, Effect, Event};
+use crate::directory::{Announcement, Directory, Event};
 use crate::hub::{Hub, Shared};
 use crate::keys;
 use crate::layouts::{Known, Layouts};
@@ -20,9 +20,7 @@ use crate::msg::{self, Entry, Key, Msg, Resume, Size, Spawn};
 use crate::net::{Net, Policy, Stream};
 use crate::sock;
 
-/// how long a name is claimed before a session takes it, for a host that has it to object
-const CLAIM_WAIT: Duration = Duration::from_millis(300);
-/// how many dishes an open chooses before it gives up, when other hosts keep claiming the same ones
+/// how many dishes an unnamed open chooses before it gives up, when sessions opening here at once take them first
 const DISH_TRIES: u32 = 4;
 /// how long another host has to answer a request
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
@@ -86,6 +84,18 @@ fn command(spawn: &Spawn) -> String {
     format!("{shown}, on {on}")
 }
 
+/// sessions as `name` or `name@host`, for the log
+fn named(sessions: &[(String, Option<String>)]) -> String {
+    sessions
+        .iter()
+        .map(|(n, h)| match h {
+            Some(h) => format!("{n}@{h}"),
+            None => n.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// a request that acts, as the log says it was asked for; none for one that only reads
 fn summary(m: &Msg) -> Option<String> {
     let at = |host: &Option<String>| host.as_ref().map(|h| format!("@{h}")).unwrap_or_default();
@@ -115,8 +125,8 @@ fn summary(m: &Msg) -> Option<String> {
                 None => String::new(),
             }
         ),
-        Msg::Close { names } => format!("close {}", names.join(", ")),
-        Msg::Detach { names } => format!("have every client leave {}", names.join(", ")),
+        Msg::Close { sessions } => format!("close {}", named(sessions)),
+        Msg::Detach { sessions } => format!("have every client leave {}", named(sessions)),
         Msg::Rename { name, host, to } => format!("rename {name}{} to {to}", at(host)),
         Msg::LayoutNew { name, host, root } => format!(
             "new layout {}{}{}",
@@ -236,8 +246,6 @@ pub struct Server {
     layouts: Layouts,
     /// the latest signed announcement from each host, this one's included, with its seq
     signed: Mutex<HashMap<Key, (u64, Vec<u8>)>>,
-    /// claims of this host's that another host won
-    lost: Mutex<HashSet<msg::Sid>>,
     net: OnceLock<Arc<Net>>,
     wake: (Mutex<bool>, Condvar),
     known: Mutex<(Instant, HashSet<Key>)>,
@@ -267,7 +275,6 @@ pub fn serve() -> io::Result<()> {
         hub: hub.clone(),
         dir: Mutex::new(Directory::new(me).starting_at(unix_millis())),
         signed: Mutex::default(),
-        lost: Mutex::default(),
         net: OnceLock::new(),
         wake: (Mutex::new(false), Condvar::new()),
         known: Mutex::new((Instant::now() - Duration::from_secs(60), HashSet::new())),
@@ -655,8 +662,8 @@ impl Server {
                     },
                 )
             }
-            Msg::Close { names } => {
-                let done = self.each(who, &names, true);
+            Msg::Close { sessions } => {
+                let done = self.each(who, &sessions, true);
                 msg::write(&mut w, &done)
             }
             Msg::CloseEvery { hosts, detached } => {
@@ -669,8 +676,8 @@ impl Server {
                 };
                 msg::write(&mut w, &done)
             }
-            Msg::Detach { names } => {
-                let done = self.each(who, &names, false);
+            Msg::Detach { sessions } => {
+                let done = self.each(who, &sessions, false);
                 msg::write(&mut w, &done)
             }
             Msg::Rename { name, host, to } => {
@@ -781,67 +788,64 @@ impl Server {
         host: Option<&str>,
         resume: Option<&Resume>,
     ) -> Result<Option<Entry>, String> {
-        let dir = self.dir.lock().unwrap();
+        // this host's own from its hub, which knows a session the directory has not been told of yet
+        let mut found = self.hub.entries();
+        found.extend(
+            self.dir
+                .lock()
+                .unwrap()
+                .entries()
+                .into_iter()
+                .filter(|e| e.host != self.me),
+        );
         if let Some(r) = resume {
-            return Ok(dir.entries().into_iter().find(|e| e.sid == r.sid));
+            return Ok(found.into_iter().find(|e| e.sid == r.sid));
         }
-        let mut found = dir.find(name);
-        drop(dir);
+        found.retain(|e| e.name == name);
         if let Some(h) = host {
             let k = self.host_key(Some(h))?;
             found.retain(|e| e.host == k);
         }
         match found.len() {
             0 | 1 => Ok(found.pop()),
-            _ => Err(format!(
-                "{} sessions are named {name}: {}",
-                found.len(),
-                found
-                    .iter()
-                    .map(|e| format!("{name}@{}", self.name_of(&e.host)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            _ => {
+                let mut hosts: Vec<String> = found.iter().map(|e| self.name_of(&e.host)).collect();
+                hosts.sort();
+                Err(format!(
+                    "{name} is a session on {}: say which, as {name}@<host>",
+                    hosts.join(", ")
+                ))
+            }
         }
     }
 
-    /// a new session here, its name claimed across the graph first. A dish chosen here that another host claimed at
-    /// the same moment is given up for another; a name given is not
+    /// a new session here, its name unique on this host. An unnamed one gets a dish no host has, and another when a
+    /// session opening here at the same moment takes it first
     fn open_here(&self, name: Option<String>, spawn: Spawn) -> Result<Arc<Shared>, String> {
         if let Some(n) = &name {
             crate::names::valid(n)?;
-        }
-        let mut tries = 0;
-        let (name, claim) = loop {
-            tries += 1;
-            let claim: msg::Sid = rand_sid();
-            // a dish is chosen and claimed under one lock, so two opens at once here never choose the same one
-            let chosen = {
-                let mut dir = self.dir.lock().unwrap();
-                let chosen = name.clone().unwrap_or_else(|| dir.dish(rand_seed()));
-                if let Err(host) = dir.claim(&chosen, claim, unix_secs(), Instant::now()) {
-                    drop(dir);
-                    return Err(format!("{chosen} is open on {}", self.name_of(&host)));
-                }
-                chosen
-            };
-            self.announce_now();
-            thread::sleep(CLAIM_WAIT);
-            if !self.lost.lock().unwrap().remove(&claim) {
-                break (chosen, claim);
+            if self.hub.by_name(n).is_some() {
+                return Err(format!("{n} is open on {}", self.name));
             }
-            self.dir.lock().unwrap().settle(&claim);
-            if name.is_some() || tries == DISH_TRIES {
-                return Err(format!(
-                    "{chosen} was taken on another host at the same moment"
-                ));
+        }
+        let what = format!("{} in {}", command(&spawn), spawn.cwd);
+        let mut tries = 0;
+        let (chosen, shared) = loop {
+            tries += 1;
+            let chosen = match &name {
+                Some(n) => n.clone(),
+                None => self.dir.lock().unwrap().dish(rand_seed()),
+            };
+            match self.hub.open(chosen.clone(), spawn.clone()) {
+                Ok(shared) => break (chosen, shared),
+                Err(_)
+                    if name.is_none()
+                        && tries < DISH_TRIES
+                        && self.hub.by_name(&chosen).is_some() => {}
+                Err(e) => return Err(e),
             }
         };
-        let what = format!("{} in {}", command(&spawn), spawn.cwd);
-        let opened = self.hub.open(name.clone(), spawn);
-        self.dir.lock().unwrap().settle(&claim);
-        let shared = opened?;
-        log(&format!("opened {name}: {what}"));
+        log(&format!("opened {chosen}: {what}"));
         self.announce_now();
         Ok(shared)
     }
@@ -1019,59 +1023,61 @@ impl Server {
     }
 
     /// close or detach each named session, here or on its host
-    fn each(&self, who: Who, names: &[String], close: bool) -> Msg {
+    fn each(&self, who: Who, sessions: &[(String, Option<String>)], close: bool) -> Msg {
         let by = self.by(who);
         let mut lines = Vec::new();
         let mut ok = true;
-        for name in names {
-            let here = self.hub.by_name(name);
-            match (here, who) {
-                (Some(s), _) => {
-                    if close {
-                        log(&format!("{name} closed by {by}"));
-                        s.close(&by);
-                        lines.push(format!("closed {name}"));
-                    } else {
-                        s.detach_all(&format!("{by} had every client leave"));
-                        lines.push(format!("every client left {name}"));
-                    }
-                }
-                (None, Who::Remote(_)) => {
-                    ok = false;
-                    lines.push(format!("no session is named {name} on {}", self.name));
-                }
-                (None, Who::Local) => match self.find(name, None, None) {
-                    Ok(Some(e)) => match self.ask(
-                        &e.host,
-                        if close {
-                            Msg::Close {
-                                names: vec![name.clone()],
-                            }
+        for (name, host) in sessions {
+            let here = match who {
+                Who::Remote(_) => self.hub.by_name(name),
+                Who::Local => match self.find(name, host.as_deref(), None) {
+                    Ok(Some(e)) if e.host != self.me => {
+                        let one = vec![(name.clone(), None)];
+                        let ask = if close {
+                            Msg::Close { sessions: one }
                         } else {
-                            Msg::Detach {
-                                names: vec![name.clone()],
+                            Msg::Detach { sessions: one }
+                        };
+                        match self.ask(&e.host, ask) {
+                            Ok(Msg::Done { lines: l, ok: o }) => {
+                                lines.extend(l);
+                                ok &= o;
                             }
-                        },
-                    ) {
-                        Ok(Msg::Done { lines: l, ok: o }) => {
-                            lines.extend(l);
-                            ok &= o;
+                            Ok(Msg::Error(e)) | Err(e) => {
+                                ok = false;
+                                lines.push(e);
+                            }
+                            Ok(_) => {}
                         }
-                        Ok(Msg::Error(e)) | Err(e) => {
-                            ok = false;
-                            lines.push(e);
-                        }
-                        Ok(_) => {}
-                    },
+                        continue;
+                    }
+                    Ok(Some(e)) => self.hub.by_sid(&e.sid),
                     Ok(None) => {
                         ok = false;
                         lines.push(format!("no session is named {name}"));
+                        continue;
                     }
                     Err(e) => {
                         ok = false;
                         lines.push(e);
+                        continue;
                     }
                 },
+            };
+            match here {
+                Some(s) if close => {
+                    log(&format!("{name} closed by {by}"));
+                    s.close(&by);
+                    lines.push(format!("closed {name}"));
+                }
+                Some(s) => {
+                    s.detach_all(&format!("{by} had every client leave"));
+                    lines.push(format!("every client left {name}"));
+                }
+                None => {
+                    ok = false;
+                    lines.push(format!("no session is named {name} on {}", self.name));
+                }
             }
         }
         Msg::Done { lines, ok }
@@ -1083,37 +1089,33 @@ impl Server {
             lines: vec![line],
             ok: false,
         };
-        let mine = match host {
-            None => true,
-            Some(h) => self.host_key(Some(h)).is_ok_and(|k| k == self.me),
+        let here = match who {
+            Who::Remote(_) => self.hub.by_name(name),
+            Who::Local => match self.find(name, host, None) {
+                Ok(Some(e)) if e.host != self.me => {
+                    let ask = Msg::Rename {
+                        name: name.to_string(),
+                        host: None,
+                        to,
+                    };
+                    return match self.ask(&e.host, ask) {
+                        Ok(done @ Msg::Done { .. }) => done,
+                        Ok(Msg::Error(e)) | Err(e) => fail(e),
+                        Ok(m) => fail(format!("{} answered with {m:?}", self.name_of(&e.host))),
+                    };
+                }
+                Ok(Some(e)) => self.hub.by_sid(&e.sid),
+                Ok(None) => return fail(format!("no session is named {name}")),
+                Err(e) => return fail(e),
+            },
         };
-        if let Some(s) = self.hub.by_name(name).filter(|_| mine) {
-            return self.rename_here(&s, to, &self.by(who));
-        }
-        if let Who::Remote(_) = who {
-            return fail(format!("no session is named {name} on {}", self.name));
-        }
-        let e = match self.find(name, host, None) {
-            Ok(Some(e)) => e,
-            Ok(None) => return fail(format!("no session is named {name}")),
-            Err(e) => return fail(e),
-        };
-        if e.host == self.me {
-            return fail(format!("no session is named {name} on {}", self.name));
-        }
-        let ask = Msg::Rename {
-            name: name.to_string(),
-            host: None,
-            to,
-        };
-        match self.ask(&e.host, ask) {
-            Ok(done @ Msg::Done { .. }) => done,
-            Ok(Msg::Error(e)) | Err(e) => fail(e),
-            Ok(m) => fail(format!("{} answered with {m:?}", self.name_of(&e.host))),
+        match here {
+            Some(s) => self.rename_here(&s, to, &self.by(who)),
+            None => fail(format!("no session is named {name} on {}", self.name)),
         }
     }
 
-    /// a session here renamed, the new name claimed across the graph first, as a new session's is
+    /// a session here renamed, to a name no other session here has
     fn rename_here(&self, s: &Arc<Shared>, to: String, by: &str) -> Msg {
         let fail = |line: String| Msg::Done {
             lines: vec![line],
@@ -1129,24 +1131,10 @@ impl Server {
                 ok: true,
             };
         }
-        let claim: msg::Sid = rand_sid();
-        if let Err(host) = self
-            .dir
-            .lock()
-            .unwrap()
-            .claim(&to, claim, unix_secs(), Instant::now())
-        {
-            return fail(format!("{to} is open on {}", self.name_of(&host)));
+        if self.hub.by_name(&to).is_some() {
+            return fail(format!("{to} is open on {}", self.name));
         }
-        self.announce_now();
-        thread::sleep(CLAIM_WAIT);
-        if self.lost.lock().unwrap().remove(&claim) {
-            self.dir.lock().unwrap().settle(&claim);
-            return fail(format!("{to} was taken on another host at the same moment"));
-        }
-        let renamed = self.hub.rename(&s.sid(), to.clone());
-        self.dir.lock().unwrap().settle(&claim);
-        if !renamed {
+        if !self.hub.rename(&s.sid(), to.clone()) {
             return fail(format!(
                 "{from} could not be renamed: it ended, or {to} is open here"
             ));
@@ -1505,13 +1493,12 @@ impl Server {
         let _one = self.announcing.lock().unwrap();
         let neighbors = self.net.get().map(|n| n.neighbors()).unwrap_or_default();
         let layouts = self.layouts.entries();
-        let (mut a, effects) = {
+        let mut a = {
             let mut dir = self.dir.lock().unwrap();
             dir.set_layouts(layouts);
-            dir.mine(self.hub.entries(), neighbors, Instant::now())
+            dir.mine(self.hub.entries(), neighbors)
         };
         a.events = self.events.lock().unwrap().1.iter().cloned().collect();
-        self.effects(effects);
         self.prune_layouts();
         let body = postcard::to_allocvec(&a).expect("an announcement serializes");
         let sig = self.secret.sign(&body).to_bytes().to_vec();
@@ -1561,22 +1548,6 @@ impl Server {
                 }
             }
             self.announce_now();
-        }
-    }
-
-    fn effects(&self, effects: Vec<Effect>) {
-        for e in effects {
-            match e {
-                Effect::Rename { sid, from, to } => {
-                    log(&format!(
-                        "{from} is now {to}: another host had the name first"
-                    ));
-                    self.hub.rename(&sid, to);
-                }
-                Effect::ClaimLost { sid, .. } => {
-                    self.lost.lock().unwrap().insert(sid);
-                }
-            }
         }
     }
 
@@ -1711,8 +1682,7 @@ impl Policy for Server {
             .unwrap()
             .insert(a.origin, (a.seq, bytes.clone()));
         self.heard_events(a.origin, &a.events);
-        let effects = self.dir.lock().unwrap().apply(a, Instant::now());
-        self.effects(effects);
+        self.dir.lock().unwrap().apply(a, Instant::now());
         if let Some(net) = self.net.get() {
             net.flood(&bytes, Some(&from));
         }

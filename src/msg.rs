@@ -151,13 +151,14 @@ pub enum Msg {
         sid: Option<(Sid, Key)>,
     },
     List,
+    /// each session by its name, on its host when given
     Close {
-        names: Vec<String>,
+        sessions: Vec<(String, Option<String>)>,
     },
     Detach {
-        names: Vec<String>,
+        sessions: Vec<(String, Option<String>)>,
     },
-    /// the session `name` (on `host` when given) called `to`, once no session on any host has that name
+    /// the session `name` (on `host` when given) called `to`, a name no other session on its host has
     Rename {
         name: String,
         host: Option<String>,

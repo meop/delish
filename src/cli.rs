@@ -52,7 +52,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                 name: "leave",
                 aliases: &["le", "lv"],
                 short: "Leave sessions running",
-                usage: &["leave name..."],
+                usage: &["leave name[@host]..."],
                 long: "",
                 flags: &[],
             },
@@ -64,7 +64,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                     "rename name[@host] new-name",
                     "rename --layout name[@host] new-name",
                 ],
-                long: "Session names are unique across hosts. Layout names are unique per host.",
+                long: "Session and layout names are unique per host.",
                 flags: &[("--layout", "Rename a layout")],
             },
             Cmd {
@@ -72,7 +72,7 @@ new session, and a name in use is refused. On a terminal, Ctrl+` opens delish's 
                 aliases: &["c", "kill"],
                 short: "End sessions",
                 usage: &[
-                    "close name...",
+                    "close name[@host]...",
                     "close --detached [@host...]",
                     "close --all [@host...]",
                     "close --layout name[@host]...",
@@ -303,7 +303,7 @@ pub enum Command {
         solo: bool,
     },
     Leave {
-        names: Vec<String>,
+        sessions: Vec<(String, Option<String>)>,
     },
     Rename {
         name: String,
@@ -311,7 +311,7 @@ pub enum Command {
         to: String,
     },
     Close {
-        names: Vec<String>,
+        sessions: Vec<(String, Option<String>)>,
     },
     /// `close --detached` (`detached`) or `--all`: on these hosts, or every host when empty
     CloseEvery {
@@ -379,7 +379,7 @@ fn parse_words(args: &[String]) -> Result<Command, String> {
     match command_word(first) {
         "join" => join(rest),
         "leave" => Ok(Command::Leave {
-            names: names("leave", rest)?,
+            sessions: sessions("leave", rest)?,
         }),
         "rename" => rename(rest),
         "close" => close(rest),
@@ -525,7 +525,7 @@ fn close(args: &[String]) -> Result<Command, String> {
     let detached = match flags.as_slice() {
         [] => {
             return Ok(Command::Close {
-                names: names("close", args)?,
+                sessions: sessions("close", args)?,
             });
         }
         [f] => f.as_str() == "--detached",
@@ -587,11 +587,20 @@ fn list(args: &[String]) -> Result<Command, String> {
     Ok(Command::List { hosts, json, show })
 }
 
-fn names(what: &str, args: &[String]) -> Result<Vec<String>, String> {
+/// each a session's name, and its host when given
+fn sessions(what: &str, args: &[String]) -> Result<Vec<(String, Option<String>)>, String> {
     if args.is_empty() {
         return Err(format!("{what} needs a name"));
     }
-    args.iter().map(|a| name_word(a)).collect()
+    args.iter()
+        .map(|a| match target(a)? {
+            Target {
+                name: Some(name),
+                host,
+            } => Ok((name, host)),
+            Target { name: None, .. } => Err(format!("{a:?} names no session")),
+        })
+        .collect()
 }
 
 pub fn target(s: &str) -> Result<Target, String> {
@@ -888,27 +897,27 @@ mod tests {
     }
 
     #[test]
-    fn leave_takes_names() {
+    fn leave_takes_names_each_on_its_host_when_given() {
         assert_eq!(
-            ok("leave a b"),
+            ok("leave a b@stone"),
             Command::Leave {
-                names: strings(&["a", "b"])
+                sessions: vec![("a".into(), None), ("b".into(), Some("stone".into()))],
             }
         );
         assert!(err("leave").contains("leave needs a name"));
-        assert!(err("leave a@stone").contains("not a session name"));
+        assert!(err("leave @stone").contains("names no session"));
     }
 
     #[test]
-    fn close_takes_names() {
+    fn close_takes_names_each_on_its_host_when_given() {
         assert_eq!(
-            ok("close a b"),
+            ok("close a@stone b"),
             Command::Close {
-                names: strings(&["a", "b"]),
+                sessions: vec![("a".into(), Some("stone".into())), ("b".into(), None)],
             }
         );
         assert!(err("close").contains("close needs a name"));
-        assert!(err("close @stone").contains("not a session name"));
+        assert!(err("close @stone").contains("names no session"));
     }
 
     #[test]

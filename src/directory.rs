@@ -1,5 +1,5 @@
-//! Every host's sessions and neighbors, as announced over gossip; the names they hold; the shortest route between two
-//! hosts. Pure: time is passed in, nothing is sent.
+//! Every host's sessions and neighbors, as announced over gossip, and the shortest route between two hosts. Pure:
+//! time is passed in, nothing is sent.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -7,20 +7,19 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::msg::{Entry, Key, LayoutEntry, Sid};
+use crate::msg::{Entry, Key, LayoutEntry};
 use crate::names::DISHES;
 
 /// the most hops a route may have
 const MAX_HOPS: usize = 8;
 
-/// what a host says of itself: its neighbors with their round trips in ms, its sessions, and the names it is claiming
+/// what a host says of itself: its neighbors with their round trips in ms, its sessions and its layouts
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Announcement {
     pub origin: Key,
     pub seq: u64,
     pub neighbors: Vec<(Key, u32)>,
     pub sessions: Vec<Entry>,
-    pub claims: Vec<Claim>,
     pub layouts: Vec<LayoutEntry>,
     /// its last layout events, oldest first
     pub events: Vec<Event>,
@@ -38,30 +37,11 @@ pub struct Event {
     pub line: String,
 }
 
-/// a name a host is about to give a session
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Claim {
-    pub name: String,
-    pub sid: Sid,
-    /// unix seconds
-    pub started: u64,
-}
-
-/// what this host must do about a name another host holds and wins
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// the session `sid` is now called `to`
-    Rename { sid: Sid, from: String, to: String },
-    /// the claim for `name` is dropped: `to` has it
-    ClaimLost { sid: Sid, name: String, to: Key },
-}
-
 #[derive(Debug)]
 struct Remote {
     seq: u64,
     neighbors: Vec<(Key, u32)>,
     sessions: Vec<Entry>,
-    claims: Vec<Claim>,
     layouts: Vec<LayoutEntry>,
     heard: Instant,
 }
@@ -72,7 +52,6 @@ pub struct Directory {
     seq: u64,
     sessions: Vec<Entry>,
     neighbors: Vec<(Key, u32)>,
-    pending: Vec<Claim>,
     layouts: Vec<LayoutEntry>,
     remotes: BTreeMap<Key, Remote>,
 }
@@ -84,7 +63,6 @@ impl Directory {
             seq: 0,
             sessions: Vec::new(),
             neighbors: Vec::new(),
-            pending: Vec::new(),
             layouts: Vec::new(),
             remotes: BTreeMap::new(),
         }
@@ -98,9 +76,9 @@ impl Directory {
     }
 
     /// take another host's announcement, unless it is this host's own or not newer than the last from its origin
-    pub fn apply(&mut self, a: Announcement, now: Instant) -> Vec<Effect> {
+    pub fn apply(&mut self, a: Announcement, now: Instant) {
         if a.origin == self.me || self.remotes.get(&a.origin).is_some_and(|r| r.seq >= a.seq) {
-            return Vec::new();
+            return;
         }
         let mut sessions = a.sessions;
         sessions.retain(|e| e.host == a.origin);
@@ -112,36 +90,25 @@ impl Directory {
                 seq: a.seq,
                 neighbors: a.neighbors,
                 sessions,
-                claims: a.claims,
                 layouts,
                 heard: now,
             },
         );
-        self.settle_clashes()
     }
 
-    /// this host's next announcement, from its sessions and neighbors as they are now. A session that loses a name is
-    /// renamed in it already, and the effect says so
-    pub fn mine(
-        &mut self,
-        sessions: Vec<Entry>,
-        neighbors: Vec<(Key, u32)>,
-        _now: Instant,
-    ) -> (Announcement, Vec<Effect>) {
+    /// this host's next announcement, from its sessions and neighbors as they are now
+    pub fn mine(&mut self, sessions: Vec<Entry>, neighbors: Vec<(Key, u32)>) -> Announcement {
         self.seq += 1;
         self.sessions = sessions;
         self.neighbors = neighbors;
-        let effects = self.settle_clashes();
-        let a = Announcement {
+        Announcement {
             origin: self.me,
             seq: self.seq,
             neighbors: self.neighbors.clone(),
             sessions: self.sessions.clone(),
-            claims: self.pending.clone(),
             layouts: self.layouts.clone(),
             events: Vec::new(),
-        };
-        (a, effects)
+        }
     }
 
     /// forget the hosts not heard from for `after`, and say which
@@ -217,64 +184,27 @@ impl Directory {
         found
     }
 
-    /// the host that holds `name`, as a session or a claim, other than by this host's own pending claim
-    pub fn taken(&self, name: &str) -> Option<Key> {
-        self.holders(name, false)
-            .into_iter()
-            .min()
-            .map(|(_, host)| host)
-    }
-
-    /// claim `name` for the session `sid`, or the host that holds it
-    pub fn claim(&mut self, name: &str, sid: Sid, started: u64, _now: Instant) -> Result<(), Key> {
-        if let Some(host) = self.taken(name) {
-            return Err(host);
-        }
-        if self.pending.iter().any(|c| c.name == name && c.sid != sid) {
-            return Err(self.me);
-        }
-        self.pending.retain(|c| c.sid != sid);
-        self.pending.push(Claim {
-            name: name.to_string(),
-            sid,
-            started,
-        });
-        Ok(())
-    }
-
-    /// the claim for `sid` became a session
-    pub fn settle(&mut self, sid: &Sid) {
-        self.pending.retain(|c| &c.sid != sid);
-    }
-
-    /// `base` if nobody holds it, else `base-2`, `base-3`, ...
-    pub fn free_name(&self, base: &str) -> String {
-        let free = |n: &str| self.holders(n, true).is_empty();
-        if free(base) {
-            return base.to_string();
-        }
-        (2u64..)
-            .map(|i| {
-                let suffix = format!("-{i}");
-                // a name is at most 32 characters, all ascii, so the base is cut to leave room for the number
-                let keep = base.len().min(32usize.saturating_sub(suffix.len()));
-                format!("{}{suffix}", &base[..keep])
-            })
-            .find(|n| free(n))
-            .expect("fewer names than numbers")
-    }
-
-    /// a dish nobody holds, the first from `seed` onward; when every dish is held, a numbered one
+    /// a dish no host has a session of, the first from `seed` onward; when every dish is had, the seed's numbered
     pub fn dish(&self, seed: u64) -> String {
+        let had = self.names();
         let start = (seed % DISHES.len() as u64) as usize;
         DISHES
             .iter()
             .cycle()
             .skip(start)
             .take(DISHES.len())
-            .find(|d| self.holders(d, true).is_empty())
+            .find(|d| !had.contains(**d))
             .map(|d| d.to_string())
-            .unwrap_or_else(|| self.free_name(DISHES[start]))
+            .unwrap_or_else(|| numbered(DISHES[start], &had))
+    }
+
+    /// every name a session has, on any host
+    fn names(&self) -> BTreeSet<&str> {
+        std::iter::once(&self.sessions)
+            .chain(self.remotes.values().map(|r| &r.sessions))
+            .flatten()
+            .map(|e| e.name.as_str())
+            .collect()
     }
 
     /// the hosts after `from` up to and including `to`: fewest hops, then the lowest sum of round trips. An edge is
@@ -317,93 +247,25 @@ impl Directory {
                 .unwrap_or_default()
         }
     }
+}
 
-    /// every (started, host) holding `name`: this host's sessions, other hosts' sessions and claims, and with
-    /// `pending` this host's own pending claims
-    fn holders(&self, name: &str, pending: bool) -> Vec<(u64, Key)> {
-        let mut held = self.rivals(name);
-        held.extend(
-            self.sessions
-                .iter()
-                .filter(|e| e.name == name)
-                .map(|e| (e.started, self.me)),
-        );
-        if pending {
-            held.extend(
-                self.pending
-                    .iter()
-                    .filter(|c| c.name == name)
-                    .map(|c| (c.started, self.me)),
-            );
-        }
-        held
-    }
-
-    /// every (started, host) on other hosts holding `name`
-    fn rivals(&self, name: &str) -> Vec<(u64, Key)> {
-        let mut held = Vec::new();
-        for (host, r) in &self.remotes {
-            let sessions = r
-                .sessions
-                .iter()
-                .filter(|e| e.name == name)
-                .map(|e| e.started);
-            let claims = r
-                .claims
-                .iter()
-                .filter(|c| c.name == name)
-                .map(|c| c.started);
-            held.extend(sessions.chain(claims).map(|started| (started, *host)));
-        }
-        held
-    }
-
-    /// the earlier `started`, then the lower host key, wins a name: what this host's sessions and pending claims lose
-    /// to another host is renamed or dropped
-    fn settle_clashes(&mut self) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        for i in 0..self.sessions.len() {
-            let (name, ours) = (
-                self.sessions[i].name.clone(),
-                (self.sessions[i].started, self.me),
-            );
-            if self
-                .rivals(&name)
-                .into_iter()
-                .min()
-                .is_some_and(|w| w < ours)
-            {
-                let to = self.free_name(&name);
-                self.sessions[i].name.clone_from(&to);
-                effects.push(Effect::Rename {
-                    sid: self.sessions[i].sid,
-                    from: name,
-                    to,
-                });
-            }
-        }
-        let pending = std::mem::take(&mut self.pending);
-        for c in pending {
-            let ours = (c.started, self.me);
-            let settled = self.sessions.iter().any(|e| e.sid == c.sid);
-            match self.rivals(&c.name).into_iter().min() {
-                Some((started, to)) if !settled && (started, to) < ours => {
-                    effects.push(Effect::ClaimLost {
-                        sid: c.sid,
-                        name: c.name,
-                        to,
-                    });
-                }
-                _ => self.pending.push(c),
-            }
-        }
-        effects
-    }
+/// `base-2`, `base-3`, ..., the first not in `had`
+fn numbered(base: &str, had: &BTreeSet<&str>) -> String {
+    (2u64..)
+        .map(|i| {
+            let suffix = format!("-{i}");
+            // a name is at most 32 characters, all ascii, so the base is cut to leave room for the number
+            let keep = base.len().min(32usize.saturating_sub(suffix.len()));
+            format!("{}{suffix}", &base[..keep])
+        })
+        .find(|n| !had.contains(n.as_str()))
+        .expect("fewer names than numbers")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::Sid;
 
     const A: Key = [1; 32];
     const B: Key = [2; 32];
@@ -433,17 +295,8 @@ mod tests {
             seq,
             neighbors: neighbors.to_vec(),
             sessions,
-            claims: Vec::new(),
             layouts: Vec::new(),
             events: Vec::new(),
-        }
-    }
-
-    fn claim(name: &str, n: u8, started: u64) -> Claim {
-        Claim {
-            name: name.into(),
-            sid: sid(n),
-            started,
         }
     }
 
@@ -453,159 +306,12 @@ mod tests {
     }
 
     #[test]
-    fn the_session_started_first_keeps_the_name() {
+    fn two_hosts_may_each_have_a_session_of_one_name() {
         let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 100, 1)], vec![], now);
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 200, 2)]), now);
-        assert_eq!(fx, vec![]);
-        assert_eq!(d.find("gumbo").len(), 2);
-
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 300, 1)], vec![], now);
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 200, 2)]), now);
-        assert_eq!(
-            fx,
-            vec![Effect::Rename {
-                sid: sid(1),
-                from: "gumbo".into(),
-                to: "gumbo-2".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn the_lower_host_key_wins_a_tie_on_start_time() {
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 100, 1)], vec![], now);
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 100, 2)]), now);
-        assert_eq!(fx.len(), 1);
-
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 100, 1)], vec![], now);
-        let fx = d.apply(ann(C, 1, &[], vec![entry(C, "gumbo", 100, 2)]), now);
-        assert_eq!(fx, vec![]);
-    }
-
-    #[test]
-    fn a_clash_found_when_this_host_announces_renames_too() {
-        let (mut d, now) = dir();
-        d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 100, 2)]), now);
-        let (a, fx) = d.mine(vec![entry(B, "gumbo", 200, 1)], vec![], now);
-        assert_eq!(
-            fx,
-            vec![Effect::Rename {
-                sid: sid(1),
-                from: "gumbo".into(),
-                to: "gumbo-2".into()
-            }]
-        );
-        assert_eq!(a.sessions[0].name, "gumbo-2");
-    }
-
-    #[test]
-    fn the_new_name_skips_names_every_host_holds() {
-        let (mut d, now) = dir();
-        d.apply(
-            ann(
-                A,
-                1,
-                &[],
-                vec![
-                    entry(A, "gumbo", 100, 2),
-                    entry(A, "gumbo-2", 100, 3),
-                    entry(A, "gumbo-3", 100, 4),
-                ],
-            ),
-            now,
-        );
-        d.apply(ann(C, 1, &[], vec![entry(C, "gumbo-4", 100, 5)]), now);
-        let (_, fx) = d.mine(vec![entry(B, "gumbo", 200, 1)], vec![], now);
-        assert_eq!(
-            fx,
-            vec![Effect::Rename {
-                sid: sid(1),
-                from: "gumbo".into(),
-                to: "gumbo-5".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn a_rename_is_told_once() {
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 200, 1)], vec![], now);
-        let a = ann(A, 1, &[], vec![entry(A, "gumbo", 100, 2)]);
-        assert_eq!(d.apply(a.clone(), now).len(), 1);
-        let mut again = a;
-        again.seq = 2;
-        assert_eq!(d.apply(again, now), vec![]);
-    }
-
-    #[test]
-    fn a_pending_claim_that_loses_to_a_session_is_lost() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 200, now).unwrap();
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 100, 2)]), now);
-        assert_eq!(
-            fx,
-            vec![Effect::ClaimLost {
-                sid: sid(1),
-                name: "gumbo".into(),
-                to: A
-            }]
-        );
-        assert_eq!(d.mine(vec![], vec![], now).0.claims, vec![]);
-    }
-
-    #[test]
-    fn a_pending_claim_that_loses_to_another_claim_is_lost() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 200, now).unwrap();
-        let mut a = ann(A, 1, &[], vec![]);
-        a.claims = vec![claim("gumbo", 2, 100)];
-        assert_eq!(d.apply(a, now).len(), 1);
-    }
-
-    #[test]
-    fn a_pending_claim_that_wins_has_no_effect_and_stays() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 100, now).unwrap();
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 200, 2)]), now);
-        assert_eq!(fx, vec![]);
-        assert_eq!(
-            d.mine(vec![], vec![], now).0.claims,
-            vec![claim("gumbo", 1, 100)]
-        );
-    }
-
-    #[test]
-    fn a_session_that_loses_to_a_claim_is_renamed() {
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 200, 1)], vec![], now);
-        let mut a = ann(A, 1, &[], vec![]);
-        a.claims = vec![claim("gumbo", 2, 100)];
-        assert_eq!(d.apply(a, now).len(), 1);
-    }
-
-    #[test]
-    fn a_claim_that_became_a_session_is_not_lost_twice() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 200, now).unwrap();
-        let (_, fx) = d.mine(vec![entry(B, "gumbo", 200, 1)], vec![], now);
-        assert_eq!(fx, vec![]);
-        let fx = d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 100, 2)]), now);
-        assert_eq!(fx.len(), 1);
-        assert!(matches!(fx[0], Effect::Rename { .. }));
-    }
-
-    #[test]
-    fn two_sessions_on_one_host_with_one_name_are_not_a_clash() {
-        let (mut d, now) = dir();
-        let fx = d.apply(
-            ann(A, 1, &[], vec![entry(A, "x", 1, 1), entry(A, "x", 2, 2)]),
-            now,
-        );
-        assert_eq!(fx, vec![]);
+        d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 1, 1)]), now);
+        d.mine(vec![entry(B, "gumbo", 2, 2)], vec![]);
+        let hosts: Vec<_> = d.find("gumbo").into_iter().map(|e| e.host).collect();
+        assert_eq!(hosts, vec![A, B]);
     }
 
     #[test]
@@ -635,38 +341,20 @@ mod tests {
     }
 
     #[test]
-    fn mine_numbers_its_announcements_and_carries_pending_claims() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 100, now).unwrap();
-        let (a, fx) = d.mine(vec![entry(B, "ramen", 50, 2)], vec![(A, 7)], now);
-        assert_eq!(fx, vec![]);
+    fn mine_numbers_its_announcements() {
+        let (mut d, _) = dir();
+        let a = d.mine(vec![entry(B, "ramen", 50, 2)], vec![(A, 7)]);
         assert_eq!(a.origin, B);
         assert_eq!(a.seq, 1);
         assert_eq!(a.neighbors, vec![(A, 7)]);
         assert_eq!(a.sessions, vec![entry(B, "ramen", 50, 2)]);
-        assert_eq!(a.claims, vec![claim("gumbo", 1, 100)]);
-        assert_eq!(d.mine(vec![], vec![], now).0.seq, 2);
-    }
-
-    #[test]
-    fn a_name_this_host_is_claiming_cannot_be_claimed_again_here() {
-        let now = Instant::now();
-        let mut d = Directory::new(A);
-        assert!(d.claim("pho", sid(1), 1, now).is_ok());
-        assert_eq!(d.claim("pho", sid(2), 1, now), Err(A));
-        assert!(
-            d.claim("pho", sid(1), 1, now).is_ok(),
-            "the same claim again is not a clash"
-        );
+        assert_eq!(d.mine(vec![], vec![]).seq, 2);
     }
 
     #[test]
     fn a_numbered_name_is_cut_to_fit_in_32_characters() {
-        let now = Instant::now();
         let long = "abcdefghijklmnopqrstuvwxyz012345";
-        let mut d = Directory::new(A);
-        d.apply(ann(B, 1, &[], vec![entry(B, long, 1, 1)]), now);
-        let next = d.free_name(long);
+        let next = numbered(long, &BTreeSet::new());
         assert_eq!(next.len(), 32);
         assert!(next.ends_with("-2"));
         assert!(crate::names::valid(&next).is_ok());
@@ -693,88 +381,24 @@ mod tests {
         let mut other = Directory::new(B);
         let mut first = Directory::new(A).starting_at(100);
         for _ in 0..5 {
-            other.apply(first.mine(vec![], vec![], now).0, now);
+            other.apply(first.mine(vec![], vec![]), now);
         }
         let mut again = Directory::new(A).starting_at(200);
-        let a = again.mine(vec![entry(A, "ramen", 1, 1)], vec![], now).0;
+        let a = again.mine(vec![entry(A, "ramen", 1, 1)], vec![]);
         other.apply(a, now);
         assert_eq!(other.find("ramen").len(), 1);
-    }
-
-    #[test]
-    fn a_settled_claim_is_no_longer_announced() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 100, now).unwrap();
-        d.settle(&sid(1));
-        assert_eq!(d.mine(vec![], vec![], now).0.claims, vec![]);
     }
 
     #[test]
     fn entries_are_every_hosts_with_this_ones_from_the_last_mine() {
         let (mut d, now) = dir();
         d.apply(ann(A, 1, &[], vec![entry(A, "alpha", 1, 1)]), now);
-        d.mine(vec![entry(B, "bravo", 1, 2)], vec![], now);
-        d.mine(vec![entry(B, "charlie", 1, 2)], vec![], now);
+        d.mine(vec![entry(B, "bravo", 1, 2)], vec![]);
+        d.mine(vec![entry(B, "charlie", 1, 2)], vec![]);
         let names: Vec<_> = d.entries().into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec!["alpha", "charlie"]);
         assert_eq!(d.find("charlie")[0].host, B);
         assert_eq!(d.find("bravo"), vec![]);
-    }
-
-    #[test]
-    fn a_name_is_taken_by_a_session_or_a_claim_on_any_host() {
-        let (mut d, now) = dir();
-        let mut a = ann(A, 1, &[], vec![entry(A, "alpha", 1, 1)]);
-        a.claims = vec![claim("bravo", 2, 1)];
-        d.apply(a, now);
-        d.mine(vec![entry(B, "charlie", 1, 3)], vec![], now);
-        assert_eq!(d.taken("alpha"), Some(A));
-        assert_eq!(d.taken("bravo"), Some(A));
-        assert_eq!(d.taken("charlie"), Some(B));
-        assert_eq!(d.taken("delta"), None);
-    }
-
-    #[test]
-    fn this_hosts_own_pending_claim_does_not_take_a_name() {
-        let (mut d, now) = dir();
-        d.claim("gumbo", sid(1), 1, now).unwrap();
-        assert_eq!(d.taken("gumbo"), None);
-        assert_eq!(d.claim("gumbo", sid(1), 1, now), Ok(()));
-    }
-
-    #[test]
-    fn a_claim_for_a_name_another_host_has_is_refused_with_that_host() {
-        let (mut d, now) = dir();
-        d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 1, 1)]), now);
-        assert_eq!(d.claim("gumbo", sid(2), 5, now), Err(A));
-        assert_eq!(d.mine(vec![], vec![], now).0.claims, vec![]);
-    }
-
-    #[test]
-    fn a_claim_for_a_name_this_host_has_is_refused() {
-        let (mut d, now) = dir();
-        d.mine(vec![entry(B, "gumbo", 1, 1)], vec![], now);
-        assert_eq!(d.claim("gumbo", sid(2), 5, now), Err(B));
-    }
-
-    #[test]
-    fn the_host_with_the_winning_claim_is_the_one_named_when_several_hold_a_name() {
-        let (mut d, now) = dir();
-        d.apply(ann(C, 1, &[], vec![entry(C, "gumbo", 1, 1)]), now);
-        d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 1, 2)]), now);
-        assert_eq!(d.taken("gumbo"), Some(A));
-    }
-
-    #[test]
-    fn a_free_name_is_the_base_and_a_taken_one_gets_the_next_number() {
-        let (mut d, now) = dir();
-        assert_eq!(d.free_name("gumbo"), "gumbo");
-        d.apply(ann(A, 1, &[], vec![entry(A, "gumbo", 1, 1)]), now);
-        assert_eq!(d.free_name("gumbo"), "gumbo-2");
-        d.mine(vec![entry(B, "gumbo-2", 1, 2)], vec![], now);
-        assert_eq!(d.free_name("gumbo"), "gumbo-3");
-        d.claim("gumbo-3", sid(3), 1, now).unwrap();
-        assert_eq!(d.free_name("gumbo"), "gumbo-4");
     }
 
     #[test]
@@ -789,9 +413,8 @@ mod tests {
     fn a_dish_taken_on_any_host_is_skipped_for_the_next() {
         let (mut d, now) = dir();
         d.apply(ann(A, 1, &[], vec![entry(A, DISHES[3], 1, 1)]), now);
-        d.mine(vec![entry(B, DISHES[4], 1, 2)], vec![], now);
-        d.claim(DISHES[5], sid(3), 1, now).unwrap();
-        assert_eq!(d.dish(3), DISHES[6]);
+        d.mine(vec![entry(B, DISHES[4], 1, 2)], vec![]);
+        assert_eq!(d.dish(3), DISHES[5]);
     }
 
     #[test]
@@ -823,7 +446,7 @@ mod tests {
         }
         for (h, n) in hosts {
             if h == B {
-                d.mine(vec![], n, now);
+                d.mine(vec![], n);
             } else {
                 d.apply(ann(h, 1, &n, vec![]), now);
             }
@@ -871,7 +494,7 @@ mod tests {
     #[test]
     fn an_edge_only_one_end_announces_is_not_used() {
         let (mut d, now) = dir();
-        d.mine(vec![], vec![(A, 1)], now);
+        d.mine(vec![], vec![(A, 1)]);
         d.apply(ann(A, 1, &[], vec![]), now);
         assert_eq!(d.route(&B, &A), None);
         d.apply(ann(A, 2, &[(B, 1)], vec![]), now);
@@ -883,8 +506,8 @@ mod tests {
 
     #[test]
     fn a_route_starts_from_what_this_host_last_passed_to_mine() {
-        let (mut d, now) = graph(&[(B, A, 1)]);
-        d.mine(vec![], vec![], now);
+        let (mut d, _) = graph(&[(B, A, 1)]);
+        d.mine(vec![], vec![]);
         assert_eq!(d.route(&B, &A), None);
         assert_eq!(d.neighbors_of(&B), vec![]);
         assert_eq!(d.neighbors_of(&A), vec![(B, 1)]);
@@ -912,12 +535,10 @@ mod tests {
     }
 
     #[test]
-    fn expiring_drops_the_hosts_sessions_claims_and_edges() {
+    fn expiring_drops_the_hosts_sessions_and_edges() {
         let (mut d, now) = dir();
-        let mut a = ann(A, 1, &[(B, 1)], vec![entry(A, "alpha", 1, 1)]);
-        a.claims = vec![claim("bravo", 2, 1)];
-        d.apply(a, now);
-        d.mine(vec![], vec![(A, 1)], now);
+        d.apply(ann(A, 1, &[(B, 1)], vec![entry(A, "alpha", 1, 1)]), now);
+        d.mine(vec![], vec![(A, 1)]);
         assert_eq!(d.route(&B, &A), Some(vec![A]));
 
         let secs = Duration::from_secs;
@@ -925,7 +546,6 @@ mod tests {
         assert_eq!(d.find("alpha").len(), 1);
         d.expire(now + secs(30), secs(30));
         assert_eq!(d.entries(), vec![]);
-        assert_eq!(d.taken("bravo"), None);
         assert_eq!(d.route(&B, &A), None);
         assert_eq!(d.neighbors_of(&A), vec![]);
     }
@@ -944,22 +564,18 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_drops_the_hosts_sessions_claims_and_edges() {
+    fn forgetting_drops_the_hosts_sessions_and_edges() {
         let (mut d, now) = dir();
-        let mut a = ann(A, 1, &[(B, 1)], vec![entry(A, "alpha", 1, 1)]);
-        a.claims = vec![claim("bravo", 2, 1)];
-        d.apply(a, now);
-        d.mine(vec![], vec![(A, 1)], now);
+        d.apply(ann(A, 1, &[(B, 1)], vec![entry(A, "alpha", 1, 1)]), now);
+        d.mine(vec![], vec![(A, 1)]);
         d.forget(&A);
         assert_eq!(d.entries(), vec![]);
-        assert_eq!(d.taken("bravo"), None);
         assert_eq!(d.route(&B, &A), None);
     }
 
     #[test]
     fn an_announcement_survives_postcard() {
-        let mut a = ann(A, 42, &[(B, 7), (C, 9)], vec![entry(A, "gumbo", 100, 1)]);
-        a.claims = vec![claim("ramen", 2, 101)];
+        let a = ann(A, 42, &[(B, 7), (C, 9)], vec![entry(A, "gumbo", 100, 1)]);
         let bytes = postcard::to_allocvec(&a).unwrap();
         assert_eq!(postcard::from_bytes::<Announcement>(&bytes).unwrap(), a);
     }

@@ -441,7 +441,7 @@ fn close_and_detach_print_the_servers_lines_and_exit_by_whether_all_were_found()
                 assert_eq!(
                     next(c),
                     Msg::Close {
-                        names: vec!["ramen".into(), "x".into()],
+                        sessions: vec![("ramen".into(), None), ("x".into(), None)],
                     }
                 );
                 let lines = vec!["closed ramen".to_string(), "no session x".to_string()];

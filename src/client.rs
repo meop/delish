@@ -90,9 +90,9 @@ pub fn run(command: Command) -> i32 {
             .max()
             .unwrap_or(0),
         Command::LayoutRename { name, host, to } => done(Msg::LayoutRename { name, host, to }),
-        Command::Close { names } => done(Msg::Close { names }),
+        Command::Close { sessions } => done(Msg::Close { sessions }),
         Command::CloseEvery { hosts, detached } => done(Msg::CloseEvery { hosts, detached }),
-        Command::Leave { names } => done(Msg::Detach { names }),
+        Command::Leave { sessions } => done(Msg::Detach { sessions }),
         Command::Route { host } => route(host),
         Command::Status => status(),
         Command::Ping { host } => ping(host),
@@ -1736,7 +1736,7 @@ impl Live {
                     Some(it) => {
                         self.menu_say(format!("closing {}…", it.name));
                         self.list(Some(Msg::Close {
-                            names: vec![it.name],
+                            sessions: vec![(it.name, Some(crate::keys::show(&it.key)))],
                         }));
                     }
                     None => {}
