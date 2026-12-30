@@ -860,7 +860,7 @@ mod tests {
     use super::{kind_word, pane_of, parent_of, row_place, shows};
     use crate::{Place, placed};
     use delish::layout::Put;
-    use delish::layout::{Edit, Leaf, Tree};
+    use delish::layout::{Leaf, Tree};
 
     fn leaf(n: u8) -> Leaf {
         Leaf {
