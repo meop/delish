@@ -251,6 +251,9 @@ dropped so nothing a client names can forge a line.
   group new to the window shows the tab holding a pane it showed, as when a tab is put beside a pane, else the owner's
   `active`, which is now only where a window new to a group starts. A pane given focus, or moved with focus, shows its
   tabs.
+- **Each level is marked its own way:** the layout shown in bold, the tab shown in the background of what it holds, the
+  focused pane by its title in the accent color, on its bar or its tab alike. One mark for all three (a raised
+  background on a pane's bar, or on its tab when it is one) left a user working out whether a tab or a pane was meant.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

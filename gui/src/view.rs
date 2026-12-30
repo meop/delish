@@ -117,10 +117,8 @@ impl Workspace {
                             .px_2()
                             .min_w_0()
                             .cursor_pointer()
-                            .when(shown, |d| {
-                                d.bg(rgb(if focused { p.raised } else { p.bg }))
-                                    .text_color(rgb(p.fg))
-                            })
+                            .when(shown, |d| d.bg(rgb(p.bg)).text_color(rgb(p.fg)))
+                            .when(focused, |d| d.text_color(rgb(p.accent)))
                             .hover(|s| s.bg(rgb(p.hover)))
                             .when(stirred, |d| {
                                 d.child(div().text_color(rgb(p.stirred)).child("•"))
@@ -197,8 +195,8 @@ impl Workspace {
                 .h(px(BAR))
                 .items_center()
                 .px_2()
-                .bg(rgb(if focused { p.raised } else { p.panel }))
-                .text_color(rgb(if focused { p.fg } else { p.dim }))
+                .bg(rgb(p.panel))
+                .text_color(rgb(if focused { p.accent } else { p.dim }))
                 .text_sm()
                 .on_drag(carried, move |_, _, _, cx| {
                     cx.new(|_| Carrying(dragged_title.clone()))
@@ -286,7 +284,10 @@ impl Workspace {
                     .px_3()
                     .min_w_0()
                     .cursor_pointer()
-                    .when(shown, |d| d.bg(rgb(p.raised)).text_color(rgb(p.fg)))
+                    .when(shown, |d| {
+                        d.text_color(rgb(p.fg))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(div().truncate().child(o.title()))
                     .when(o.away.is_some(), |d| {
