@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::{Edit, Lid, Node};
 
-pub const PROTOCOL: u32 = 12;
+pub const PROTOCOL: u32 = 13;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// what delishd is built from, by build.rs: two releases with the same one have the same delishd
 pub const DAEMON: &str = env!("DELISH_DAEMON");

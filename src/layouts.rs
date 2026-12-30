@@ -188,20 +188,32 @@ impl Layouts {
         h.apps = keep;
     }
 
-    /// an app's edit applied and sent to every app joined, or why it cannot be sent to the app alone
-    pub fn edit(&self, lid: &Lid, app: u64, edit: Edit) {
+    /// an app's edit applied and sent to every app joined, the layout's name then; or why not, sent to the app alone
+    pub fn edit(&self, lid: &Lid, app: u64, edit: Edit) -> Result<String, String> {
         let mut held = self.held.lock().unwrap();
         let Some(h) = held.get_mut(lid) else {
-            return;
+            return Err("the layout is gone".into());
         };
         match h.tree.apply(edit.clone()) {
-            Ok(()) => self.push(lid, h),
+            Ok(()) => {
+                self.push(lid, h);
+                Ok(h.name.clone())
+            }
             Err(why) => {
                 if let Some(a) = h.apps.iter().find(|a| a.id == app) {
-                    let _ = a.tx.send(Msg::Unedited { why, edit });
+                    let _ = a.tx.send(Msg::Unedited {
+                        why: why.clone(),
+                        edit,
+                    });
                 }
+                Err(why)
             }
         }
+    }
+
+    /// a layout's name now
+    pub fn name(&self, lid: &Lid) -> Option<String> {
+        self.held.lock().unwrap().get(lid).map(|h| h.name.clone())
     }
 
     pub fn leave(&self, lid: &Lid, app: u64, now: u64) {
@@ -321,13 +333,13 @@ mod tests {
         let a = ls.join(&lid, &[]).unwrap();
         let b = ls.join(&lid, &[]).unwrap();
         assert_eq!(root(&a.first), None);
-        ls.edit(&lid, a.app, split(None, 1));
-        ls.edit(&lid, b.app, split(None, 2));
+        let _ = ls.edit(&lid, a.app, split(None, 1));
+        let _ = ls.edit(&lid, b.app, split(None, 2));
         for app in [&a, &b] {
             assert_eq!(labels(&app.rx.recv().unwrap()), ["s1"]);
             assert_eq!(labels(&app.rx.recv().unwrap()), ["s1", "s2"]);
         }
-        ls.edit(&lid, b.app, Edit::Remove { node: 99 });
+        assert!(ls.edit(&lid, b.app, Edit::Remove { node: 99 }).is_err());
         assert!(matches!(b.rx.try_recv(), Ok(Msg::Unedited { .. })));
         assert!(
             a.rx.try_recv().is_err(),
@@ -355,9 +367,9 @@ mod tests {
         let ls = Layouts::new([7; 32], "stone".into());
         let lid = made(&ls, "work");
         let all = ls.join(&lid, &[]).unwrap();
-        ls.edit(&lid, all.app, split(None, 1));
+        let _ = ls.edit(&lid, all.app, split(None, 1));
         let s1 = root(&all.rx.recv().unwrap()).unwrap().id;
-        ls.edit(
+        let _ = ls.edit(
             &lid,
             all.app,
             Edit::Tab {
@@ -366,7 +378,7 @@ mod tests {
             },
         );
         let tabs = root(&all.rx.recv().unwrap()).unwrap().id;
-        ls.edit(
+        let _ = ls.edit(
             &lid,
             all.app,
             Edit::Split {
@@ -379,9 +391,9 @@ mod tests {
         let _ = all.rx.recv().unwrap();
         let part = ls.join(&lid, &["s1".into()]).unwrap();
         assert_eq!(labels(&part.first), ["s1", "s2"]);
-        ls.edit(&lid, all.app, Edit::Ended { sid: [1; 16] });
+        let _ = ls.edit(&lid, all.app, Edit::Ended { sid: [1; 16] });
         assert_eq!(labels(&part.rx.recv().unwrap()), ["s2"]);
-        ls.edit(&lid, all.app, split(None, 4));
+        let _ = ls.edit(&lid, all.app, split(None, 4));
         assert!(matches!(part.rx.recv().unwrap(), Msg::Layout { .. }));
         assert_eq!(ls.entries()[0].apps, 2);
     }
@@ -391,17 +403,17 @@ mod tests {
         let ls = Layouts::new([7; 32], "stone".into());
         let lid = made(&ls, "work");
         let all = ls.join(&lid, &[]).unwrap();
-        ls.edit(&lid, all.app, split(None, 1));
-        ls.edit(&lid, all.app, split(None, 2));
+        let _ = ls.edit(&lid, all.app, split(None, 1));
+        let _ = ls.edit(&lid, all.app, split(None, 2));
         let tree = root(&all.rx.recv().unwrap());
         let tree = root(&all.rx.recv().unwrap()).or(tree).unwrap();
         let s2 = tree.leaves()[1].0;
         assert!(ls.join(&lid, &["nope".into()]).is_err());
         let part = ls.join(&lid, &["s2".into()]).unwrap();
         assert_eq!(labels(&part.first), ["s2"]);
-        ls.edit(&lid, all.app, split(None, 3));
+        let _ = ls.edit(&lid, all.app, split(None, 3));
         assert_eq!(labels(&part.rx.recv().unwrap()), ["s2"]);
-        ls.edit(&lid, all.app, Edit::Remove { node: s2 });
+        let _ = ls.edit(&lid, all.app, Edit::Remove { node: s2 });
         loop {
             match part.rx.recv().unwrap() {
                 Msg::Closed { by } => {
@@ -420,8 +432,8 @@ mod tests {
         let ls = Layouts::new([7; 32], "stone".into());
         let lid = made(&ls, "work");
         let app = ls.join(&lid, &[]).unwrap();
-        ls.edit(&lid, app.app, split(None, 1));
-        ls.edit(&lid, app.app, split(None, 2));
+        let _ = ls.edit(&lid, app.app, split(None, 1));
+        let _ = ls.edit(&lid, app.app, split(None, 2));
         assert_eq!(
             ls.prune(|_, _| Known::Ended),
             0,
@@ -464,15 +476,15 @@ mod tests {
         let ls = Layouts::new([7; 32], "stone".into());
         let lid = made(&ls, "work");
         let app = ls.join(&lid, &[]).unwrap();
-        ls.edit(&lid, app.app, split(None, 1));
-        ls.edit(&lid, app.app, split(None, 2));
+        let _ = ls.edit(&lid, app.app, split(None, 1));
+        let _ = ls.edit(&lid, app.app, split(None, 2));
         let _ = app.rx.recv();
         let tree = root(&app.rx.recv().unwrap()).unwrap();
         let (fork, name) = ls.create([9; 16], "work", Some(tree), 2).unwrap();
         assert_eq!(name, "work-2");
         let f = ls.join(&fork, &[]).unwrap();
         assert_eq!(labels(&f.first), ["s1", "s2"]);
-        ls.edit(&lid, app.app, Edit::Ended { sid: [1; 16] });
+        let _ = ls.edit(&lid, app.app, Edit::Ended { sid: [1; 16] });
         assert_eq!(labels(&f.first), ["s1", "s2"]);
         assert!(
             f.rx.try_recv().is_err(),

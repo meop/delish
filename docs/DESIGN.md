@@ -61,7 +61,8 @@ bytes, and `Hello` comes back after.
 
 `PROTOCOL` goes up with any change to a message and is in the QUIC ALPN (`delish/12`), so `delishd`s on different
 protocols never connect. A protocol change means every host upgrades together, so changes are batched: protocol 11
-brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits `Move` and `Reshape`.
+brought the layout store, attaching a session by its sid, and hidden panes; 12 the layout edits `Move` and `Reshape`; 13
+the layout events an announcement carries.
 
 ## The graph
 
@@ -135,6 +136,16 @@ dropped so nothing a client names can forge a line.
   up failed, how many tries and how much input was resent, leaving, each end, panics. Each line carries the window's
   pid. Commands, typed input and copied text are never on it, only their sizes.
 - What a new feature changes (layouts included) is logged on the side that decides it.
+- **Layout events reach every host's log.** A layout's owner logs each change with who made it: made, joined, left, each
+  edit but a tab shown (a window's look, and every click), renamed, closed. It keeps its last 32 such events, numbered,
+  in its announcements, which every change sends already and every host floods on, so they cost no message of their own;
+  a host logs each it has not yet, as `<owner>: <line>` at the event's own time. Each event is numbered in its owner's
+  run (when that `delishd` started); a host keeps the run and number it logged last from each owner, and takes what an
+  owner holds when first heard as seen, so its own restart logs nothing twice. Clocks never decide what is new: two
+  hosts' differ, and one behind would have its events dropped. A join is logged by the layout's owner alone: an app
+  retries one every 2 s while the owner is out of reach, which would fill its own host's log. Each host so holds the
+  layouts' story locally, and the GUI's Log reads it there: asking each host for its log as the window opens was a wait
+  on the slowest host, and on one not there at all. An event missed past the 32 is not logged.
 
 ## The GUI
 
@@ -206,9 +217,10 @@ dropped so nothing a client names can forge a line.
   back, a session closed by another) is told once: it goes on the log, and with `log_alerts` on it pops up at the top
   right as gpui-component's notifications do, stacked, gone after 5 s. Off by default, since the log keeps it all and a
   pop-up over the terminal is in the way. A line under the layout was dropped: it took room, and once clicked away it
-  was gone. Log in `☰` shows the log (`logview.rs`) in a dialog like About: both files read when it opens, oldest first,
-  each time local (jiff, already in the build), searched by every word typed, case let go; the last 1000 lines found are
-  drawn, so a 2 MB log never makes a frame of 20,000 rows.
+  was gone. Log in `☰` shows this machine's `delish-gui.log` and `delishd.log` (`logview.rs`) in a dialog like About:
+  read off the main thread as it opens, merged by time, each time local (jiff, already in the build), each source shown
+  or not, searched by every word typed, case let go, each line's lower case made once; the last 1000 lines found are
+  drawn, so 4 MB of logs never makes a frame of 40,000 rows.
 - **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` holds what has no place to right-click
   (the theme, its two colors, the font, the panel's side, the log and its alerts, About), and a right click holds the
   rest: a new layout on the `layouts` heading, new shells on `sessions`, on a host, on an open layout's row and on an

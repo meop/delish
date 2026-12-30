@@ -454,13 +454,15 @@ it wakes. Only the host saying the session is gone (closed, or its command exite
   user can open (a directory `DELISH_SOCKET` moves it to is left as it is). It logs to `~/.delish/delishd.log`, which
   names each command's program but never its arguments, and starts again past a megabyte, the last one kept as
   `delishd.log.1`: at most two megabytes. `list` shows the arguments: every host on it is yours.
-- The log says who did what, on each host for its part. A request that acts (open, attach, resume, close, leave, rename)
-  is logged as asked, with who asked: on the host it was asked of, the process that ran `delish` and the processes that
-  started it (`pid 41 delish < zsh < claude asks: open soup@metal: a login shell running make, on pipes`, for `join
-  soup@metal -- make`; a join without a command asks `attach soup@metal, else open it@metal`), and where it was passed
-  on to; on the session's host, the host it came from. Then what was opened, each client that attaches, detaches or
-  whose stream ends, and the session's end with its exit code. The links to other hosts are logged as each changes. What
-  only reads (`list`, `route`, `ping`, `status`) is not logged.
+- The log says who did what, on each host for its part. A request that acts (open, attach, resume, close, leave, rename,
+  and a layout's join, new, close and rename) is logged as asked, with who asked: on the host it was asked of, the
+  process that ran `delish` and the processes that started it (`pid 41 delish < zsh < claude asks: open soup@metal: a
+  login shell running make, on pipes`, for `join soup@metal -- make`; a join without a command asks `attach soup@metal,
+  else open it@metal`), and where it was passed on to; on the session's host, the host it came from. Then what was
+  opened, each client that attaches, detaches or whose stream ends, and the session's end with its exit code. The links
+  to other hosts are logged as each changes. A layout's owner logs who made, joined, changed, left, renamed or closed
+  it, and every host logs those lines too, as `<owner>: <line>` at the time they happened, carried in the owner's
+  announcements. What only reads (`list`, `route`, `ping`, `status`) is not logged.
 - A client's request is one message to the socket (and the server's `hello` before it), and for a session the messages
   go both ways until either ends it. Between two `delishd`s the same messages travel on a QUIC stream.
 - The command runs on a pty: `openpty` on Linux and macOS, the console's own ConPTY on Windows. It gets the server's
@@ -586,7 +588,9 @@ colors drawn in each: Tokyo Night Day, Moon, Night and Storm), Font (this machin
 points, as other terminals count them), Panel (Left or Right), Log alerts, Log and About. With Log alerts checked, what
 the window has to say (a join that failed, a host out of reach and back, a session closed by another) pops up at its top
 right and goes after five seconds; it is off at first. Everything said goes on the log either way, and Log shows it over
-the window, oldest first in local time, the last thousand lines found by what is typed in its search.
+the window with this machine's `delishd.log`, which holds every host's layout events (who made, joined, changed, left,
+renamed or closed each layout), merged in local time, each log shown or not, the last thousand lines found by what is
+typed in its search.
 
 The settings are `~/.delish/gui.toml`, which `☰` writes and which may be written by anything else, as a dotfile: the
 window takes an edit to it within two seconds. A key it does not know, or a value it cannot use, is let go. `dark` and

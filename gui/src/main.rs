@@ -1790,13 +1790,16 @@ fn detach() {
     // this end of the pipe let go, its end comes when the window's is
     drop(cmd);
     let (tx, rx) = mpsc::channel();
+    // what else a library prints first is let by
     std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = std::io::BufReader::new(ready).read_line(&mut line);
-        let _ = tx.send(line);
+        let drawn = std::io::BufReader::new(ready)
+            .lines()
+            .map_while(Result::ok)
+            .any(|l| l.trim() == "ready");
+        let _ = tx.send(drawn);
     });
     match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(line) if line.trim() != "ready" => {
+        Ok(false) => {
             let ended = child
                 .wait()
                 .map_or_else(|e| e.to_string(), |s| s.to_string());

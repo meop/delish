@@ -938,6 +938,20 @@ fn a_layout_lives_on_its_host_is_joined_from_anywhere_and_loses_a_pane_when_its_
         },
     }));
     assert_eq!(from_a.view(), ["gumbo"]);
+    // the owner logs who changed its layout, and its announcements carry the line to every host's log
+    let log = |n: &str| {
+        std::fs::read_to_string(g.home(n).join(".delish/delishd.log")).unwrap_or_default()
+    };
+    assert!(
+        log("b").contains(" layout work made for a\n"),
+        "{}",
+        log("b")
+    );
+    until("b's layout events on a's log", 15, || {
+        let a = log("a");
+        a.contains(" b: layout work made for a\n")
+            && a.contains(" b: layout work: gumbo put beside the layout, by a\n")
+    });
     from_a.send(&Msg::LayoutEdit(Edit::Remove { node: 999 }));
     assert!(
         matches!(from_a.next(), Some(Msg::Unedited { .. })),

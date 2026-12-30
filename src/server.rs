@@ -3,7 +3,7 @@
 //! graph, over [`crate::net`]. It holds the directory of every host's sessions, announces its own, and answers for the
 //! clients of this machine wherever their sessions are, passing their streams on to the session's host.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iroh::{PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::directory::{Announcement, Directory, Effect};
+use crate::directory::{Announcement, Directory, Effect, Event};
 use crate::hub::{Hub, Shared};
 use crate::keys;
 use crate::layouts::{Known, Layouts};
@@ -118,6 +118,14 @@ fn summary(m: &Msg) -> Option<String> {
         Msg::Close { names } => format!("close {}", names.join(", ")),
         Msg::Detach { names } => format!("have every client leave {}", names.join(", ")),
         Msg::Rename { name, host, to } => format!("rename {name}{} to {to}", at(host)),
+        Msg::LayoutNew { name, host, root } => format!(
+            "new layout {}{}{}",
+            name.as_deref().unwrap_or("named for it"),
+            at(host),
+            if root.is_some() { ", forked" } else { "" }
+        ),
+        Msg::LayoutClose { name, host } => format!("close layout {name}{}", at(host)),
+        Msg::LayoutRename { name, host, to } => format!("rename layout {name}{} to {to}", at(host)),
         Msg::CloseEvery { hosts, detached } => format!(
             "close every {}session{}",
             if *detached { "detached " } else { "" },
@@ -144,9 +152,20 @@ pub fn log(msg: &str) {
 /// a line on the log, whole: one write, and one thread at a time between the rotation and it. What a client named
 /// is in it, so its control characters are dropped: no line is two, and none is written by a name
 pub fn log_to(path: &std::path::Path, msg: &str) {
+    line_to(path, unix_secs(), msg)
+}
+
+/// a line on this host's log at another time than now, as an event another host logged then
+fn log_at(at: u64, msg: &str) {
+    if LOGGING.load(std::sync::atomic::Ordering::Relaxed) {
+        line_to(&sock::dir().join("delishd.log"), at, msg);
+    }
+}
+
+fn line_to(path: &std::path::Path, at: u64, msg: &str) {
     static ONE: Mutex<()> = Mutex::new(());
     let msg: String = msg.chars().filter(|c| !c.is_control()).collect();
-    let line = format!("{} {msg}\n", unix_secs());
+    let line = format!("{at} {msg}\n");
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     rotate(path, LOG_LIMIT);
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -159,6 +178,20 @@ pub fn log_to(path: &std::path::Path, msg: &str) {
 }
 
 const LOG_LIMIT: u64 = 1 << 20;
+
+/// how many of its last layout events a host's announcements carry
+const EVENTS_KEPT: usize = 32;
+
+/// a log's lines, its rotated part's first; a byte that is no UTF-8 costs its line, never the file
+pub fn log_lines(path: &std::path::Path) -> Vec<String> {
+    let mut bytes = std::fs::read(path.with_extension("log.1")).unwrap_or_default();
+    bytes.extend(std::fs::read(path).unwrap_or_default());
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 fn rotate(path: &std::path::Path, limit: u64) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
@@ -211,6 +244,12 @@ pub struct Server {
     routes_shown: Mutex<String>,
     links_shown: Mutex<BTreeMap<String, String>>,
     announcing: Mutex<()>,
+    /// this host's last layout events, numbered, which its announcements carry to every host
+    events: Mutex<(u64, VecDeque<Event>)>,
+    /// the run and number of the last event logged from each other host
+    heard: Mutex<HashMap<Key, (u64, u64)>>,
+    /// this run of `delishd`, told apart from the others by when it started
+    run: u64,
 }
 
 pub fn serve() -> io::Result<()> {
@@ -235,6 +274,9 @@ pub fn serve() -> io::Result<()> {
         routes_shown: Mutex::default(),
         links_shown: Mutex::default(),
         announcing: Mutex::default(),
+        events: Mutex::default(),
+        heard: Mutex::default(),
+        run: unix_millis(),
     });
     let _ = SELF.set(server.clone());
     #[cfg(unix)]
@@ -380,10 +422,12 @@ impl Server {
         };
         // who asked, for an action: the process here, or the host it came from. what only reads is not logged
         let asked = summary(&first);
-        let from = match (&asked, who) {
-            (None, _) => String::new(),
-            (Some(_), Who::Local) => crate::peer::describe(pid),
-            (Some(_), Who::Remote(k)) => self.name_of(&k),
+        // a join is retried every few seconds while its owner is out of reach, so its owner alone logs it, once in
+        let named = asked.is_some() || matches!(first, Msg::LayoutJoin { .. });
+        let from = match (named, who) {
+            (false, _) => String::new(),
+            (true, Who::Local) => crate::peer::describe(pid),
+            (true, Who::Remote(k)) => self.name_of(&k),
         };
         if let Some(asked) = &asked {
             log(&format!("{from} asks: {asked}"));
@@ -693,7 +737,7 @@ impl Server {
                 let name = name.unwrap_or_else(|| self.layout_dish());
                 match self.layouts.create(rand_sid(), &name, root, unix_secs()) {
                     Ok((lid, name)) => {
-                        log(&format!("layout {name} made for {from}"));
+                        self.layout_event(format!("layout {name} made for {from}"));
                         self.announce_soon();
                         self.serve_layout(lid, &[], &from, r, w)
                     }
@@ -1298,7 +1342,7 @@ impl Server {
         };
         match done {
             Ok(line) => {
-                log(&format!("{line}, for {by}"));
+                self.layout_event(format!("{line}, for {by}"));
                 self.announce_soon();
                 Msg::Done {
                     lines: vec![line],
@@ -1322,6 +1366,8 @@ impl Server {
             Ok(j) => j,
             Err(e) => return msg::write(&mut w, &Msg::Error(e)),
         };
+        let named = |layouts: &crate::layouts::Layouts| layouts.name(&lid).unwrap_or_default();
+        self.layout_event(format!("layout {}: {from} joined", named(&self.layouts)));
         msg::write(&mut w, &joined.first)?;
         self.announce_soon();
         let rx = joined.rx;
@@ -1336,7 +1382,17 @@ impl Server {
         while let Ok(Some(m)) = msg::read(&mut r) {
             match m {
                 Msg::LayoutEdit(e) => {
-                    self.layouts.edit(&lid, joined.app, e);
+                    let what = e.said();
+                    // a tab shown is a window's look, and comes with every click
+                    let shown = matches!(e, crate::layout::Edit::Show { .. });
+                    match self.layouts.edit(&lid, joined.app, e) {
+                        Ok(_) if shown => {}
+                        Ok(name) => self.layout_event(format!("layout {name}: {what}, by {from}")),
+                        Err(why) => log(&format!(
+                            "layout {}: {what}, by {from}, not made: {why}",
+                            named(&self.layouts)
+                        )),
+                    }
                     self.announce_soon();
                 }
                 Msg::DetachMe => break,
@@ -1348,6 +1404,7 @@ impl Server {
             }
         }
         self.layouts.leave(&lid, joined.app, unix_secs());
+        self.layout_event(format!("layout {}: {from} left", named(&self.layouts)));
         self.announce_soon();
         let _ = writer.join();
         Ok(())
@@ -1379,6 +1436,47 @@ impl Server {
         }
     }
 
+    /// a change to a layout of this host's: logged here, and carried to every host with the next announcement
+    fn layout_event(&self, line: String) {
+        log(&line);
+        let mut ev = self.events.lock().unwrap();
+        ev.0 += 1;
+        let e = Event {
+            run: self.run,
+            n: ev.0,
+            at: unix_secs(),
+            line,
+        };
+        ev.1.push_back(e);
+        while ev.1.len() > EVENTS_KEPT {
+            ev.1.pop_front();
+        }
+        drop(ev);
+        self.announce_soon();
+    }
+
+    /// another host's layout events not logged here yet, each at its own time. Those an owner has when first heard
+    /// are taken as seen, since a host started again would log them twice; a run of the owner's not seen before has
+    /// every event new. Clocks never decide, as two hosts' differ
+    fn heard_events(&self, origin: Key, events: &[Event]) {
+        let new: Vec<&Event> = {
+            let mut heard = self.heard.lock().unwrap();
+            let Some(last) = events.last() else {
+                // an owner heard with none yet has every one after new: run 0 is none of its runs
+                heard.entry(origin).or_insert((0, 0));
+                return;
+            };
+            match heard.insert(origin, (last.run, last.n)) {
+                None => return,
+                Some((run, n)) => events.iter().filter(|e| e.run != run || e.n > n).collect(),
+            }
+        };
+        let name = self.name_of(&origin);
+        for e in new {
+            log_at(e.at, &format!("{name}: {}", e.line));
+        }
+    }
+
     fn announce_soon(&self) {
         *self.wake.0.lock().unwrap() = true;
         self.wake.1.notify_one();
@@ -1390,11 +1488,12 @@ impl Server {
         let _one = self.announcing.lock().unwrap();
         let neighbors = self.net.get().map(|n| n.neighbors()).unwrap_or_default();
         let layouts = self.layouts.entries();
-        let (a, effects) = {
+        let (mut a, effects) = {
             let mut dir = self.dir.lock().unwrap();
             dir.set_layouts(layouts);
             dir.mine(self.hub.entries(), neighbors, Instant::now())
         };
+        a.events = self.events.lock().unwrap().1.iter().cloned().collect();
         self.effects(effects);
         self.prune_layouts();
         let body = postcard::to_allocvec(&a).expect("an announcement serializes");
@@ -1594,6 +1693,7 @@ impl Policy for Server {
             .lock()
             .unwrap()
             .insert(a.origin, (a.seq, bytes.clone()));
+        self.heard_events(a.origin, &a.events);
         let effects = self.dir.lock().unwrap().apply(a, Instant::now());
         self.effects(effects);
         if let Some(net) = self.net.get() {
@@ -1788,10 +1888,25 @@ mod tests {
             .as_deref(),
             Some("rename a@b to c")
         );
+        assert_eq!(
+            super::summary(&Msg::LayoutNew {
+                name: None,
+                host: Some("metal".into()),
+                root: None
+            })
+            .as_deref(),
+            Some("new layout named for it@metal")
+        );
         for reads in [
             Msg::List,
             Msg::Route { host: "x".into() },
             Msg::Ping { host: "x".into() },
+            // retried while its owner is out of reach: the owner logs it once in
+            Msg::LayoutJoin {
+                name: "work".into(),
+                host: None,
+                path: vec![],
+            },
         ] {
             assert_eq!(super::summary(&reads), None, "{reads:?}");
         }

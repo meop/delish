@@ -140,6 +140,54 @@ pub enum Edit {
     Reshape { node: NodeId, shape: Shape },
 }
 
+impl Edit {
+    /// the edit in a few words, as a log line has it: nodes by id, panes by their session's label
+    pub fn said(&self) -> String {
+        let at = |at: &Option<NodeId>| at.map_or("the layout".to_string(), |n| format!("node {n}"));
+        match self {
+            Edit::Split {
+                at: a,
+                across,
+                leaf,
+                ..
+            } => format!(
+                "{} put {} {}",
+                leaf.label,
+                if *across { "beside" } else { "under" },
+                at(a)
+            ),
+            Edit::Tab { at: a, leaf } => format!("{} put in a tab by {}", leaf.label, at(a)),
+            Edit::Remove { node } => format!("node {node} taken out"),
+            Edit::Rename { node, name } => format!("node {node} named {name}"),
+            Edit::Sizes { split, sizes } => format!("node {split} sized {sizes:?}"),
+            Edit::Show { tabs, index } => format!("tab {index} of node {tabs} shown"),
+            Edit::Ended { sid } => format!(
+                "the panes of session {} taken out as it ended",
+                sid[..4]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            Edit::Move { node, at, put } => format!(
+                "node {node} moved {} node {at}",
+                match put {
+                    Put::Split { across: true, .. } => "beside",
+                    Put::Split { across: false, .. } => "under",
+                    Put::Tab { .. } => "into a tab by",
+                }
+            ),
+            Edit::Reshape { node, shape } => format!(
+                "node {node} made {}",
+                match shape {
+                    Shape::Across => "panes across",
+                    Shape::Down => "panes down",
+                    Shape::Tabs => "tabs",
+                }
+            ),
+        }
+    }
+}
+
 /// where a moved node goes beside the node it is put at
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Put {
@@ -1279,5 +1327,38 @@ mod tests {
         }
         assert!(last.is_err());
         assert!(t.root.as_ref().unwrap().count() <= MAX_NODES);
+    }
+    #[test]
+    fn an_edit_is_said_in_a_few_words_for_the_log() {
+        let leaf = Leaf {
+            sid: [0xab; 16],
+            host: [0; 32],
+            label: "gumbo@stone".into(),
+        };
+        let said = |e: Edit| e.said();
+        assert_eq!(
+            said(Edit::Split {
+                at: Some(3),
+                across: true,
+                after: true,
+                leaf: leaf.clone()
+            }),
+            "gumbo@stone put beside node 3"
+        );
+        assert_eq!(
+            said(Edit::Tab { at: None, leaf }),
+            "gumbo@stone put in a tab by the layout"
+        );
+        assert_eq!(
+            said(Edit::Ended { sid: [0xab; 16] }),
+            "the panes of session abababab taken out as it ended"
+        );
+        assert_eq!(
+            said(Edit::Reshape {
+                node: 2,
+                shape: Shape::Tabs
+            }),
+            "node 2 made tabs"
+        );
     }
 }

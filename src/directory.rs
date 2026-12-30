@@ -22,6 +22,20 @@ pub struct Announcement {
     pub sessions: Vec<Entry>,
     pub claims: Vec<Claim>,
     pub layouts: Vec<LayoutEntry>,
+    /// its last layout events, oldest first
+    pub events: Vec<Event>,
+}
+
+/// a change to a layout, as its owner logged it, carried to every host
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    /// the run of the owner's `delishd` it was logged in
+    pub run: u64,
+    /// counted from 1 in each run
+    pub n: u64,
+    /// unix seconds, by the owner's clock
+    pub at: u64,
+    pub line: String,
 }
 
 /// a name a host is about to give a session
@@ -125,6 +139,7 @@ impl Directory {
             sessions: self.sessions.clone(),
             claims: self.pending.clone(),
             layouts: self.layouts.clone(),
+            events: Vec::new(),
         };
         (a, effects)
     }
@@ -402,6 +417,7 @@ mod tests {
             sessions,
             claims: Vec::new(),
             layouts: Vec::new(),
+            events: Vec::new(),
         }
     }
 

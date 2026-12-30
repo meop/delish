@@ -1,9 +1,12 @@
-//! The log in a window over the app: `delish-gui.log`, its rotated part first, searched as it is typed.
+//! The log in a window over the app: this machine's `delish-gui.log` and `delishd.log`, which holds every host's layout
+//! events, merged by time, each source shown or not, searched as it is typed. The files are read off the main thread.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 
@@ -12,65 +15,90 @@ use crate::look;
 /// the most lines drawn: the last of those found
 const SHOWN: usize = 1000;
 
-/// a line of the log: its time, local, and what it says
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Gui,
+    Daemon,
+}
+
+impl Source {
+    const ALL: [(Source, &'static str); 2] =
+        [(Source::Gui, "delish-gui"), (Source::Daemon, "delishd")];
+}
+
+/// a line of a log: when, as seconds and as local time, what it says, and its text in lower case, for a search
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
+    pub source: Source,
+    pub at: u64,
     pub when: String,
     pub what: String,
+    lower: String,
 }
 
-/// the log's lines, oldest first
+/// both logs' lines, oldest first
 fn read() -> Vec<Line> {
-    let path = crate::log::path();
-    let mut bytes = std::fs::read(path.with_extension("log.1")).unwrap_or_default();
-    bytes.extend(std::fs::read(&path).unwrap_or_default());
-    // a stray byte that is no UTF-8 costs its line, never the file
-    let text = String::from_utf8_lossy(&bytes);
-    lines(&text, &TimeZone::system())
+    let tz = TimeZone::system();
+    let mut all = lines(
+        Source::Gui,
+        &delish::server::log_lines(&crate::log::path()),
+        &tz,
+    );
+    all.extend(lines(
+        Source::Daemon,
+        &delish::server::log_lines(&delish::sock::dir().join("delishd.log")),
+        &tz,
+    ));
+    // stable, so the lines of one second keep their order; another host's event is logged as heard, at its own time
+    all.sort_by_key(|l| l.at);
+    all
 }
 
-/// each line's seconds since the epoch as a time in `tz`; a line with none is kept whole
-fn lines(text: &str, tz: &TimeZone) -> Vec<Line> {
-    text.lines()
-        .filter(|l| !l.is_empty())
+/// each line's seconds since the epoch as a time in `tz`; a line with none is kept whole, at its line before's
+fn lines(source: Source, raw: &[String], tz: &TimeZone) -> Vec<Line> {
+    let mut at = 0;
+    raw.iter()
         .map(|l| {
-            let when = l.split_once(' ').and_then(|(secs, what)| {
-                let t = jiff::Timestamp::from_second(secs.parse().ok()?).ok()?;
-                let when = tz.to_datetime(t).strftime("%Y-%m-%d %H:%M:%S");
-                Some((when.to_string(), what))
+            let timed = l.split_once(' ').and_then(|(secs, what)| {
+                let s: u64 = secs.parse().ok()?;
+                let t = jiff::Timestamp::from_second(i64::try_from(s).ok()?).ok()?;
+                let when = tz.to_datetime(t).strftime("%Y-%m-%d %H:%M:%S").to_string();
+                Some((s, when, what))
             });
-            match when {
-                Some((when, what)) => Line {
-                    when,
-                    what: what.to_string(),
-                },
-                None => Line {
-                    when: String::new(),
-                    what: l.to_string(),
-                },
+            let (when, what) = match timed {
+                Some((s, when, what)) => {
+                    at = s;
+                    (when, what.to_string())
+                }
+                None => (String::new(), l.clone()),
+            };
+            Line {
+                source,
+                at,
+                lower: format!("{when} {what}").to_lowercase(),
+                when,
+                what,
             }
         })
         .collect()
 }
 
-/// the lines holding every word of `query`, case let go, the last `SHOWN` of them
-fn found(lines: &[Line], query: &str) -> Vec<usize> {
+/// the lines of the sources shown holding every word of `query`, case let go, the last `SHOWN` of them
+fn found(lines: &[Line], shown: &[Source], query: &str) -> Vec<usize> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let all: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| {
-            let text = format!("{} {}", l.when, l.what).to_lowercase();
-            words.iter().all(|w| text.contains(w))
-        })
+        .filter(|(_, l)| shown.contains(&l.source) && words.iter().all(|w| l.lower.contains(w)))
         .map(|(i, _)| i)
         .collect();
     all[all.len().saturating_sub(SHOWN)..].to_vec()
 }
 
 pub struct LogView {
-    lines: Rc<Vec<Line>>,
-    shown: Vec<usize>,
+    lines: Option<Arc<Vec<Line>>>,
+    sources: Vec<Source>,
+    found: Rc<Vec<usize>>,
     search: Entity<InputState>,
     scroll: ScrollHandle,
 }
@@ -78,23 +106,35 @@ pub struct LogView {
 impl LogView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        cx.subscribe(&search, |v, s, e: &InputEvent, cx| {
+        cx.subscribe(&search, |v, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
-                v.shown = found(&v.lines, &s.read(cx).value());
-                v.scroll.scroll_to_bottom();
-                cx.notify();
+                v.refind(cx);
             }
         })
         .detach();
-        let lines = Rc::new(read());
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_bottom();
+        cx.spawn(async |this, cx| {
+            let lines = cx.background_executor().spawn(async { read() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.lines = Some(Arc::new(lines));
+                v.refind(cx);
+            });
+        })
+        .detach();
         LogView {
-            shown: found(&lines, ""),
-            lines,
+            lines: None,
+            sources: Source::ALL.iter().map(|(s, _)| *s).collect(),
+            found: Rc::default(),
             search,
-            scroll,
+            scroll: ScrollHandle::new(),
         }
+    }
+
+    fn refind(&mut self, cx: &mut Context<Self>) {
+        let Some(lines) = &self.lines else { return };
+        let query = self.search.read(cx).value();
+        self.found = Rc::new(found(lines, &self.sources, &query));
+        self.scroll.scroll_to_bottom();
+        cx.notify();
     }
 }
 
@@ -103,24 +143,55 @@ impl Render for LogView {
         let p = look::palette(cx);
         let family = look::get(cx).family.clone();
         let height = window.viewport_size().height * 0.6;
-        let rows = self.shown.iter().map(|&i| {
-            let l = &self.lines[i];
-            div()
-                .flex()
-                .gap_3()
-                .child(
+        let sources: Vec<_> = Source::ALL
+            .iter()
+            .map(|&(s, label)| {
+                Button::new(label)
+                    .label(label)
+                    .small()
+                    .selected(self.sources.contains(&s))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        match v.sources.iter().position(|x| *x == s) {
+                            Some(i) => {
+                                v.sources.remove(i);
+                            }
+                            None => v.sources.push(s),
+                        }
+                        v.refind(cx);
+                    }))
+            })
+            .collect();
+        let rows: Vec<_> = self
+            .lines
+            .iter()
+            .flat_map(|lines| {
+                self.found.iter().map(|&i| {
+                    let l = &lines[i];
                     div()
-                        .flex_none()
-                        .text_color(rgb(p.dim))
-                        .child(l.when.clone()),
-                )
-                .child(div().flex_1().min_w_0().child(l.what.clone()))
-        });
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(p.dim))
+                                .child(l.when.clone()),
+                        )
+                        .child(div().flex_1().min_w_0().child(l.what.clone()))
+                })
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(Input::new(&self.search))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.search)))
+                    .children(sources),
+            )
             .child(
                 div()
                     .id("log-lines")
@@ -151,38 +222,54 @@ pub fn open(window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, SHOWN, found, lines};
+    use super::{Line, SHOWN, Source, found, lines};
     use jiff::tz::TimeZone;
+
+    fn raw(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
 
     #[test]
     fn a_lines_seconds_are_its_local_time_and_one_without_is_kept_whole() {
-        let got = lines("0 pid 7 started\n\nno time here\n", &TimeZone::UTC);
+        let got = lines(
+            Source::Gui,
+            &raw("0 pid 7 started\nno time here"),
+            &TimeZone::UTC,
+        );
         assert_eq!(
-            got,
+            got.iter()
+                .map(|l: &Line| (l.at, l.when.as_str(), l.what.as_str()))
+                .collect::<Vec<_>>(),
             [
-                Line {
-                    when: "1970-01-01 00:00:00".into(),
-                    what: "pid 7 started".into()
-                },
-                Line {
-                    when: String::new(),
-                    what: "no time here".into()
-                },
+                (0, "1970-01-01 00:00:00", "pid 7 started"),
+                (0, "", "no time here"),
             ]
         );
     }
 
     #[test]
-    fn a_search_finds_the_lines_with_every_word_in_any_case_the_last_ones_kept() {
-        let ls = lines(
-            "1 pid 1 joined gumbo\n2 pid 2 lost gumbo\n3 pid 3 joined okra\n",
+    fn a_search_finds_the_lines_of_the_sources_shown_with_every_word_in_any_case() {
+        let mut ls = lines(
+            Source::Gui,
+            &raw("1 pid 1 joined gumbo\n2 pid 2 lost gumbo"),
             &TimeZone::UTC,
         );
-        assert_eq!(found(&ls, ""), [0, 1, 2]);
-        assert_eq!(found(&ls, "GUMBO joined"), [0]);
-        assert_eq!(found(&ls, "1970-01-01 00:00:03"), [2]);
-        let many = lines(&"5 a\n".repeat(SHOWN + 5), &TimeZone::UTC);
-        let shown = found(&many, "a");
+        ls.extend(lines(
+            Source::Daemon,
+            &raw("3 metal: layout work: okra@metal joined"),
+            &TimeZone::UTC,
+        ));
+        let both = [Source::Gui, Source::Daemon];
+        assert_eq!(found(&ls, &both, ""), [0, 1, 2]);
+        assert_eq!(found(&ls, &both, "GUMBO joined"), [0]);
+        assert_eq!(found(&ls, &both, "1970-01-01 00:00:03"), [2]);
+        assert_eq!(found(&ls, &[Source::Daemon], "joined"), [2]);
+        let many = lines(
+            Source::Gui,
+            &raw(&"5 a\n".repeat(SHOWN + 5)),
+            &TimeZone::UTC,
+        );
+        let shown = found(&many, &both, "a");
         assert_eq!((shown.len(), shown[0]), (SHOWN, 5));
     }
 }
