@@ -582,6 +582,8 @@ pub struct Graph {
     pub layouts: Vec<msg::LayoutEntry>,
     /// the hosts whose sessions and layouts are listed
     pub heard: Vec<msg::Key>,
+    /// the hosts out of reach, by name
+    pub away: Vec<String>,
     /// when it was asked for, in milliseconds since the epoch
     pub asked: u64,
 }
@@ -598,8 +600,9 @@ pub fn list() -> io::Result<Graph> {
             here,
             layouts,
             heard,
-            ..
+            unreachable,
         }) => Ok(Graph {
+            away: unreachable.into_iter().map(|(name, _)| name).collect(),
             entries,
             names,
             here,

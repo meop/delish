@@ -533,15 +533,25 @@ impl Workspace {
         let has = self.listed.iter().any(|s| s.host == host);
         let ws = cx.entity().downgrade();
         let (h2, k) = (host.to_string(), key.clone());
+        let away = self.away.contains(host);
         self.row(&key, 1, has.then_some((folded, false)), p, cx)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(p.accent))
+                    .text_color(rgb(if away { p.dim } else { p.accent }))
                     .child(host.to_string()),
             )
+            .when(away, |r| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.dim))
+                        .child("out of reach"),
+                )
+            })
             .on_click(cx.listener(move |w, _, _, cx| w.fold(&k, false, cx)))
             .context_menu(move |menu, _, cx| menus::new_menu(menu, &ws, Some(h2.clone()), cx))
     }

@@ -628,6 +628,8 @@ fn reorder<T>(v: &mut Vec<T>, from: usize, to: usize) {
 struct Workspace {
     listed: Vec<Listed>,
     hosts: Vec<String>,
+    /// the hosts out of reach, by name
+    away: HashSet<String>,
     layouts: Vec<ListedLayout>,
     open: Vec<Open>,
     /// the index in `open` of the layout shown
@@ -688,6 +690,7 @@ impl Workspace {
         Workspace {
             listed: Vec::new(),
             hosts: Vec::new(),
+            away: HashSet::new(),
             layouts: Vec::new(),
             open: Vec::new(),
             shown: 0,
@@ -744,6 +747,7 @@ impl Workspace {
             here,
             layouts,
             heard,
+            away,
             asked,
         }) = got
         {
@@ -774,6 +778,7 @@ impl Workspace {
             hosts.dedup();
             self.listed = l;
             self.hosts = hosts;
+            self.away = away.into_iter().collect();
             self.layouts = listed_layouts(&layouts, &names, &here, &entries);
         }
         cx.notify();
