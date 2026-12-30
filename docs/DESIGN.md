@@ -205,10 +205,11 @@ dropped so nothing a client names can forge a line.
 - **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` holds what has no place to right-click
   (the theme, its two colors, the font, the panel's side, About), and a right click holds the rest: a new layout on the
   `layouts` heading, new shells on `sessions`, on a host, on an open layout's row and on an empty layout's room, which
-  has no pane to ask; with no layout open, that room has New layout. There is no `+`: a second way to the same thing.
-  Only a close asks first; a leave loses nothing, so it does not. A close's dialog is its title alone, a guard against a
-  slip: the user knows what close does after once, and being told each time is noise. macOS keeps its own bar, with
-  Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws
+  has no pane to ask; with no layout open, that room has New layout. The room says nothing, joining or empty: a hint
+  sitting there is noise once known, and what went wrong is the status line's. There is no `+`: a second way to the same
+  thing. Only a close asks first; a leave loses nothing, so it does not. A close's dialog is its title alone, a guard
+  against a slip: the user knows what close does after once, and being told each time is noise. macOS keeps its own bar,
+  with Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui draws
   tooltips above everything): a menu's builder marks it open until it is dismissed.
 - **Keys** (`keys.rs`) are caught before the pane: ghostty's defaults, as the terminals beside it are, with Windows
   Terminal's Ctrl+Alt and a digit for a tab by number (Alt and a digit is a shell's, as Ctrl+Shift+arrows are). Focus

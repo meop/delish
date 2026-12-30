@@ -536,12 +536,6 @@ impl Render for Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(p.dim))
-                .child(match cur {
-                    Some(o) if o.view.is_some() => "",
-                    Some(_) => "joining a layout…",
-                    None => "right-click for a new layout",
-                })
                 .on_drop(cx.listener(|w, c: &Carried, window, cx| w.drop_in_empty(c, window, cx)))
                 .context_menu({
                     let (ws, open) = (cx.entity().downgrade(), cur.is_some());
