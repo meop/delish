@@ -400,14 +400,15 @@ pub fn layout_menu(
     menu = menu.item(item("Rename", ws, move |w, window, cx| {
         w.rename_layout(n.clone(), h.clone(), window, cx)
     }));
+    let (n3, h3) = (n2.clone(), h2.clone());
+    menu = menu.item(item("Fork", ws, move |w, window, cx| match open {
+        Some(id) => w.fork_layout(id, window, cx),
+        None => w.fork_listed(n3.clone(), h3.clone(), window, cx),
+    }));
     if let Some(id) = open {
-        menu = menu
-            .item(item("Fork", ws, move |w, window, cx| {
-                w.fork_layout(id, window, cx)
-            }))
-            .item(item("Leave", ws, move |w, window, cx| {
-                w.leave_layout(id, window, cx)
-            }));
+        menu = menu.item(item("Leave", ws, move |w, window, cx| {
+            w.leave_layout(id, window, cx)
+        }));
     }
     menu.item(item("Close", ws, move |w, window, cx| {
         w.close_layout(n2.clone(), h2.clone(), window, cx)

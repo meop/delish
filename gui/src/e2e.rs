@@ -10,7 +10,7 @@ use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, TestAppContext, px, siz
 
 use delish::layout::{Kind, Node, NodeId};
 use gpui_kit::test::{TestEventExt, TestQueryExt};
-use gpui_kit::{MouseButton, Pixels, Point, Window, point};
+use gpui_kit::{MouseButton, Pixels, Point, SharedString, Window, point};
 
 use crate::owner::Want;
 use crate::{Asked, Workspace, look, outline, workspace};
@@ -784,6 +784,49 @@ fn a_layout_forked_from_its_tab_is_a_new_one_with_the_same_sessions_and_tabs_and
         Some((0, 2)),
         "the fork shows the tab this window showed, not the owner's"
     );
+}
+
+#[gpui_kit::test]
+fn a_layout_not_open_forked_from_its_row_is_a_new_one_with_its_sessions_and_the_first_left(
+    cx: &mut TestAppContext,
+) {
+    let (w, ws, _one) = ready(cx, "e2e-fork-row");
+    press(cx, w, "ctrl-shift-o", "cmd-d");
+    panes_come(cx, &ws, 2);
+    let mut had: Vec<String> = pane_ids(&ws, cx)
+        .into_iter()
+        .map(|id| session_of(&ws, id, cx))
+        .collect();
+    right_click(cx, w, ("layout-tab", 0usize));
+    pick(cx, w, "Leave");
+    let ws2 = ws.clone();
+    let host = move |cx: &mut App| {
+        let w = ws2.read(cx);
+        let l = w.layouts.iter().find(|l| l.name == "e2e-fork-row")?;
+        (w.cur().is_none() && l.apps == 0).then(|| l.host.clone())
+    };
+    let h = host.clone();
+    assert!(until(cx, move |cx| h(cx).is_some()), "{}", tree(&ws, cx));
+    let host = cx.update(|cx| host(cx)).unwrap();
+    right_click(cx, w, SharedString::from(format!("Le2e-fork-row@{host}")));
+    pick(cx, w, "Fork");
+    panes_come(cx, &ws, 2);
+    let mut has: Vec<String> = pane_ids(&ws, cx)
+        .into_iter()
+        .map(|id| session_of(&ws, id, cx))
+        .collect();
+    had.sort();
+    has.sort();
+    assert_eq!(has, had);
+    let ws3 = ws.clone();
+    let left = until(cx, move |cx| {
+        let w = ws3.read(cx);
+        w.open.len() == 1
+            && w.layouts
+                .iter()
+                .any(|l| l.name == "e2e-fork-row" && l.apps == 0)
+    });
+    assert!(left, "the first is not left: {}", tree(&ws, cx));
 }
 
 #[gpui_kit::test]

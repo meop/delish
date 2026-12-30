@@ -906,6 +906,42 @@ impl Workspace {
             cx.notify();
             return;
         };
+        self.fork(&title, root, window, cx);
+    }
+
+    /// a layout not open here forked as `fork_layout` forks one open: joined for its tree, and left
+    pub fn fork_listed(
+        &mut self,
+        name: String,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let want = Want::Join {
+            name: name.clone(),
+            host: Some(host.clone()),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { owner::join(want).map(|(view, _left)| view.root) })
+                .await;
+            let _ = this.update_in(cx, |w, window, cx| match got {
+                Ok(Some(root)) => w.fork(&format!("{name}@{host}"), root, window, cx),
+                Ok(None) => {
+                    w.tell(format!("{name}@{host} holds nothing to fork"));
+                    cx.notify();
+                }
+                Err(why) => {
+                    w.tell(format!("{name}@{host} is not forked: {why}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fork(&mut self, title: &str, root: Node, window: &mut Window, cx: &mut Context<Self>) {
         log(&format!("layout {title}: forked"));
         let want = Want::New {
             name: None,

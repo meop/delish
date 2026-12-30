@@ -340,6 +340,7 @@ impl Workspace {
         let open_id = open.map(|i| self.open[i].id);
         let mut out = vec![
             self.row(&key, 1, has.then_some((folded, default)), p, cx)
+                .test_support()
                 .when(shown, |d| d.bg(rgb(p.raised)))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .child(
