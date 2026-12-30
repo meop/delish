@@ -625,11 +625,17 @@ impl Server {
             }
             Msg::List => {
                 // this host's own sessions as they are now, so a cwd moved since the last announcement shows
-                let mut entries: Vec<_> = self.dir.lock().unwrap().entries();
+                // one look at the directory, so a host heard is listed with its layouts
+                let (mut entries, mut layouts, heard) = {
+                    let dir = self.dir.lock().unwrap();
+                    (dir.entries(), dir.layouts(), dir.heard())
+                };
                 entries.retain(|e| e.host != self.me);
+                layouts.retain(|l| l.host != self.me);
+                layouts.extend(self.layouts.entries());
+                layouts.sort_by(|a, b| (&a.name, a.host).cmp(&(&b.name, b.host)));
                 entries.extend(self.hub.entries());
                 entries.sort_by(|a, b| (&a.name, a.host, a.sid).cmp(&(&b.name, b.host, b.sid)));
-                let layouts = self.layout_entries();
                 let mut names: Vec<(Key, String)> = entries
                     .iter()
                     .map(|e| e.host)
@@ -639,7 +645,6 @@ impl Server {
                 names.sort();
                 names.dedup();
                 let unreachable = self.unreachable();
-                let heard = self.dir.lock().unwrap().heard();
                 msg::write(
                     &mut w,
                     &Msg::Sessions {
