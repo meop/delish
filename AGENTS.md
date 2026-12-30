@@ -88,3 +88,4 @@ and changes in the commit that changes them.
 - The GUI's `e2e.rs` drives a headless window against a `delishd` run in the test process, with a temporary home. Each
   test holds `link::SOCKET` while it runs, since `DELISH_SOCKET` is one per process, and opens a layout of its own name.
   An element a test clicks needs `.test_support()`, which does nothing outside tests. Unix only: the shell is `/bin/sh`.
+  What they cannot see is checked by hand: `docs/GUI-CHECKS.md`, kept in step with the tests.
