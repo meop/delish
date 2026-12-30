@@ -1001,6 +1001,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(o) = oid.and_then(|id| self.open.iter().find(|o| o.id == id)) else {
+            // a window with no layout makes one for what is asked
+            if oid.is_none() {
+                let want = Want::New {
+                    name: None,
+                    host: None,
+                    root: None,
+                };
+                return self.open_layout(want, vec![target], window, cx);
+            }
             self.said = Some("no layout is open".into());
             cx.notify();
             return;
@@ -1392,23 +1401,16 @@ fn apps_shown(apps: u32) -> String {
     }
 }
 
-/// the layout a window with none named opens: this machine's that no window has, the one left last, else a new one
-fn default_layout(layouts: &[LayoutEntry], names: &[(Key, String)], here: &str) -> Want {
+/// the layout a window with none named opens: this machine's that no window has, the one left last
+fn default_layout(layouts: &[LayoutEntry], names: &[(Key, String)], here: &str) -> Option<Want> {
     layouts
         .iter()
         .filter(|l| l.apps == 0 && host_name(names, here, &l.host) == here)
         .max_by_key(|l| l.used)
-        .map_or(
-            Want::New {
-                name: None,
-                host: None,
-                root: None,
-            },
-            |l| Want::Join {
-                name: l.name.clone(),
-                host: Some(here.to_string()),
-            },
-        )
+        .map(|l| Want::Join {
+            name: l.name.clone(),
+            host: Some(here.to_string()),
+        })
 }
 
 /// the edit that puts a pane beside `at`
@@ -1622,16 +1624,18 @@ fn focus_instead(root: &Node, at: NodeId) -> Option<NodeId> {
         .or_else(|| first(root))
 }
 
-/// what the command line asks for: a layout to open, and sessions to put in it
+/// what the command line asks for: a layout to open, sessions to put in it, and whether to keep the terminal
 #[derive(Default)]
 struct Asked {
     layout: Option<Want>,
     targets: Vec<Target>,
+    foreground: bool,
 }
 
 const USAGE: &str = "usage: delish-gui [--layout name[@host]] [name][@host]... [-- command...]
 
   -l, --layout   the layout to open
+  --foreground   keep the terminal until the window closes
   -h, --help     print this
   -V, --version  print the version";
 
@@ -1653,6 +1657,10 @@ fn asked(args: Vec<String>) -> Result<Start, String> {
             "-h" | "--help" => return Ok(Start::Help),
             "-V" | "--version" => return Ok(Start::Version),
             "--layout" | "-l" => {}
+            "--foreground" => {
+                out.foreground = true;
+                continue;
+            }
             a if a.starts_with('-') => return Err(format!("{a} is not a flag")),
             _ => {}
         }
@@ -1702,6 +1710,48 @@ fn say(text: &str, code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// started from a terminal, the window runs on in a session of its own and the terminal is let go, as a Windows
+/// program's is
+#[cfg(unix)]
+fn detach() {
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // what a crash below Rust says, as a driver's abort, lands on the log
+    let err = std::fs::create_dir_all(delish::sock::dir())
+        .and_then(|_| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log::path())
+        })
+        .map_or_else(|_| Stdio::null(), Stdio::from);
+    let mut cmd = Command::new(exe);
+    cmd.arg("--foreground")
+        .args(std::env::args_os().skip(1))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err);
+    // SAFETY: setsid is async-signal-safe
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if cmd.spawn().is_ok() {
+        std::process::exit(0);
+    }
+}
+
 fn main() {
     let asked = match asked(std::env::args().skip(1).collect()) {
         Ok(Start::Open(a)) => a,
@@ -1716,6 +1766,10 @@ fn main() {
         ),
         Err(why) => say(&format!("delish-gui: {why}\n{USAGE}"), 2),
     };
+    #[cfg(unix)]
+    if !asked.foreground {
+        detach();
+    }
     log::start();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -1933,17 +1987,32 @@ fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspac
             Asked {
                 layout: Some(want),
                 targets,
+                ..
             } => w.open_layout(want, targets, window, cx),
             Asked {
                 layout: None,
                 targets,
+                ..
             } => {
                 // the layout to open is chosen from the listing
                 cx.spawn_in(window, async move |this, cx| {
                     let got = cx.background_executor().spawn(async { link::list() }).await;
                     let want = match got {
                         Ok(g) => default_layout(&g.layouts, &g.names, &g.here),
-                        Err(_) => Want::New {
+                        Err(e) if targets.is_empty() => {
+                            let _ = this.update(cx, |w, cx| {
+                                w.said = Some(format!("no delishd here: {e}"));
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(_) => None,
+                    };
+                    // sessions named need a layout to hold them; with none named the window opens empty
+                    let want = match want {
+                        Some(w) => w,
+                        None if targets.is_empty() => return,
+                        None => Want::New {
                             name: None,
                             host: None,
                             root: None,
@@ -2068,6 +2137,18 @@ mod tests {
     }
 
     #[test]
+    fn foreground_is_a_flag_before_a_command_and_a_word_of_it_after() {
+        assert!(opened(&["--foreground", "gumbo"]).foreground);
+        assert!(!opened(&["gumbo"]).foreground);
+        let after = opened(&["gumbo", "--", "fg", "--foreground"]);
+        assert!(!after.foreground);
+        assert_eq!(
+            shown(&["--foreground", "gumbo", "--", "fg", "--foreground"]),
+            ["run Some(\"gumbo\") None fg --foreground"]
+        );
+    }
+
+    #[test]
     fn a_command_after_the_last_opening_is_run_there_its_words_joined() {
         assert_eq!(
             shown(&["gumbo", "@felt", "--", "make", "-j", "4"]),
@@ -2120,7 +2201,7 @@ mod tests {
     }
 
     #[test]
-    fn with_no_layout_named_the_window_takes_this_machines_last_left_free_one_else_a_new_one() {
+    fn with_no_layout_named_the_window_takes_this_machines_last_left_free_one_else_none() {
         let names = vec![([2; 32], "metal".to_string())];
         let layouts = vec![
             entry("old", 1, 0, 10),
@@ -2130,15 +2211,12 @@ mod tests {
         ];
         assert_eq!(
             default_layout(&layouts, &names, "stone"),
-            Want::Join {
+            Some(Want::Join {
                 name: "last".into(),
                 host: Some("stone".into())
-            }
+            })
         );
-        assert!(matches!(
-            default_layout(&layouts[1..2], &names, "stone"),
-            Want::New { name: None, .. }
-        ));
+        assert_eq!(default_layout(&layouts[1..2], &names, "stone"), None);
         assert_eq!(
             listed_layouts(&layouts, &names, "stone", &[])[0],
             ListedLayout {

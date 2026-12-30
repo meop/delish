@@ -1,5 +1,5 @@
-//! The app's icon: built into the program on Windows, given to the window on X11, and on Linux put where a desktop
-//! finds it by the window's app id.
+//! The app's icon: built into the program on Windows, given to the window on X11, on Linux put where a desktop
+//! finds it by the window's app id, and given to the Dock on macOS, which takes one from an app bundle only.
 
 use std::sync::Arc;
 
@@ -52,9 +52,28 @@ fn built_in_place(exe: &std::path::Path) -> bool {
     exe.components().any(|c| c.as_os_str() == "target")
 }
 
-/// on Linux, the icon and desktop entry written to the user's share, each only when it differs, unless this is a build
-/// run from where it was built
+/// the app's icon in the Dock
+#[cfg(target_os = "macos")]
+fn dock() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(PNG)) else {
+        log("the icon: AppKit took no image from it");
+        return;
+    };
+    // SAFETY: on the main thread, as AppKit requires
+    unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image)) };
+}
+
+/// on macOS, the icon given to the Dock; on Linux, the icon and desktop entry written to the user's share, each only
+/// when it differs, unless this is a build run from where it was built
 pub fn install() {
+    #[cfg(target_os = "macos")]
+    dock();
     if !cfg!(target_os = "linux") {
         return;
     }

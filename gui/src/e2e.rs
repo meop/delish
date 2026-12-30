@@ -98,6 +98,7 @@ fn opened(
                     root: None,
                 }),
                 targets: Vec::new(),
+                foreground: true,
             },
             window,
             cx,
@@ -253,10 +254,14 @@ fn tabs_at(n: &Node) -> Option<(usize, usize)> {
 }
 
 #[gpui_kit::test]
-fn a_window_opened_with_nothing_asked_takes_a_layout_with_a_shell_in_it(cx: &mut TestAppContext) {
-    let (_, ws, _one) = opened(cx, None);
-    let w = ws.clone();
-    assert!(until(cx, move |cx| panes(&w, cx) >= 1), "no pane came");
+fn a_window_opened_with_nothing_asked_makes_no_layout(cx: &mut TestAppContext) {
+    let (_, _ws, _one) = opened(cx, None);
+    let before = layouts().len();
+    assert!(
+        !until_briefly(cx, move |_| layouts().len() > before),
+        "{:?}",
+        layouts()
+    );
 }
 
 #[gpui_kit::test]

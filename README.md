@@ -564,14 +564,18 @@ pane a session, kept by a host's `delishd` so another window, on any machine, ca
 like `delish`, to this machine's `delishd`. Not released yet; build and run it with
 
 ```sh
-cargo run -p delish-gui --release -- [--layout name[@host]] [name][@host]... [-- command...]
+cargo run -p delish-gui --release -- [--layout name[@host]] [--foreground] [name][@host]... [-- command...]
 ```
 
-With no `--layout` the window opens this machine's layout that no window has, the one left last, else a new one. Each
-session named is put in it beside the others; a command after `--` is for the last session named, opened running it.
-`--help` and `--version` print and exit, and a wrong command line prints why and the usage and exits 2, all without a
-window. On Windows, as a windowed program, it is not waited for: the text comes after the prompt, and the exit code is
-seen only through a pipe or `Start-Process -Wait`.
+With no `--layout` the window opens this machine's layout that no window has, the one left last, else none: New layout
+on the `layouts` heading's menu makes one, with a shell here in it. Each session named is put in the layout opened, or
+in a new one if there is none; a command after `--` is for the last session named, opened running it. `--help` and
+`--version` print and exit, and a wrong command line prints why and the usage and exits 2, all without a window.
+
+Started from a terminal, the window does not hold it: on Windows, as a windowed program, it is not waited for (the text
+comes after the prompt, and the exit code is seen only through a pipe or `Start-Process -Wait`); on Linux and macOS it
+runs on in a session of its own, its errors on its log, and the terminal is free at once. `--foreground` keeps it on the
+terminal until the window closes, as a program run there is.
 
 The window draws its own title bar: the top row holds the side panel's button, which hides it and shows it again, then
 `☰`, then the layouts' tabs, and on Windows and Linux minimize, maximize and close (macOS keeps its traffic lights
@@ -598,7 +602,7 @@ The window keeps its place, its size, whether it is maximized and the side panel
 place no longer fits it, the window opens centered, at the largest of 1920x1080, 1600x900 and 1280x720 that fits in 80%
 of the screen. Double-click the side panel's edge to give it its first width again. On Linux the window writes its icon
 and a desktop entry (`delish-gui`) under `~/.local/share` when they differ (a build run from its `target` folder leaves
-them be), so a Wayland desktop shows it with its icon.
+them be), so a Wayland desktop shows it with its icon. On macOS it gives the Dock its icon once it starts.
 
 The side panel is two trees alike, each row folding what it holds. `layouts` has every layout on every host: one open in
 the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and
