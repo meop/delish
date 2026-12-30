@@ -357,7 +357,7 @@ impl Workspace {
             return;
         }
         let said = std::mem::take(&mut self.said);
-        if !look::get(cx).alerts {
+        if !look::get(cx).log_alerts {
             return;
         }
         window.defer(cx, move |window, cx| {

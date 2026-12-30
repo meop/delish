@@ -1,6 +1,6 @@
 //! How the window looks: a theme for it and its terminals, light, dark or as the system is, the terminals' font and
-//! size, the side panel's side, and whether alerts pop up. They are settings, in `~/.delish/gui.toml`, which the menu writes and anything else
-//! may: the window takes an edit to the file as it comes.
+//! size, the side panel's side, and whether what the window says pops up as an alert. They are settings, in
+//! `~/.delish/gui.toml`, which the menu writes and anything else may: the window takes an edit to the file as it comes.
 
 use std::collections::BTreeMap;
 
@@ -192,7 +192,7 @@ pub struct Look {
     pub size: u32,
     pub side: Side,
     /// whether what the window says pops up at its top right, besides going on the log
-    pub alerts: bool,
+    pub log_alerts: bool,
     /// the keys `[keys]` changes from their defaults, as written there
     pub changed: BTreeMap<String, Vec<String>>,
     /// the keys in force
@@ -212,7 +212,7 @@ impl Default for Look {
             font: None,
             size: if cfg!(target_os = "macos") { 14 } else { 10 },
             side: Side::Left,
-            alerts: false,
+            log_alerts: false,
             changed: BTreeMap::new(),
             keys: Keys::new(&BTreeMap::new(), cfg!(target_os = "macos")),
             family: "monospace".into(),
@@ -294,8 +294,8 @@ pub fn parse(text: &str) -> Look {
         Some("right") => l.side = Side::Right,
         _ => {}
     }
-    if let Some(n) = t.get("alerts").and_then(|v| v.as_bool()) {
-        l.alerts = n;
+    if let Some(n) = t.get("log_alerts").and_then(|v| v.as_bool()) {
+        l.log_alerts = n;
     }
     l.changed = keys::changed(t.get("keys"));
     l.keys = Keys::new(&l.changed, cfg!(target_os = "macos"));
@@ -321,7 +321,7 @@ pub fn shown(l: &Look) -> String {
     }
     kv.push(("size", i64::from(l.size).into()));
     kv.push(("side", side.into()));
-    kv.push(("alerts", l.alerts.into()));
+    kv.push(("log_alerts", l.log_alerts.into()));
     let mut out = lines_of(kv);
     if !l.changed.is_empty() {
         let keys = l
@@ -636,12 +636,12 @@ mod tests {
             font: Some("Hack Nerd Font Mono".into()),
             size: 16,
             side: Side::Right,
-            alerts: true,
+            log_alerts: true,
             ..Look::default()
         };
         assert_eq!(parse(&shown(&l)), l);
         let odd = parse(
-            "theme = \"dim\"\ndark = \"Paisley\"\nsize = 99\nfont = \"\"\nnonsense = 1\nside = \"up\"\nalerts = \"yes\"\n",
+            "theme = \"dim\"\ndark = \"Paisley\"\nsize = 99\nfont = \"\"\nnonsense = 1\nside = \"up\"\nlog_alerts = \"yes\"\n",
         );
         assert_eq!(odd, Look::default());
         assert_eq!(
@@ -696,7 +696,7 @@ mod tests {
                 size: 10,
                 ..Look::default()
             }),
-            "theme = \"system\"\ndark = \"Tokyo Night Night\"\nlight = \"Tokyo Night Day\"\nfont = \"Hack Nerd Font Mono\"\nsize = 10\nside = \"left\"\nalerts = false\n"
+            "theme = \"system\"\ndark = \"Tokyo Night Night\"\nlight = \"Tokyo Night Day\"\nfont = \"Hack Nerd Font Mono\"\nsize = 10\nside = \"left\"\nlog_alerts = false\n"
         );
     }
 

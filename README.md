@@ -583,8 +583,8 @@ The window draws its own title bar: the top row holds the side panel's button, w
 there). With the panel on the right, its two buttons go to the right, the other way round. Drag the row's empty room to
 move the window; click it twice to maximize. `☰` has Theme (System, Dark or Light), Theme dark and Theme light (the
 colors drawn in each: Tokyo Night Day, Moon, Night and Storm), Font (this machine's monospaced families), Font size (in
-points, as other terminals count them), Panel (Left or Right), Alerts, Log and About. With Alerts checked, what the
-window has to say (a join that failed, a host out of reach and back, a session closed by another) pops up at its top
+points, as other terminals count them), Panel (Left or Right), Log alerts, Log and About. With Log alerts checked, what
+the window has to say (a join that failed, a host out of reach and back, a session closed by another) pops up at its top
 right and goes after five seconds; it is off at first. Everything said goes on the log either way, and Log shows it over
 the window, oldest first in local time, the last thousand lines found by what is typed in its search.
 
@@ -599,7 +599,7 @@ light = "Tokyo Night Day"
 font = "Hack Nerd Font Mono"
 size = 10
 side = "left"
-alerts = false
+log_alerts = false
 ```
 
 The window keeps its place, its size, whether it is maximized and the side panel's width as last dragged apart, in

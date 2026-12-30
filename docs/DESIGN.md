@@ -203,21 +203,21 @@ dropped so nothing a client names can forge a line.
   tree's shares say it is so already (within rounding), or when there is no such split: the shares are the owner's
   numbers, not pixels measured.
 - **What the window says** (a join that failed, an edit refused, a layout's host lost and back, delishd out of reach and
-  back, a session closed by another) is told once: it goes on the log, and with `alerts` on it pops up at the top right
-  as gpui-component's notifications do, stacked, gone after 5 s. Off by default, since the log keeps it all and a pop-up
-  over the terminal is in the way. A line under the layout was dropped: it took room, and once clicked away it was gone.
-  Log in `☰` shows the log (`logview.rs`) in a dialog like About: both files read when it opens, oldest first, each time
-  local (jiff, already in the build), searched by every word typed, case let go; the last 1000 lines found are drawn, so
-  a 2 MB log never makes a frame of 20,000 rows.
+  back, a session closed by another) is told once: it goes on the log, and with `log_alerts` on it pops up at the top
+  right as gpui-component's notifications do, stacked, gone after 5 s. Off by default, since the log keeps it all and a
+  pop-up over the terminal is in the way. A line under the layout was dropped: it took room, and once clicked away it
+  was gone. Log in `☰` shows the log (`logview.rs`) in a dialog like About: both files read when it opens, oldest first,
+  each time local (jiff, already in the build), searched by every word typed, case let go; the last 1000 lines found are
+  drawn, so a 2 MB log never makes a frame of 20,000 rows.
 - **Menus and dialogs** are gpui-component's. The window has no menu bar: `☰` holds what has no place to right-click
-  (the theme, its two colors, the font, the panel's side, alerts, the log, About), and a right click holds the rest: a
-  new layout on the `layouts` heading, new shells on `sessions`, on a host, on an open layout's row and on an empty
-  layout's room, which has no pane to ask; with no layout open, that room has New layout. The room says nothing, joining
-  or empty: a hint sitting there is noise once known, and what went wrong is told. There is no `+`: a second way to the
-  same thing. Only a close asks first; a leave loses nothing, so it does not. A close's dialog is its title alone, a
-  guard against a slip: the user knows what close does after once, and being told each time is noise. macOS keeps its
-  own bar, with Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is open (gpui
-  draws tooltips above everything): a menu's builder marks it open until it is dismissed.
+  (the theme, its two colors, the font, the panel's side, the log and its alerts, About), and a right click holds the
+  rest: a new layout on the `layouts` heading, new shells on `sessions`, on a host, on an open layout's row and on an
+  empty layout's room, which has no pane to ask; with no layout open, that room has New layout. The room says nothing,
+  joining or empty: a hint sitting there is noise once known, and what went wrong is told. There is no `+`: a second way
+  to the same thing. Only a close asks first; a leave loses nothing, so it does not. A close's dialog is its title
+  alone, a guard against a slip: the user knows what close does after once, and being told each time is noise. macOS
+  keeps its own bar, with Quit. Keys stay the window's own, caught before the pane. No tooltip is drawn while a menu is
+  open (gpui draws tooltips above everything): a menu's builder marks it open until it is dismissed.
 - **Keys** (`keys.rs`) are caught before the pane: ghostty's defaults, as the terminals beside it are, with Windows
   Terminal's Ctrl+Alt and a digit for a tab by number (Alt and a digit is a shell's, as Ctrl+Shift+arrows are). Focus
   goes by direction, to the pane whose side faces the focused one and shares most of its span, as both terminals do, not
