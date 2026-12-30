@@ -1997,17 +1997,10 @@ fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspac
                 // the layout to open is chosen from the listing
                 cx.spawn_in(window, async move |this, cx| {
                     let got = cx.background_executor().spawn(async { link::list() }).await;
-                    let want = match got {
-                        Ok(g) => default_layout(&g.layouts, &g.names, &g.here),
-                        Err(e) if targets.is_empty() => {
-                            let _ = this.update(cx, |w, cx| {
-                                w.said = Some(format!("no delishd here: {e}"));
-                                cx.notify();
-                            });
-                            return;
-                        }
-                        Err(_) => None,
-                    };
+                    // a delishd out of reach is the status row's already, from the side panel's listing
+                    let want = got
+                        .ok()
+                        .and_then(|g| default_layout(&g.layouts, &g.names, &g.here));
                     // sessions named need a layout to hold them; with none named the window opens empty
                     let want = match want {
                         Some(w) => w,
