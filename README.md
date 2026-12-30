@@ -406,10 +406,11 @@ terminal shows them, the same in every terminal at every size.
 - What a program asks its terminal is answered by delish's own screen, never by the client's terminal: the cursor's
   position, the device attributes, the colours (`OSC 4`, `10`, `11`; a dark theme with xterm's palette unless the
   program set them), the window's size in cells and pixels.
-- A program follows the theme of the terminal or the GUI window it is shown in, light or dark, when it asks (`CSI ? 996
-  n`, and reports as it changes with mode 2031). With clients in two themes, the one that last said its theme or was
-  typed in is the theme. A terminal without mode 2031 (Windows Terminal, Konsole, Terminal.app) says nothing, and a
-  program asking is not answered.
+- A program is told whether the system it is shown on is in light or dark mode, as the terminal or the GUI window there
+  says, when it asks (`CSI ? 996 n`, and reports as it changes with mode 2031); which theme it draws in each mode is its
+  own. With clients on systems in two modes, the one that last said its mode or was typed in is the mode. ghostty says
+  it only with a theme set for each mode (`theme = light:…,dark:…`, the same one for both to keep it). A terminal
+  without mode 2031 (Windows Terminal, Konsole, Terminal.app) says nothing, and a program asking is not answered.
 - A session on pipes is not drawn: its output is byte for byte, as above.
 - A 4 MB window of output is kept, numbered by offset, and each client acknowledges what it has.
 - With no client attached, a session on a pty keeps running; its output keeps the screen current and is otherwise

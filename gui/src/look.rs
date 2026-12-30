@@ -517,7 +517,13 @@ pub fn palette(cx: &App) -> &'static Palette {
     &THEMES[drawn(cx)]
 }
 
-/// the system's appearance, as a window has it; one following it is themed again when it changes
+/// whether the system draws its windows dark, once a window has said
+pub fn system_dark(cx: &App) -> Option<bool> {
+    cx.try_global::<SystemDark>().map(|d| d.0)
+}
+
+/// the system's appearance, as a window has it; one following it is themed again when it changes, and every window is
+/// drawn again, for its panes to tell their sessions
 pub fn system(a: WindowAppearance, cx: &mut App) {
     let dark = matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark);
     if cx.try_global::<SystemDark>().is_some_and(|d| d.0 == dark) {
@@ -527,8 +533,8 @@ pub fn system(a: WindowAppearance, cx: &mut App) {
     cx.set_global(SystemDark(dark));
     if drawn(cx) != was {
         themed(cx);
-        cx.refresh_windows();
     }
+    cx.refresh_windows();
 }
 
 /// a setting changed, kept, and every window drawn again with it

@@ -90,14 +90,15 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
   screen and never passed to a client; what it tells its terminal (title, bell, clipboard, hyperlinks, cursor shape) is
   passed to every client. A pty session's command gets `TERM=xterm-256color` and `COLORTERM=truecolor`, whatever the
   client has.
-- **The theme is the client's** (mode 2031), the one exception: a client's terminal reports its light or dark theme as
-  input (`CSI ? 997 ; 1|2 n`), which the hub takes out of the keys and keeps with the screen, so it is no message of its
-  own; protocol 15 keeps a client from an older hub, whose program would get the reports as keys. The TUI client turns
-  the reports on while it is attached and asks again on each attach; a GUI pane says its window's theme as it changes.
-  The screen answers `CSI ? 996 n` and tells a program that set `?2031` of each change; with clients in two themes, the
-  one that last said or typed wins, as the program follows the screen the user is at. alacritty has neither, so the
-  hub's scan of the output reads `?2031` and `?996`, each applied in its place among the bytes, and fixes alacritty's
-  DECRQM answer for 2031. A pipes session's input is never scanned.
+- **The system's mode is the client's** (mode 2031), the one exception: a client's terminal reports its system's light
+  or dark mode, not the theme it draws, as input (`CSI ? 997 ; 1|2 n`), which the hub takes out of the keys and keeps
+  with the screen, so it is no message of its own; protocol 15 keeps a client from an older hub, whose program would get
+  the reports as keys. The TUI client turns the reports on while it is attached and asks again on each attach; a GUI
+  pane says its system's mode as it changes, whatever theme it draws for it, as a terminal does, so that each program
+  picks its own theme for each mode. The screen answers `CSI ? 996 n` and tells a program that set `?2031` of each
+  change; with clients on systems in two modes, the one that last said or typed wins, as the program follows the screen
+  the user is at. alacritty has neither, so the hub's scan of the output reads `?2031` and `?996`, each applied in its
+  place among the bytes, and fixes alacritty's DECRQM answer for 2031. A pipes session's input is never scanned.
 - **Selection, scrollback and copy are the hub's.** A client forwards SGR mouse reports; the hub selects, scrolls and
   copies with OSC 52, which the client puts on its clipboard. Every client gets them without code of its own.
 - **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it. A hidden client (a GUI pane in
