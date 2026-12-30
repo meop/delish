@@ -1411,7 +1411,7 @@ impl Server {
     fn prune_layouts(&self) {
         let gone = {
             let dir = self.dir.lock().unwrap();
-            self.layouts.prune(|sid, host| {
+            self.layouts.prune(unix_secs(), |sid, host| {
                 if host == &self.me {
                     return match self.hub.by_sid(sid) {
                         Some(_) => Known::There,

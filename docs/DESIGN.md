@@ -336,7 +336,8 @@ panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in pro
   owner, which carries only the tree.
 - **A pane goes only when its session's host says the session ended**: its own hub for its own sessions, another host's
   announcement for the rest, and only after that host has once listed the session, since one just opened may not be
-  listed yet. A host out of reach says nothing, so its panes stay.
+  listed yet, or has gone 90 seconds heard from without listing it, so a session that ended before it was ever listed
+  does not keep its pane for good. A host out of reach says nothing, so its panes stay.
 - **Nothing closes by default.** An app leaving leaves the layout as it is, for anyone to join. `close --layout` removes
   it and tells every app joined; its sessions keep running, as closing a pane does.
 - **A fork** is a new layout seeded with a copy of another's nodes (`LayoutNew`'s `root`), ids made anew, following the

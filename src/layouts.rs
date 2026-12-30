@@ -23,7 +23,14 @@ struct Held {
     apps: Vec<App>,
     /// the panes' sessions their hosts have listed: one never listed may be too new to be, so is not taken for ended
     seen: HashSet<Sid>,
+    /// since when each pane's session never listed has gone unlisted by its host, heard from
+    unlisted: HashMap<Sid, u64>,
 }
+
+/// how long a session its host has never listed may go unlisted before its panes go: longer than a host's
+/// announcements take to bring a session just opened, so a session that ended before it was ever listed does not
+/// keep its pane for good
+pub const UNLISTED_FOR: u64 = 90;
 
 /// what an app joined to a layout gets: its id, its first view, and every one after
 pub struct Joined {
@@ -88,6 +95,7 @@ impl Layouts {
                 used: now,
                 apps: Vec::new(),
                 seen: HashSet::new(),
+                unlisted: HashMap::new(),
             },
         );
         Ok((lid, name))
@@ -256,8 +264,9 @@ impl Layouts {
         Ok(())
     }
 
-    /// panes taken out whose sessions' hosts say they ended, once those hosts have listed them; returns how many
-    pub fn prune(&self, known: impl Fn(&Sid, &Key) -> Known) -> usize {
+    /// panes taken out whose sessions' hosts say they ended, once those hosts have listed them or have gone
+    /// `UNLISTED_FOR` seconds without; returns how many
+    pub fn prune(&self, now: u64, known: impl Fn(&Sid, &Key) -> Known) -> usize {
         let mut held = self.held.lock().unwrap();
         let mut gone = 0;
         let lids: Vec<Lid> = held.keys().copied().collect();
@@ -268,17 +277,30 @@ impl Layouts {
                 match known(&l.sid, &l.host) {
                     Known::There => {
                         h.seen.insert(l.sid);
+                        h.unlisted.remove(&l.sid);
                     }
                     Known::Ended if h.seen.contains(&l.sid) => ended.push(l.sid),
-                    _ => {}
+                    Known::Ended => {
+                        let since = *h.unlisted.entry(l.sid).or_insert(now);
+                        if now.saturating_sub(since) >= UNLISTED_FOR {
+                            ended.push(l.sid);
+                        }
+                    }
+                    Known::Unknown => {
+                        h.unlisted.remove(&l.sid);
+                    }
                 }
             }
+            let sids: HashSet<Sid> = h.tree.leaves().iter().map(|(_, l)| l.sid).collect();
+            h.unlisted.retain(|sid, _| sids.contains(sid));
             if ended.is_empty() {
                 continue;
             }
+            ended.dedup();
             for sid in &ended {
                 let _ = h.tree.apply(Edit::Ended { sid: *sid });
                 h.seen.remove(sid);
+                h.unlisted.remove(sid);
             }
             gone += ended.len();
             self.push(&lid, h);
@@ -435,25 +457,54 @@ mod tests {
         let _ = ls.edit(&lid, app.app, split(None, 1));
         let _ = ls.edit(&lid, app.app, split(None, 2));
         assert_eq!(
-            ls.prune(|_, _| Known::Ended),
+            ls.prune(0, |_, _| Known::Ended),
             0,
             "never listed: maybe too new"
         );
-        assert_eq!(ls.prune(|_, _| Known::Unknown), 0);
-        assert_eq!(ls.prune(|_, _| Known::There), 0);
+        assert_eq!(ls.prune(0, |_, _| Known::Unknown), 0);
+        assert_eq!(ls.prune(0, |_, _| Known::There), 0);
         assert_eq!(
-            ls.prune(|_, _| Known::Unknown),
+            ls.prune(0, |_, _| Known::Unknown),
             0,
             "out of reach is not ended"
         );
         assert_eq!(
-            ls.prune(|sid, _| if sid[0] == 1 {
+            ls.prune(0, |sid, _| if sid[0] == 1 {
                 Known::Ended
             } else {
                 Known::There
             }),
             1
         );
+        let last = std::iter::from_fn(|| app.rx.try_recv().ok())
+            .last()
+            .unwrap();
+        assert_eq!(labels(&last), ["s2"]);
+    }
+
+    #[test]
+    fn a_pane_whose_session_its_host_never_lists_goes_after_a_while() {
+        let ls = Layouts::new([7; 32], "stone".into());
+        let lid = made(&ls, "work");
+        let app = ls.join(&lid, &[]).unwrap();
+        let _ = ls.edit(&lid, app.app, split(None, 1));
+        let _ = ls.edit(&lid, app.app, split(None, 2));
+        let only_2 = |sid: &Sid, _: &Key| {
+            if sid[0] == 2 {
+                Known::There
+            } else {
+                Known::Ended
+            }
+        };
+        assert_eq!(ls.prune(100, only_2), 0, "maybe too new to be listed");
+        assert_eq!(ls.prune(100 + UNLISTED_FOR - 1, only_2), 0);
+        assert_eq!(
+            ls.prune(150, |_, _| Known::Unknown),
+            0,
+            "its host not heard: the wait starts again"
+        );
+        assert_eq!(ls.prune(160, only_2), 0);
+        assert_eq!(ls.prune(160 + UNLISTED_FOR, only_2), 1);
         let last = std::iter::from_fn(|| app.rx.try_recv().ok())
             .last()
             .unwrap();
