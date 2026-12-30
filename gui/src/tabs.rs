@@ -41,6 +41,17 @@ pub fn keep(lid: &Lid, shown: &Shown) {
     }
 }
 
+/// a layout closed, its tabs let go
+pub fn forget(lid: &Lid) {
+    let p = path();
+    let mut all = read(&p);
+    if all.remove(&key(lid)).is_some()
+        && let Err(e) = write(&p, all)
+    {
+        log(&format!("a closed layout's tabs are not let go: {e}"));
+    }
+}
+
 /// each layout by its key: when it was kept, as a count, and its groups
 fn read(p: &Path) -> HashMap<String, (i64, Shown)> {
     let Ok(t) = std::fs::read_to_string(p) else {

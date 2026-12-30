@@ -424,6 +424,39 @@ fn two_windows_on_a_layout_show_their_own_tabs_and_one_closed_gives_way_in_the_o
 }
 
 #[gpui_kit::test]
+fn a_session_put_in_a_tab_beside_the_focused_pane_is_shown_and_takes_focus(
+    cx: &mut TestAppContext,
+) {
+    let (w, ws, _one) = ready(cx, "e2e-put-shown");
+    press(cx, w, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &ws, 2);
+    press(cx, w, "ctrl-alt-1", "cmd-1");
+    let shown =
+        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
+    let w2 = ws.clone();
+    assert!(until(cx, move |cx| shown(&w2, cx) == Some((0, 2))));
+    let before = pane_ids(&ws, cx);
+    let leaf = cx.update(|cx| {
+        let r = ws.read(cx).shown_root().unwrap();
+        r.leaves()[0].1.clone()
+    });
+    ws.update(cx, |w, cx| w.add_listed(leaf, crate::Place::Tab, cx));
+    panes_come(cx, &ws, 3);
+    let new = *pane_ids(&ws, cx)
+        .iter()
+        .find(|id| !before.contains(id))
+        .unwrap();
+    let w2 = ws.clone();
+    assert!(
+        until(cx, move |cx| shown(&w2, cx) == Some((1, 3))
+            && w2.read(cx).cur().and_then(|o| o.focused) == Some(new)),
+        "the tab put beside the focused pane shown, and focused: {:?} {}",
+        cx.update(|cx| ws.read(cx).cur().and_then(|o| o.focused)),
+        tree(&ws, cx)
+    );
+}
+
+#[gpui_kit::test]
 fn a_layout_opened_again_shows_the_tabs_it_showed_on_this_machine(cx: &mut TestAppContext) {
     let (a, wa, _one) = ready(cx, "e2e-tabs-kept");
     press(cx, a, "ctrl-shift-t", "cmd-t");
@@ -442,6 +475,13 @@ fn a_layout_opened_again_shows_the_tabs_it_showed_on_this_machine(cx: &mut TestA
         view.root.as_ref().and_then(tabs_at),
         Some((1, 2)),
         "the owner's is the tab put last"
+    );
+    right_click(cx, a, ("layout-tab", 0usize));
+    pick(cx, a, "Leave");
+    let wa2 = wa.clone();
+    assert!(
+        until(cx, move |cx| wa2.read(cx).cur().is_none()),
+        "a let it go"
     );
     let (_b, wb) = another(
         cx,

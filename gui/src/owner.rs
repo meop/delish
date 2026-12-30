@@ -58,6 +58,8 @@ pub struct View {
     pub name: String,
     pub host: String,
     pub root: Option<Node>,
+    /// how many of this window's edits the owner has taken
+    pub done: u64,
 }
 
 pub enum Heard {
@@ -106,12 +108,14 @@ fn joining(want: Want) -> Result<(View, Held), String> {
             name,
             host,
             root,
+            done,
             ..
         }) => View {
             lid,
             name,
             host,
             root,
+            done,
         },
         Some(Msg::Error(why) | Msg::Lost { why }) => return Err(why),
         Some(other) => return Err(format!("delishd answered with {other:?}")),
@@ -132,12 +136,14 @@ fn joining(want: Want) -> Result<(View, Held), String> {
                     name,
                     host,
                     root,
+                    done,
                     ..
                 } => Heard::View(View {
                     lid,
                     name,
                     host,
                     root,
+                    done,
                 }),
                 Msg::Unedited { why, edit } => Heard::Unedited(why, edit),
                 Msg::Closed { by } => break Heard::Closed(by),

@@ -94,7 +94,8 @@ How hosts are found, connected and routed is in the README ([The graph](../READM
   copies with OSC 52, which the client puts on its clipboard. Every client gets them without code of its own.
 - **The smallest client's size** is the session's, as tmux does; `-s` (solo) settles it. A hidden client (a GUI pane in
   a tab not shown) is left out while any client is shown: it draws nothing, and its last size, kept from another layout
-  of its window, would shrink the session for the windows showing it.
+  of its window, would shrink the session for the windows showing it. A pane shown again sends its size before it says
+  it is shown, so the session never takes the size it had there.
 - **Prompt marks** come from delish's own hooks in the shells it starts (zsh through `ZDOTDIR`, pwsh after the profile;
   nushell marks itself), never from the user's dotfiles, so a terminal's own shell integration is never doubled.
 - **Each session in a cgroup of its own** on Linux: started through `systemd-run --user --scope` under `delish.slice`
@@ -246,12 +247,14 @@ dropped so nothing a client names can forge a line.
 - **Which tab each group shows is the window's, as its focus is.** A layout is shared by every window on it to be worked
   in, so one host types in one tab while another types in another; a switch shown in every window took that away, and
   protocol 14 dropped `Show`. A window keeps the tab it shows in each group, by id and place, over each view; a tab gone
-  gives way to the one in its place, as the owner's own does. What its own edits put in or moved it shows once a view
-  has it there: a session in a pane new to the view, a node somewhere else than it was. It goes by what it asked for,
-  not by what the owner's `active` did, so another window's edit made at the same time is never taken for its own. A
-  group new to the window shows the tab holding a pane it showed, as when a tab is put beside a pane, else the owner's
-  `active`, which is now only where a window new to a group starts. A pane given focus, or moved with focus, shows its
-  tabs.
+  gives way to the one in its place, as the owner's own does. What its own edits put in or moved it shows in the view
+  that edit made, and gives it focus when its tab hides the focused pane: each view counts the app's edits the owner has
+  taken (`Layout`'s `done`, since protocol 14), so another window's edit made at the same time is never taken for its
+  own, and an edit that changed nothing is let go with its view. A group new to the window shows the tab holding a pane
+  it showed, as when a tab is put beside a pane, else the owner's `active`, which is now only where a window new to a
+  group starts. What each group shows is kept on the machine (`gui-tabs.toml`) as a window lets the layout go, closes or
+  quits, not on each switch: the window that lets it go last decides what the next to open it shows; a layout closed is
+  let go from it. A pane given focus, or moved with focus, shows its tabs.
 - **Each level is marked its own way:** the layout shown in bold, the tab shown in the background of what it holds, the
   focused pane by its title in the accent color, on its bar or its tab alike. One mark for all three (a raised
   background on a pane's bar, or on its tab when it is one) left a user working out whether a tab or a pane was meant.

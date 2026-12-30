@@ -215,9 +215,6 @@ enum Made {
     Node(NodeId),
 }
 
-/// the puts a window waits to see, the oldest let go past it, as an edit the owner never made
-const PUTS_KEPT: usize = 8;
-
 /// a layout open in the window, in a tab of its own
 struct Open {
     /// this window's own for it, never used again: an answer about a layout let go finds none
@@ -241,8 +238,10 @@ struct Open {
     /// the tab each group shows in this window and where it was, by the group's id: which tab is shown is each window's
     /// own
     shown: HashMap<NodeId, (NodeId, usize)>,
-    /// what this window's edits put in or moved, shown once a view has it there
-    puts: Vec<Made>,
+    /// what this window's edits put in or moved, by the edit's number, shown by the view that edit made
+    puts: Vec<(u64, Made)>,
+    /// how many edits this window has sent
+    sent: u64,
     /// `shown` as this machine keeps it for the layout
     kept: tabs::Shown,
     /// the groups holding the focused pane in the last view and their panes, nearest last, to focus one near it once
@@ -265,24 +264,18 @@ impl Open {
             following: Vec::new(),
             shown: HashMap::new(),
             puts: Vec::new(),
+            sent: 0,
             kept: HashMap::new(),
             trail: Vec::new(),
         }
     }
 
-    /// a view from the owner, each group on the tab this window shows there
-    fn take(&mut self, view: owner::View) {
+    /// a view from the owner, each group on the tab this window shows there, and what its own edits put in or
+    /// moved shown; the last node shown so, if any
+    fn take(&mut self, view: owner::View) -> Option<NodeId> {
         let before: HashSet<NodeId> = self.root().map_or_else(HashSet::new, |r| {
             r.leaves().into_iter().map(|(id, _)| id).collect()
         });
-        let moved: HashMap<NodeId, Spot> = self
-            .puts
-            .iter()
-            .filter_map(|p| match p {
-                Made::Node(id) => self.root().map(|r| (*id, spot(r, *id))),
-                Made::Session(_) => None,
-            })
-            .collect();
         if let (Some(r), Some(f)) = (self.root(), self.focused) {
             self.trail = above(r, f)
                 .into_iter()
@@ -298,9 +291,10 @@ impl Open {
                 .filter(|id| !hidden.contains(id))
                 .collect()
         });
+        let done = view.done;
         self.view = Some(view);
         self.keep_shown(&seen);
-        self.show_puts(&before, &moved);
+        self.show_puts(done, &before)
     }
 
     /// each group of a new view on the tab this window showed. A group whose tab is gone goes to the one in its place;
@@ -343,34 +337,32 @@ impl Open {
         }
     }
 
-    /// what this window put in or moved shown, once the view has it: a session in a pane new to the view, or a node
-    /// somewhere else than it was (`was`, the groups above each node before)
-    fn show_puts(&mut self, before: &HashSet<NodeId>, was: &HashMap<NodeId, Spot>) {
-        let Some(r) = self.view.as_ref().and_then(|v| v.root.as_ref()) else {
-            return;
-        };
-        let mut found = Vec::new();
-        self.puts.retain(|p| {
-            let at = match *p {
+    /// what the edits the view answers (`done`, as the owner counts this window's) put in or moved shown: a session
+    /// in a pane new to the view, a node moved; the last of them
+    fn show_puts(&mut self, done: u64, before: &HashSet<NodeId>) -> Option<NodeId> {
+        let (answered, waiting): (Vec<_>, Vec<_>) =
+            self.puts.drain(..).partition(|(n, _)| *n <= done);
+        self.puts = waiting;
+        let r = self.view.as_ref().and_then(|v| v.root.as_ref())?;
+        let found: Vec<NodeId> = answered
+            .into_iter()
+            .filter_map(|(_, m)| match m {
                 Made::Session(sid) => r
                     .leaves()
                     .into_iter()
                     .find(|(id, l)| l.sid == sid && !before.contains(id))
                     .map(|(id, _)| id),
-                Made::Node(id) => r
-                    .find(id)
-                    .is_some_and(|_| was.get(&id) != Some(&spot(r, id)))
-                    .then_some(id),
-            };
-            found.extend(at);
-            at.is_none()
-        });
-        for id in found {
+                Made::Node(id) => r.find(id).map(|n| n.id),
+            })
+            .collect();
+        for &id in &found {
             self.reveal(id);
         }
+        found.last().copied()
     }
 
-    /// `shown` kept on this machine, when it changed
+    /// `shown` kept on this machine when it changed, as the window lets the layout go: the window that lets it go last
+    /// decides what the next to open it shows
     fn keep_tabs(&mut self) {
         if let Some(v) = &self.view
             && self.shown != self.kept
@@ -440,17 +432,16 @@ impl Open {
     fn edit(&mut self, e: Edit) -> Result<(), String> {
         match &self.held {
             Some(h) => {
-                let put = match &e {
+                self.sent += 1;
+                let made = match &e {
                     Edit::Split { leaf, .. } | Edit::Tab { leaf, .. } => {
                         Some(Made::Session(leaf.sid))
                     }
                     Edit::Move { node, .. } => Some(Made::Node(*node)),
                     _ => None,
                 };
-                if let Some(p) = put {
-                    self.puts.push(p);
-                    let over = self.puts.len().saturating_sub(PUTS_KEPT);
-                    self.puts.drain(..over);
+                if let Some(m) = made {
+                    self.puts.push((self.sent, m));
                 }
                 h.edit(e);
                 Ok(())
@@ -461,6 +452,7 @@ impl Open {
 
     /// its panes leave their sessions, which run on
     fn let_go(&mut self, cx: &mut App) {
+        self.keep_tabs();
         self.held = None;
         let adopted = self.adopt.drain(..).map(|a| a.pane);
         for pane in self.panes.drain().map(|(_, p)| p).chain(adopted) {
@@ -724,6 +716,13 @@ impl Workspace {
         self.open.iter_mut().find(|o| o.id == id)
     }
 
+    /// each open layout's tabs kept on this machine
+    fn keep_tabs(&mut self) {
+        for o in &mut self.open {
+            o.keep_tabs();
+        }
+    }
+
     fn shown_root(&self) -> Option<Node> {
         self.cur().and_then(|o| o.root().cloned())
     }
@@ -901,6 +900,7 @@ impl Workspace {
         let heard = held.heard.clone();
         let Some(o) = self.by(id) else { return };
         o.held = Some(held);
+        (o.sent, o.puts) = (0, Vec::new());
         if o.away.take().is_some() {
             let back = format!("{} is back", o.title());
             self.tell(back);
@@ -937,7 +937,7 @@ impl Workspace {
             owner::Heard::Unedited(why, edit) => {
                 log(&format!("an edit was refused: {why}: {edit:?}"));
                 if let Some(o) = self.by(id) {
-                    o.puts.retain(|p| match (*p, &edit) {
+                    o.puts.retain(|(_, p)| match (*p, &edit) {
                         (Made::Session(sid), Edit::Split { leaf, .. } | Edit::Tab { leaf, .. }) => {
                             sid != leaf.sid
                         }
@@ -961,6 +961,12 @@ impl Workspace {
             owner::Heard::Closed(by) => {
                 let name = self.by(id).map(|o| o.title()).unwrap_or_default();
                 log(&format!("layout {name} closed by {by}"));
+                if let Some(o) = self.by(id) {
+                    if let Some(v) = &o.view {
+                        tabs::forget(&v.lid);
+                    }
+                    o.kept = o.shown.clone();
+                }
                 self.drop_layout(id, cx);
                 self.show_layout(self.shown, window, cx);
                 self.tell(format!("{name} was closed by {by}"));
@@ -1081,7 +1087,7 @@ impl Workspace {
             o.shown = tabs::kept(&view.lid);
             o.kept = o.shown.clone();
         }
-        o.take(view);
+        let made = o.take(view);
         o.dragged.clear();
         let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
         for node in o.panes.keys().copied().collect::<Vec<_>>() {
@@ -1106,6 +1112,18 @@ impl Workspace {
             }
             join.push((node, leaf));
         }
+        // a node this window put in or moved takes focus from a pane its tab now hides
+        if let (Some(m), Some(r)) = (made, o.root()) {
+            let hidden = hidden_leaves(r);
+            if o.focused.is_none_or(|f| hidden.contains(&f)) {
+                o.focused = r.find(m).and_then(|n| {
+                    n.leaves()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .find(|id| !hidden.contains(id))
+                });
+            }
+        }
         if let Some(f) = o.focused {
             o.reveal(f);
         }
@@ -1122,7 +1140,6 @@ impl Workspace {
     ) {
         let shown = self.cur().is_some_and(|o| o.id == id);
         let Some(o) = self.by(id) else { return };
-        o.keep_tabs();
         let ids: HashSet<NodeId> = o.root().map_or_else(HashSet::new, |r| {
             r.leaves().into_iter().map(|(id, _)| id).collect()
         });
@@ -1841,19 +1858,6 @@ fn hidden_leaves(root: &Node) -> HashSet<NodeId> {
 
 /// the pane to focus in place of `at`, hidden in a tab not shown: the first shown pane of the tab shown in its
 /// nearest group, else the first shown anywhere
-/// where a node is: the groups holding it, the root first, and its place among its siblings
-type Spot = (Vec<NodeId>, usize);
-
-fn spot(root: &Node, id: NodeId) -> Spot {
-    let groups = above(root, id);
-    let at = groups
-        .last()
-        .and_then(|g| root.find(*g))
-        .and_then(|g| g.children().iter().position(|c| c.id == id))
-        .unwrap_or(0);
-    (groups, at)
-}
-
 /// the groups holding `id`, the root first
 fn above(root: &Node, id: NodeId) -> Vec<NodeId> {
     fn go(n: &Node, id: NodeId, out: &mut Vec<NodeId>) -> bool {
@@ -2139,6 +2143,7 @@ fn main() {
                 for w in cx.windows() {
                     let _ = w.update(cx, |_, window, cx| keep_place(window, cx));
                 }
+                keep_every_windows_tabs(cx);
                 async {}
             })
             .detach();
@@ -2230,6 +2235,8 @@ struct Seen {
 thread_local! {
     /// each open window's place as it moves, written to disk only when it closes
     static WINDOWED: RefCell<HashMap<WindowId, Seen>> = RefCell::default();
+    /// every window's workspace, for what it keeps as the app quits
+    static WORKSPACES: RefCell<Vec<WeakEntity<Workspace>>> = RefCell::default();
 }
 
 fn display_uuid(window: &Window, cx: &App) -> Option<String> {
@@ -2337,11 +2344,7 @@ pub fn keep_place(window: &Window, cx: &App) {
 /// the window's content: a workspace that opens what the command line asked, or a layout the listing picks
 fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspace> {
     seen_place(window, cx);
-    window.on_window_should_close(cx, |window, cx| {
-        keep_place(window, cx);
-        true
-    });
-    cx.new(|cx| {
+    let ws = cx.new(|cx| {
         cx.observe_window_bounds(window, |_, window, cx| seen_place(window, cx))
             .detach();
         cx.observe_window_appearance(window, |_, window, cx| {
@@ -2384,7 +2387,22 @@ fn workspace(asked: Asked, window: &mut Window, cx: &mut App) -> Entity<Workspac
             }
         }
         w
-    })
+    });
+    let weak = ws.downgrade();
+    window.on_window_should_close(cx, move |window, cx| {
+        keep_place(window, cx);
+        let _ = weak.update(cx, |w, _| w.keep_tabs());
+        true
+    });
+    WORKSPACES.with(|all| all.borrow_mut().push(ws.downgrade()));
+    ws
+}
+
+/// every window's layouts' tabs kept, as the app quits and closes no window
+fn keep_every_windows_tabs(cx: &mut App) {
+    for w in WORKSPACES.with(|all| all.borrow().clone()) {
+        let _ = w.update(cx, |w, _| w.keep_tabs());
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2725,6 +2743,7 @@ mod tests {
             name: "l".into(),
             host: "h".into(),
             root: Some(root),
+            done: 0,
         };
         let shown = |o: &crate::Open| {
             let r = o.root().unwrap();
@@ -2825,53 +2844,55 @@ mod tests {
             id: 9,
             kind: Kind::Tabs { active, tabs },
         };
-        let view = |root: Node| crate::owner::View {
+        let view = |root: Node, done: u64| crate::owner::View {
             lid: [0; 16],
             name: "l".into(),
             host: "h".into(),
             root: Some(root),
+            done,
         };
         let shown = |o: &crate::Open| match &o.root().unwrap().kind {
             Kind::Tabs { active, .. } => Some(*active),
             _ => None,
         };
         let mut o = crate::Open::new(1);
-        o.take(view(pane(1)));
-        o.take(view(tabs(1, vec![pane(1), pane(2)])));
+        o.take(view(pane(1), 0));
+        o.take(view(tabs(1, vec![pane(1), pane(2)]), 0));
         assert_eq!(
             shown(&o),
             Some(0),
             "a group made around a pane shown shows it"
         );
         o.show(9, 1);
-        o.take(view(tabs(2, vec![pane(1), pane(2), pane(3)])));
+        o.take(view(tabs(2, vec![pane(1), pane(2), pane(3)]), 0));
         assert_eq!(shown(&o), Some(1), "another's new tab leaves it be");
-        o.take(view(tabs(2, vec![pane(1), pane(3)])));
+        o.take(view(tabs(2, vec![pane(1), pane(3)]), 0));
         assert_eq!(shown(&o), Some(1), "its tab gone, the one in its place");
-        o.puts.push(crate::Made::Session(leaf(4).sid));
-        o.take(view(tabs(0, vec![pane(1), pane(3), pane(4)])));
+        o.puts.push((1, crate::Made::Session(leaf(4).sid)));
+        o.take(view(tabs(0, vec![pane(1), pane(3), pane(4)]), 1));
         assert_eq!(
             shown(&o),
             Some(2),
             "its own edit's new tab shown, whatever the owner shows"
         );
         o.show(9, 0);
-        o.puts.push(crate::Made::Node(3));
-        o.take(view(tabs(1, vec![pane(1), pane(3), pane(4)])));
+        o.puts.push((2, crate::Made::Node(3)));
+        o.take(view(tabs(1, vec![pane(1), pane(4), pane(3)]), 1));
         assert_eq!(
             shown(&o),
             Some(0),
-            "a node it moved, not yet moved in the view, shows nothing"
+            "another's move, before its own is taken, is not taken for it"
         );
-        o.take(view(tabs(1, vec![pane(1), pane(4), pane(3)])));
-        assert_eq!(shown(&o), Some(2), "moved in its group, it is shown");
+        o.take(view(tabs(1, vec![pane(1), pane(4), pane(3)]), 2));
+        assert_eq!(shown(&o), Some(2), "the view its move made shows it");
         o.show(9, 0);
-        o.take(view(tabs(1, vec![pane(1), pane(4), pane(3)])));
+        o.take(view(tabs(1, vec![pane(1), pane(4), pane(3)]), 2));
         assert_eq!(
             shown(&o),
             Some(0),
             "shown once, then the window's own again"
         );
+        assert!(o.puts.is_empty());
     }
 
     fn leaf(n: u8) -> Leaf {

@@ -47,6 +47,10 @@ pub struct TerminalView {
     replies: Replies,
     link: Link,
     size: Size,
+    /// in a tab not shown
+    hidden: bool,
+    /// shown again, said to the hub once its size is: the hub sizes the session by the panes shown
+    showing: bool,
     pub ended: Option<String>,
     /// the stream is lost and being picked up again
     down: bool,
@@ -151,6 +155,8 @@ impl TerminalView {
             replies,
             link: joined.link,
             size,
+            hidden: false,
+            showing: false,
             ended: None,
             down: false,
             focus: cx.focus_handle(),
@@ -197,19 +203,29 @@ impl TerminalView {
 
     /// the pane hidden, in a tab not shown, or shown again, which clears what it stirred
     pub fn hide(&mut self, hidden: bool) {
-        if !hidden {
-            self.stirred = false;
+        if hidden == std::mem::replace(&mut self.hidden, hidden) {
+            return;
         }
-        self.link.hide(hidden);
+        if hidden {
+            self.showing = false;
+            self.link.hide(true);
+        } else {
+            self.stirred = false;
+            self.showing = true;
+        }
     }
 
     /// the session sized to the pane, unless the pane is too small to be anyone's terminal: the session is as small as
     /// its smallest client, every other client's too
     fn resize(&mut self, size: Size) {
-        if size != self.size && size.rows >= MIN.rows && size.cols >= MIN.cols {
+        let fits = size.rows >= MIN.rows && size.cols >= MIN.cols;
+        if (size != self.size || self.showing) && fits {
             self.size = size;
             self.term.resize(dims(size));
             self.link.resize(size);
+        }
+        if std::mem::take(&mut self.showing) {
+            self.link.hide(false);
         }
     }
 

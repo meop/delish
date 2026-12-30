@@ -13,6 +13,8 @@ struct App {
     /// the part of the layout it joined, when not all of it
     at: Option<NodeId>,
     tx: Sender<Msg>,
+    /// its edits taken, made or refused
+    done: u64,
 }
 
 struct Held {
@@ -149,13 +151,18 @@ impl Layouts {
             )
         };
         let (tx, rx) = channel();
-        let first = self.view(lid, h, at).expect("the part just found");
-        h.apps.push(App { id: app, at, tx });
+        let first = self.view(lid, h, at, 0).expect("the part just found");
+        h.apps.push(App {
+            id: app,
+            at,
+            tx,
+            done: 0,
+        });
         Ok(Joined { app, first, rx })
     }
 
     /// the layout, or the part of it at `at`, as an app sees it; none when that part is gone
-    fn view(&self, lid: &Lid, h: &Held, at: Option<NodeId>) -> Option<Msg> {
+    fn view(&self, lid: &Lid, h: &Held, at: Option<NodeId>, done: u64) -> Option<Msg> {
         let root = match at {
             None => h.tree.root.clone(),
             Some(id) => Some(h.tree.find(id)?.clone()),
@@ -167,6 +174,7 @@ impl Layouts {
             key: self.me,
             version: h.version,
             root,
+            done,
         })
     }
 
@@ -177,7 +185,11 @@ impl Layouts {
         for a in &mut h.apps {
             a.at = a.at.map(&moved);
         }
-        let views: Vec<Option<Msg>> = h.apps.iter().map(|a| self.view(lid, h, a.at)).collect();
+        let views: Vec<Option<Msg>> = h
+            .apps
+            .iter()
+            .map(|a| self.view(lid, h, a.at, a.done))
+            .collect();
         let mut keep = Vec::new();
         for (app, view) in std::mem::take(&mut h.apps).into_iter().zip(views) {
             let sent = match view {
@@ -202,6 +214,9 @@ impl Layouts {
         let Some(h) = held.get_mut(lid) else {
             return Err("the layout is gone".into());
         };
+        if let Some(a) = h.apps.iter_mut().find(|a| a.id == app) {
+            a.done += 1;
+        }
         match h.tree.apply(edit.clone()) {
             Ok(()) => {
                 self.push(lid, h);
@@ -371,6 +386,32 @@ mod tests {
         assert_eq!((entry.apps, entry.sids.len()), (2, 2));
         ls.leave(&lid, a.app, 5);
         assert_eq!((ls.entries()[0].apps, ls.entries()[0].used), (1, 5));
+    }
+
+    #[test]
+    fn each_apps_view_counts_the_edits_of_its_own_taken() {
+        let ls = Layouts::new([7; 32], "stone".into());
+        let lid = made(&ls, "work");
+        let a = ls.join(&lid, &[]).unwrap();
+        let b = ls.join(&lid, &[]).unwrap();
+        let done = |m: Msg| match m {
+            Msg::Layout { done, .. } => Some(done),
+            _ => None,
+        };
+        let _ = ls.edit(&lid, a.app, split(None, 1));
+        let _ = ls.edit(&lid, a.app, Edit::Remove { node: 99 });
+        let _ = ls.edit(&lid, b.app, split(None, 2));
+        let seen = |rx: &Receiver<Msg>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(done)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seen(&a.rx),
+            [1, 2],
+            "its refused edit is counted by the next view"
+        );
+        assert_eq!(seen(&b.rx), [0, 1]);
     }
 
     #[test]

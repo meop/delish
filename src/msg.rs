@@ -276,6 +276,8 @@ pub enum Msg {
         /// how many changes it has had
         version: u64,
         root: Option<Node>,
+        /// how many of this app's edits the owner has taken, made or refused, so the app knows the view its edit made
+        done: u64,
     },
     /// an edit of this app's that could not be made, and why
     Unedited {
