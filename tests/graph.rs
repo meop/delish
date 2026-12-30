@@ -998,3 +998,100 @@ fn a_layout_lives_on_its_host_is_joined_from_anywhere_and_loses_a_pane_when_its_
         g.delish("a", &["list", "layouts"]).stdout == b"no layouts\n"
     });
 }
+
+#[test]
+fn edits_sent_from_two_hosts_at_once_all_land_and_both_see_one_layout() {
+    use delish::layout::{Edit, Leaf};
+    use delish::msg::Msg;
+    let g = Graph::new("layout-race", &["a", "b"]);
+    g.trust_both("a", "b");
+    let home = g.home("a");
+    let _okra = Kill(
+        Command::new(bin("delish"))
+            .args(["join", "okra@b", "--", "sleep 60"])
+            .env("HOME", &home)
+            .env("DELISH_SOCKET", home.join("s.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut okra = None;
+    until("okra listed on a", 15, || {
+        let mut ask = App::on(&g, "a", &Msg::List);
+        if let Some(Msg::Sessions { entries, .. }) = ask.next() {
+            okra = entries.into_iter().find(|e| e.name == "okra");
+        }
+        okra.is_some()
+    });
+    let okra = okra.unwrap();
+    let leaf = |label: String| Leaf {
+        sid: okra.sid,
+        host: okra.host,
+        label,
+    };
+    let mut from_a = App::on(
+        &g,
+        "a",
+        &Msg::LayoutNew {
+            name: Some("race".into()),
+            host: Some("b".into()),
+            root: None,
+        },
+    );
+    assert!(matches!(from_a.next(), Some(Msg::Layout { .. })));
+    from_a.send(&Msg::LayoutEdit(Edit::Split {
+        at: None,
+        across: true,
+        after: true,
+        leaf: leaf("first".into()),
+    }));
+    assert_eq!(from_a.view(), ["first"]);
+    let mut from_b = App::on(
+        &g,
+        "b",
+        &Msg::LayoutJoin {
+            name: "race".into(),
+            host: None,
+            path: vec![],
+        },
+    );
+    assert_eq!(from_b.view(), ["first"]);
+    for i in 0..5 {
+        from_a.send(&Msg::LayoutEdit(Edit::Tab {
+            at: None,
+            leaf: leaf(format!("a{i}")),
+        }));
+        from_b.send(&Msg::LayoutEdit(Edit::Tab {
+            at: None,
+            leaf: leaf(format!("b{i}")),
+        }));
+    }
+    let last = |app: &mut App| loop {
+        let v = app.view();
+        if v.len() == 11 {
+            return v;
+        }
+    };
+    let (a, b) = (last(&mut from_a), last(&mut from_b));
+    assert_eq!(a, b, "every joiner sees the one layout the owner made");
+    for i in 0..5 {
+        assert!(
+            a.contains(&format!("a{i}")) && a.contains(&format!("b{i}")),
+            "{a:?}"
+        );
+    }
+    let order = |p: char| {
+        a.iter()
+            .filter(|l| l.starts_with(p))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order('a'),
+        ["a0", "a1", "a2", "a3", "a4"],
+        "each host's edits in the order it sent them"
+    );
+    assert_eq!(order('b'), ["b0", "b1", "b2", "b3", "b4"]);
+}

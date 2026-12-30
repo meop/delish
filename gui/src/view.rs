@@ -285,8 +285,7 @@ impl Workspace {
                     .min_w_0()
                     .cursor_pointer()
                     .when(shown, |d| {
-                        d.text_color(rgb(p.fg))
-                            .font_weight(FontWeight::SEMIBOLD)
+                        d.text_color(rgb(p.fg)).font_weight(FontWeight::SEMIBOLD)
                     })
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(div().truncate().child(o.title()))
