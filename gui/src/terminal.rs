@@ -195,13 +195,13 @@ impl TerminalView {
                 self.down = false;
                 self.ended = Some(why);
             }
-            Heard::Activity => self.stirred = true,
+            Heard::Activity => self.stirred |= self.hidden,
             Heard::Renamed(name) => self.name = name,
         }
         cx.notify();
     }
 
-    /// the pane hidden, in a tab not shown, or shown again, which clears what it stirred
+    /// the pane hidden, in a tab not shown, or shown again: shown once its size fits, which clears what it stirred
     pub fn hide(&mut self, hidden: bool) {
         if hidden == std::mem::replace(&mut self.hidden, hidden) {
             return;
@@ -210,7 +210,6 @@ impl TerminalView {
             self.showing = false;
             self.link.hide(true);
         } else {
-            self.stirred = false;
             self.showing = true;
         }
     }
@@ -219,12 +218,16 @@ impl TerminalView {
     /// its smallest client, every other client's too
     fn resize(&mut self, size: Size) {
         let fits = size.rows >= MIN.rows && size.cols >= MIN.cols;
-        if (size != self.size || self.showing) && fits {
+        if !fits {
+            return;
+        }
+        if size != self.size || self.showing {
             self.size = size;
             self.term.resize(dims(size));
             self.link.resize(size);
         }
         if std::mem::take(&mut self.showing) {
+            self.stirred = false;
             self.link.hide(false);
         }
     }

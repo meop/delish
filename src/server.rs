@@ -1421,16 +1421,16 @@ impl Server {
     fn prune_layouts(&self) {
         let gone = {
             let dir = self.dir.lock().unwrap();
-            self.layouts.prune(unix_secs(), |sid, host| {
+            self.layouts.prune(Instant::now(), |sid, host| {
                 if host == &self.me {
                     return match self.hub.by_sid(sid) {
                         Some(_) => Known::There,
-                        None => Known::Ended,
+                        None => Known::Gone,
                     };
                 }
-                match dir.sessions_of(host) {
-                    Some(listed) if listed.iter().any(|e| &e.sid == sid) => Known::There,
-                    Some(_) => Known::Ended,
+                match dir.listing_of(host) {
+                    Some((_, listed)) if listed.iter().any(|e| &e.sid == sid) => Known::There,
+                    Some((seq, _)) => Known::Unlisted(seq),
                     None => Known::Unknown,
                 }
             })

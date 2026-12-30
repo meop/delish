@@ -242,8 +242,8 @@ struct Open {
     puts: Vec<(u64, Made)>,
     /// how many edits this window has sent
     sent: u64,
-    /// `shown` as this machine keeps it for the layout
-    kept: tabs::Shown,
+    /// the layout closed, so its tabs are let go, not kept
+    closed: bool,
     /// the groups holding the focused pane in the last view and their panes, nearest last, to focus one near it once
     /// it is gone
     trail: Vec<(NodeId, Vec<NodeId>)>,
@@ -265,7 +265,7 @@ impl Open {
             shown: HashMap::new(),
             puts: Vec::new(),
             sent: 0,
-            kept: HashMap::new(),
+            closed: false,
             trail: Vec::new(),
         }
     }
@@ -361,14 +361,13 @@ impl Open {
         found.last().copied()
     }
 
-    /// `shown` kept on this machine when it changed, as the window lets the layout go: the window that lets it go last
-    /// decides what the next to open it shows
-    fn keep_tabs(&mut self) {
+    /// `shown` kept on this machine as the window lets the layout go: the window that lets it go last decides what the
+    /// next to open it shows
+    fn keep_tabs(&mut self, listed: &tabs::Listed) {
         if let Some(v) = &self.view
-            && self.shown != self.kept
+            && !self.closed
         {
-            tabs::keep(&v.lid, &self.shown);
-            self.kept = self.shown.clone();
+            tabs::keep(&v.lid, v.key, &self.shown, listed);
         }
     }
 
@@ -451,8 +450,8 @@ impl Open {
     }
 
     /// its panes leave their sessions, which run on
-    fn let_go(&mut self, cx: &mut App) {
-        self.keep_tabs();
+    fn let_go(&mut self, cx: &mut App, listed: &tabs::Listed) {
+        self.keep_tabs(listed);
         self.held = None;
         let adopted = self.adopt.drain(..).map(|a| a.pane);
         for pane in self.panes.drain().map(|(_, p)| p).chain(adopted) {
@@ -638,6 +637,8 @@ struct Workspace {
     said: Vec<String>,
     /// why the sessions cannot be listed, until they can
     unlisted: Option<String>,
+    /// the hosts the listing has, and their layouts, to let go the tabs kept of layouts gone
+    known: tabs::Listed,
     sidebar_w: f32,
     /// a press on the top row's empty room, which moves the window once the pointer moves
     moving_window: bool,
@@ -693,6 +694,7 @@ impl Workspace {
             next: 0,
             said: Vec::new(),
             unlisted: None,
+            known: tabs::Listed::default(),
             sidebar_w: look::kept().width.unwrap_or(look::WIDTH),
             moving_window: false,
             sidebar_shown: true,
@@ -719,7 +721,7 @@ impl Workspace {
     /// each open layout's tabs kept on this machine
     fn keep_tabs(&mut self) {
         for o in &mut self.open {
-            o.keep_tabs();
+            o.keep_tabs(&self.known);
         }
     }
 
@@ -741,8 +743,19 @@ impl Workspace {
             names,
             here,
             layouts,
+            unreachable,
+            asked,
         }) = got
         {
+            self.known = tabs::Listed {
+                asked,
+                hosts: names
+                    .iter()
+                    .filter(|(_, n)| !unreachable.iter().any(|(u, _)| u == n))
+                    .map(|(k, _)| *k)
+                    .collect(),
+                layouts: layouts.iter().map(|l| l.lid).collect(),
+            };
             let host_of = |k: &Key| host_name(&names, &here, k);
             let mut l: Vec<Listed> = entries
                 .iter()
@@ -872,7 +885,7 @@ impl Workspace {
             return;
         };
         let mut o = self.open.remove(i);
-        o.let_go(cx);
+        o.let_go(cx, &self.known);
         if self.shown > i || self.shown >= self.open.len() {
             self.shown = self.shown.saturating_sub(1);
         }
@@ -961,11 +974,11 @@ impl Workspace {
             owner::Heard::Closed(by) => {
                 let name = self.by(id).map(|o| o.title()).unwrap_or_default();
                 log(&format!("layout {name} closed by {by}"));
-                if let Some(o) = self.by(id) {
+                if let Some(o) = self.open.iter_mut().find(|o| o.id == id) {
                     if let Some(v) = &o.view {
-                        tabs::forget(&v.lid);
+                        tabs::forget(&v.lid, &self.known);
                     }
-                    o.kept = o.shown.clone();
+                    o.closed = true;
                 }
                 self.drop_layout(id, cx);
                 self.show_layout(self.shown, window, cx);
@@ -1085,7 +1098,6 @@ impl Workspace {
         }
         if o.view.is_none() {
             o.shown = tabs::kept(&view.lid);
-            o.kept = o.shown.clone();
         }
         let made = o.take(view);
         o.dragged.clear();
@@ -2742,6 +2754,7 @@ mod tests {
             lid: [0; 16],
             name: "l".into(),
             host: "h".into(),
+            key: [0; 32],
             root: Some(root),
             done: 0,
         };
@@ -2848,6 +2861,7 @@ mod tests {
             lid: [0; 16],
             name: "l".into(),
             host: "h".into(),
+            key: [0; 32],
             root: Some(root),
             done,
         };

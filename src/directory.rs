@@ -177,6 +177,17 @@ impl Directory {
     }
 
     /// the sessions a host listed last, if it is heard from
+    /// a host's sessions as its last announcement had them, and that announcement's number; this host's own as it
+    /// last announced
+    pub fn listing_of(&self, host: &Key) -> Option<(u64, &[Entry])> {
+        if host == &self.me {
+            return Some((self.seq, &self.sessions));
+        }
+        self.remotes
+            .get(host)
+            .map(|r| (r.seq, r.sessions.as_slice()))
+    }
+
     pub fn sessions_of(&self, host: &Key) -> Option<&[Entry]> {
         if host == &self.me {
             return Some(&self.sessions);

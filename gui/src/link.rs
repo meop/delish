@@ -580,11 +580,16 @@ pub struct Graph {
     /// the answering host's own name
     pub here: String,
     pub layouts: Vec<msg::LayoutEntry>,
+    /// the hosts out of reach, by name, and why
+    pub unreachable: Vec<(String, String)>,
+    /// when it was asked for, in milliseconds since the epoch
+    pub asked: u64,
 }
 
 pub fn list() -> io::Result<Graph> {
     let mut stream = sock::connect()?;
     msg::check_hello(msg::read(&mut stream)?).map_err(io::Error::other)?;
+    let asked = crate::tabs::now();
     msg::write(&mut stream, &Msg::List)?;
     match msg::read(&mut stream)? {
         Some(Msg::Sessions {
@@ -592,12 +597,14 @@ pub fn list() -> io::Result<Graph> {
             names,
             here,
             layouts,
-            ..
+            unreachable,
         }) => Ok(Graph {
             entries,
             names,
             here,
             layouts,
+            unreachable,
+            asked,
         }),
         other => Err(io::Error::other(format!("delishd answered with {other:?}"))),
     }

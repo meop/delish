@@ -5,7 +5,7 @@ use std::net::Shutdown;
 use std::sync::mpsc::Sender;
 
 use delish::layout::{Edit, Lid, Node};
-use delish::msg::{self, Msg};
+use delish::msg::{self, Key, Msg};
 use delish::sock;
 
 use crate::log::log;
@@ -57,6 +57,8 @@ pub struct View {
     pub lid: Lid,
     pub name: String,
     pub host: String,
+    /// its owner's
+    pub key: Key,
     pub root: Option<Node>,
     /// how many of this window's edits the owner has taken
     pub done: u64,
@@ -107,6 +109,7 @@ fn joining(want: Want) -> Result<(View, Held), String> {
             lid,
             name,
             host,
+            key,
             root,
             done,
             ..
@@ -114,6 +117,7 @@ fn joining(want: Want) -> Result<(View, Held), String> {
             lid,
             name,
             host,
+            key,
             root,
             done,
         },
@@ -135,6 +139,7 @@ fn joining(want: Want) -> Result<(View, Held), String> {
                     lid,
                     name,
                     host,
+                    key,
                     root,
                     done,
                     ..
@@ -142,6 +147,7 @@ fn joining(want: Want) -> Result<(View, Held), String> {
                     lid,
                     name,
                     host,
+                    key,
                     root,
                     done,
                 }),

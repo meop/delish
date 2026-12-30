@@ -254,7 +254,10 @@ dropped so nothing a client names can forge a line.
   it showed, as when a tab is put beside a pane, else the owner's `active`, which is now only where a window new to a
   group starts. What each group shows is kept on the machine (`gui-tabs.toml`) as a window lets the layout go, closes or
   quits, not on each switch: the window that lets it go last decides what the next to open it shows; a layout closed is
-  let go from it. A pane given focus, or moved with focus, shows its tabs.
+  let go from it. Nothing caps the file, yet it holds only layouts that are: at each write an entry goes once its host
+  is listed without it by a listing asked for after the entry was kept (a window's listing can be older than another
+  window's entry), or is neither listed nor in the hosts file (removed from the mesh). A host in the hosts file but out
+  of reach keeps its entries until it is listed again. A pane given focus, or moved with focus, shows its tabs.
 - **Each level is marked its own way:** the layout shown in bold, the tab shown in the background of what it holds, the
   focused pane by its title in the accent color, on its bar or its tab alike. One mark for all three (a raised
   background on a pane's bar, or on its tab when it is one) left a user working out whether a tab or a pane was meant.
@@ -340,8 +343,9 @@ panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in pro
   owner, which carries only the tree.
 - **A pane goes only when its session's host says the session ended**: its own hub for its own sessions, another host's
   announcement for the rest, and only after that host has once listed the session, since one just opened may not be
-  listed yet, or has gone 90 seconds heard from without listing it, so a session that ended before it was ever listed
-  does not keep its pane for good. A host out of reach says nothing, so its panes stay.
+  listed yet, or has gone two more announcements and 90 seconds (monotonic, so a clock step cannot rush it) without
+  listing it, so a session that ended before it was ever listed does not keep its pane for good. The owner's own hub not
+  having a session of its own is final at once. A host out of reach says nothing, so its panes stay.
 - **Nothing closes by default.** An app leaving leaves the layout as it is, for anyone to join. `close --layout` removes
   it and tells every app joined; its sessions keep running, as closing a pane does.
 - **A fork** is a new layout seeded with a copy of another's nodes (`LayoutNew`'s `root`), ids made anew, following the

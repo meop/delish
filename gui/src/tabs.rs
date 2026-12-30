@@ -1,59 +1,110 @@
 //! Which tab each group of a layout showed, kept on this machine so a layout opened again shows what it showed: which
-//! tab is shown is each window's own, never the owner's. The layouts used last are kept, the others let go.
+//! tab is shown is each window's own, never the owner's. Nothing here grows for good: a layout's entry holds only the
+//! groups it had when kept, and at each write a layout is let go once its host is listed without it, or is neither
+//! listed nor one of this machine's hosts any more.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use delish::layout::{Lid, NodeId};
+use delish::msg::Key;
 
 use crate::log::log;
 
 /// a group's id, and the tab it showed with its place among the group's tabs
 pub type Shown = HashMap<NodeId, (NodeId, usize)>;
 
-const LAYOUTS_KEPT: usize = 64;
+/// what the listing says: the hosts it lists, and the layouts they have, as of when it was asked for
+#[derive(Default)]
+pub struct Listed {
+    pub asked: u64,
+    pub hosts: HashSet<Key>,
+    pub layouts: HashSet<Lid>,
+}
+
+/// a layout's entry: when it was kept, its host, and its groups
+struct Kept {
+    at: u64,
+    host: Key,
+    shown: Shown,
+}
 
 fn path() -> PathBuf {
     delish::sock::dir().join("gui-tabs.toml")
 }
 
-fn key(lid: &Lid) -> String {
-    lid.iter().map(|b| format!("{b:02x}")).collect()
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// what the layout's groups showed when it was last open here
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    if s.len() != N * 2 {
+        return None;
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// what the layout's groups showed when it was last let go here
 pub fn kept(lid: &Lid) -> Shown {
     read(&path())
-        .remove(&key(lid))
-        .map(|(_, s)| s)
+        .remove(lid)
+        .map(|k| k.shown)
         .unwrap_or_default()
 }
 
-/// what the layout's groups show, kept
-pub fn keep(lid: &Lid, shown: &Shown) {
+/// what the layout's groups show, kept, and what the listing and the hosts rule out let go
+pub fn keep(lid: &Lid, host: Key, shown: &Shown, listed: &Listed) {
     let p = path();
     let mut all = read(&p);
-    let at = all.values().map(|(at, _)| *at).max().unwrap_or(0) + 1;
-    all.insert(key(lid), (at, shown.clone()));
-    let kept = std::fs::create_dir_all(delish::sock::dir()).and_then(|_| write(&p, all));
-    if let Err(e) = kept {
+    let k = Kept {
+        at: now(),
+        host,
+        shown: shown.clone(),
+    };
+    all.insert(*lid, k);
+    if let Err(e) = write(&p, tidy(all, listed, &hosts())) {
         log(&format!("which tabs are shown is not kept: {e}"));
     }
 }
 
 /// a layout closed, its tabs let go
-pub fn forget(lid: &Lid) {
+pub fn forget(lid: &Lid, listed: &Listed) {
     let p = path();
     let mut all = read(&p);
-    if all.remove(&key(lid)).is_some()
-        && let Err(e) = write(&p, all)
-    {
+    let had = all.remove(lid).is_some();
+    if had && let Err(e) = write(&p, tidy(all, listed, &hosts())) {
         log(&format!("a closed layout's tabs are not let go: {e}"));
     }
 }
 
-/// each layout by its key: when it was kept, as a count, and its groups
-fn read(p: &Path) -> HashMap<String, (i64, Shown)> {
+/// milliseconds since the epoch: a clock stepped back only keeps a closed layout's entry till a later listing
+pub fn now() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as u64)
+}
+
+/// this machine and its hosts, from its hosts file
+fn hosts() -> HashSet<Key> {
+    let hosts = delish::keys::hosts().into_iter().map(|h| h.key);
+    hosts.chain(delish::keys::public().ok()).collect()
+}
+
+/// every layout let go whose host is listed without it (closed, or gone with its host's restart) by a listing asked
+/// for after it was kept, or whose host is neither listed nor one of `hosts` (taken from them). A host of `hosts` not
+/// listed is out of reach: its layouts stay
+fn tidy(mut all: HashMap<Lid, Kept>, listed: &Listed, hosts: &HashSet<Key>) -> HashMap<Lid, Kept> {
+    all.retain(|lid, k| match listed.hosts.contains(&k.host) {
+        true => listed.layouts.contains(lid) || k.at >= listed.asked,
+        false => hosts.contains(&k.host),
+    });
+    all
+}
+
+fn read(p: &Path) -> HashMap<Lid, Kept> {
     let Ok(t) = std::fs::read_to_string(p) else {
         return HashMap::new();
     };
@@ -64,8 +115,10 @@ fn read(p: &Path) -> HashMap<String, (i64, Shown)> {
     table
         .into_iter()
         .filter_map(|(k, v)| {
+            let lid = unhex(&k)?;
             let v = v.as_table()?;
-            let at = v.get("at")?.as_integer()?;
+            let at = v.get("at")?.as_integer()? as u64;
+            let host = unhex(v.get("host")?.as_str()?)?;
             let shown = v
                 .iter()
                 .filter_map(|(g, t)| {
@@ -76,24 +129,24 @@ fn read(p: &Path) -> HashMap<String, (i64, Shown)> {
                     Some((g, (num(tab)?, num(i)? as usize)))
                 })
                 .collect();
-            Some((k, (at, shown)))
+            Some((lid, Kept { at, host, shown }))
         })
         .collect()
 }
 
-/// the layouts kept last, written
-fn write(p: &Path, all: HashMap<String, (i64, Shown)>) -> std::io::Result<()> {
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_by_key(|(_, (at, _))| std::cmp::Reverse(*at));
-    all.truncate(LAYOUTS_KEPT);
+fn write(p: &Path, all: HashMap<Lid, Kept>) -> std::io::Result<()> {
     let mut table = toml::Table::new();
-    for (k, (at, shown)) in all {
+    for (lid, k) in all {
         let mut t = toml::Table::new();
-        t.insert("at".into(), at.into());
-        for (g, (tab, i)) in shown {
+        t.insert("at".into(), (k.at as i64).into());
+        t.insert("host".into(), hex(&k.host).into());
+        for (g, (tab, i)) in k.shown {
             t.insert(format!("g{g}"), vec![i64::from(tab), i as i64].into());
         }
-        table.insert(k, t.into());
+        table.insert(hex(&lid), t.into());
+    }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
     }
     let tmp = p.with_extension("toml.new");
     std::fs::write(
@@ -108,22 +161,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tabs_kept_come_back_and_only_the_layouts_used_last_stay() {
+    fn the_tabs_kept_come_back() {
         let dir = std::env::temp_dir().join(format!("delish-tabs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("gui-tabs.toml");
         let shown: Shown = [(3, (7, 1)), (9, (12, 0))].into();
-        let all: HashMap<_, _> = (0..LAYOUTS_KEPT as i64 + 2)
-            .map(|i| (format!("l{i}"), (i, shown.clone())))
-            .collect();
-        write(&p, all).unwrap();
+        let k = Kept {
+            at: 9,
+            host: [1; 32],
+            shown: shown.clone(),
+        };
+        write(&p, [([5; 16], k)].into()).unwrap();
         let back = read(&p);
-        assert_eq!(back.len(), LAYOUTS_KEPT);
-        assert!(
-            !back.contains_key("l0") && !back.contains_key("l1"),
-            "the oldest let go"
-        );
-        assert_eq!(back["l5"].1, shown);
+        assert_eq!(back[&[5; 16]].shown, shown);
+        assert_eq!((back[&[5; 16]].at, back[&[5; 16]].host), (9, [1; 32]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_layout_is_let_go_once_its_host_lists_it_no_more_or_is_no_host_and_kept_while_its_host_is_out_of_reach()
+     {
+        let kept = |host: u8| Kept {
+            at: 10,
+            host: [host; 32],
+            shown: Shown::new(),
+        };
+        let all: HashMap<Lid, Kept> = [
+            ([1; 16], kept(1)),
+            ([2; 16], kept(1)),
+            ([3; 16], kept(2)),
+            ([4; 16], kept(3)),
+            ([5; 16], Kept { at: 20, ..kept(1) }),
+        ]
+        .into();
+        let listed = Listed {
+            asked: 15,
+            hosts: [[1; 32]].into(),
+            layouts: [[1; 16]].into(),
+        };
+        let hosts = [[1; 32], [2; 32]].into();
+        let mut left: Vec<_> = tidy(all, &listed, &hosts).into_keys().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [[1; 16], [3; 16], [5; 16]],
+            "2 closed on a host listed, 4 on a host taken from the hosts, 5 kept since the listing"
+        );
     }
 }
