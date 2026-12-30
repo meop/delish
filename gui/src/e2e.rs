@@ -740,6 +740,53 @@ fn a_tab_dragged_down_onto_its_own_pane_goes_under_its_group(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_layout_forked_from_its_tab_is_a_new_one_with_the_same_sessions_and_tabs_and_the_first_kept(
+    cx: &mut TestAppContext,
+) {
+    let (w, ws, _one) = ready(cx, "e2e-fork");
+    press(cx, w, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &ws, 2);
+    press(cx, w, "ctrl-alt-1", "cmd-1");
+    let shown =
+        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
+    let w2 = ws.clone();
+    assert!(until(cx, move |cx| shown(&w2, cx) == Some((0, 2))));
+    let had: Vec<String> = pane_ids(&ws, cx)
+        .into_iter()
+        .map(|id| session_of(&ws, id, cx))
+        .collect();
+    let first = ws.read_with(cx, |w, _| {
+        w.cur().and_then(|o| o.view.as_ref()).map(|v| v.lid)
+    });
+    right_click(cx, w, ("layout-tab", 0usize));
+    pick(cx, w, "Fork");
+    let ws2 = ws.clone();
+    let forked = until(cx, move |cx| {
+        let w = ws2.read(cx);
+        w.open.len() == 2
+            && w.cur()
+                .and_then(|o| o.view.as_ref())
+                .is_some_and(|v| Some(v.lid) != first)
+    });
+    assert!(forked, "{}", tree(&ws, cx));
+    panes_come(cx, &ws, 2);
+    let mut has: Vec<String> = pane_ids(&ws, cx)
+        .into_iter()
+        .map(|id| session_of(&ws, id, cx))
+        .collect();
+    let mut had = had;
+    had.sort();
+    has.sort();
+    assert_eq!(has, had);
+    assert!(layouts().contains(&"e2e-fork".to_string()));
+    assert_eq!(
+        cx.update(|cx| shown(&ws, cx)),
+        Some((0, 2)),
+        "the fork shows the tab this window showed, not the owner's"
+    );
+}
+
+#[gpui_kit::test]
 fn leaving_a_layout_from_its_tab_keeps_it_and_its_sessions(cx: &mut TestAppContext) {
     let (w, ws, _one) = ready(cx, "e2e-leave-layout");
     let name = session_of(&ws, pane_ids(&ws, cx)[0], cx);

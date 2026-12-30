@@ -642,14 +642,16 @@ right, a login shell there, as has the empty room of a layout with no pane (or N
 menu has New tab, New pane down and New pane right on its host, Arrange (its group made Tabs, Panes right or Panes
 down), Size (Auto, sharing the splits holding it evenly, and a height or width of 1/2, 2/3 or 3/4 of its split's room;
 each greyed when it is so already), Rename, Leave and Close. A group's has Arrange, Size (Auto), Leave and Close; an
-open layout's has New tab, New pane down, New pane right and Size (Auto), and any layout's Rename, Leave when open, and
-Close; a session's in the list has Join in tab, Join in pane down and Join in pane right. A right click in a program
-that asked for the mouse is the program's, unless Shift is held. Drag the line between panes to share their room, and
-the side panel's edge to widen it. A tab with a dot has had output since it was last shown. A layout whose host is out
-of reach has a red dot on its tab, keeps its last view, cannot be changed, and is joined again when the host is back. A
-pane whose stream is lost, as when a host drops off the network for a while, says so and picks its session up again
-where it was. Text is typed through the system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes
-at the cursor, underlined, and what it commits is sent. On Linux it needs Wayland or X11 and Vulkan.
+open layout's has New tab, New pane down, New pane right and Size (Auto), and any layout's Rename, Fork and Leave when
+open, and Close; a session's in the list has Join in tab, Join in pane down and Join in pane right. A right click in a
+program that asked for the mouse is the program's, unless Shift is held. Drag the line between panes to share their
+room, and the side panel's edge to widen it. A tab with a dot has had output since it was last shown. Fork makes a new
+layout here from the one shown, its tabs as this window shows them and its panes on the same sessions, even while the
+layout's host is out of reach; the first is left as it is. A layout whose host is out of reach has a red dot on its tab,
+keeps its last view, cannot be changed, and is joined again when the host is back. A pane whose stream is lost, as when
+a host drops off the network for a while, says so and picks its session up again where it was. Text is typed through the
+system's input method, so an IME (Japanese, Chinese, Korean, dead keys) composes at the cursor, underlined, and what it
+commits is sent. On Linux it needs Wayland or X11 and Vulkan.
 
 The keys are ghostty's, with Windows Terminal's for a tab by its number (Alt and a digit is a shell's):
 

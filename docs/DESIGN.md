@@ -352,7 +352,9 @@ panes, each pane a session (`layout.rs`, pure). Decided 2026-12-16, built in pro
 - **Nothing closes by default.** An app leaving leaves the layout as it is, for anyone to join. `close --layout` removes
   it and tells every app joined; its sessions keep running, as closing a pane does.
 - **A fork** is a new layout seeded with a copy of another's nodes (`LayoutNew`'s `root`), ids made anew, following the
-  original no more. A move to another host is a fork and a close.
+  original no more. A move to another host is a fork and a close. The app forks from the window's view, which holds its
+  own tabs, so a layout whose owner is out of reach can be carried on here by hand; who follows it is left to each
+  window, as nothing links the fork to the first.
 - **Hidden panes.** A pane in a tab not shown says so (`Hidden`); its hub sends it no frames, only one `Activity` on the
   first output since, and draws it whole when it is shown again.
 - **Listed** in announcements (name, owner, apps joined, tab groups, the panes' sids), so `delish list` shows each

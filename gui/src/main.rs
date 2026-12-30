@@ -898,6 +898,26 @@ impl Workspace {
     }
 
     /// the layout left: this window no longer has it, and it runs on for every other
+    /// a layout of this machine's made from the view shown, its owner in reach or not, and opened; the panes are of the
+    /// same sessions
+    pub fn fork_layout(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((title, root)) = self
+            .by(id)
+            .and_then(|o| Some((o.title(), o.root()?.clone())))
+        else {
+            self.tell("the layout holds nothing to fork".into());
+            cx.notify();
+            return;
+        };
+        log(&format!("layout {title}: forked"));
+        let want = Want::New {
+            name: None,
+            host: None,
+            root: Some(root),
+        };
+        self.open_layout(want, Vec::new(), window, cx);
+    }
+
     fn leave_layout(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(o) = self.by(id) {
             log(&format!("layout {}: left", o.title()));

@@ -401,9 +401,13 @@ pub fn layout_menu(
         w.rename_layout(n.clone(), h.clone(), window, cx)
     }));
     if let Some(id) = open {
-        menu = menu.item(item("Leave", ws, move |w, window, cx| {
-            w.leave_layout(id, window, cx)
-        }));
+        menu = menu
+            .item(item("Fork", ws, move |w, window, cx| {
+                w.fork_layout(id, window, cx)
+            }))
+            .item(item("Leave", ws, move |w, window, cx| {
+                w.leave_layout(id, window, cx)
+            }));
     }
     menu.item(item("Close", ws, move |w, window, cx| {
         w.close_layout(n2.clone(), h2.clone(), window, cx)
