@@ -128,6 +128,10 @@ pub fn detach() {
         .open(&path)
         .map_or_else(|_| Stdio::null(), Stdio::from);
     let mut cmd = Command::new(exe);
+    // the desktop entry is written by the child from its argv[0], the shim's and not the versioned program's
+    if let Some(arg0) = std::env::args_os().next() {
+        cmd.arg0(arg0);
+    }
     cmd.arg("--foreground")
         .args(std::env::args_os().skip(1))
         .env(READY, "1")
