@@ -333,6 +333,36 @@ fn the_tab_keys_go_to_the_next_the_one_before_a_numbered_one_and_the_last(cx: &m
 }
 
 #[gpui_kit::test]
+fn a_tab_switched_is_this_windows_own_and_a_view_from_the_owner_keeps_it(cx: &mut TestAppContext) {
+    let (w, ws, _one) = ready(cx, "e2e-tab-own");
+    press(cx, w, "ctrl-shift-t", "cmd-t");
+    panes_come(cx, &ws, 2);
+    press(cx, w, "ctrl-alt-1", "cmd-1");
+    let shown =
+        |ws: &Entity<Workspace>, cx: &mut App| ws.read(cx).shown_root().as_ref().and_then(tabs_at);
+    let w2 = ws.clone();
+    assert!(
+        until(cx, move |cx| shown(&w2, cx) == Some((0, 2))),
+        "{}",
+        tree(&ws, cx)
+    );
+    let (view, _held) = crate::owner::join(Want::Join {
+        name: "e2e-tab-own".into(),
+        host: None,
+    })
+    .unwrap();
+    assert_eq!(view.root.as_ref().and_then(tabs_at), Some((1, 2)));
+    press(cx, w, "ctrl-shift-o", "cmd-d");
+    panes_come(cx, &ws, 3);
+    assert_eq!(
+        cx.update(|cx| shown(&ws, cx)),
+        Some((0, 2)),
+        "{}",
+        tree(&ws, cx)
+    );
+}
+
+#[gpui_kit::test]
 fn the_focus_keys_go_to_the_pane_that_way_and_stop_at_the_edge(cx: &mut TestAppContext) {
     let (w, ws, _one) = ready(cx, "e2e-focus-keys");
     let first = pane_ids(&ws, cx)[0];

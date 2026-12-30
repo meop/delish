@@ -189,7 +189,11 @@ impl Render for LogView {
                     .flex()
                     .gap_4()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&self.search).focus_bordered(false)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.search).focus_bordered(false)),
+                    )
                     .children(sources),
             )
             .child(

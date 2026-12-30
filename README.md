@@ -617,7 +617,8 @@ The side panel is two trees alike, each row folding what it holds. `layouts` has
 the window as it is laid out, each group a row saying `tabs` or `panes`, top to bottom as they are left to right, and
 any other by its sessions. `sessions` has every host with its sessions, a dot on those in the layout shown, each
 session's command cut to its row and whole when the pointer rests on it. A session or pane is named `name@host`
-everywhere; a tab holding a group is named for its pane in focus, else the one it shows first.
+everywhere; a tab holding a group is named for its pane in focus, else the one it shows first. Which tab each group
+shows, and which pane has focus, is each window's own: a layout open in two windows is shared in all else.
 
 Click a layout to open it in a tab, or show it when it is open; a pane in a tree to show it; a session to show its pane,
 or to join it in a tab when the layout shown has none. Drag onto a pane a session, a pane by its title or tab, or a

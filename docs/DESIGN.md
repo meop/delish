@@ -137,15 +137,15 @@ dropped so nothing a client names can forge a line.
   pid. Commands, typed input and copied text are never on it, only their sizes.
 - What a new feature changes (layouts included) is logged on the side that decides it.
 - **Layout events reach every host's log.** A layout's owner logs each change with who made it: made, joined, left, each
-  edit but a tab shown (a window's look, and every click), renamed, closed. It keeps its last 32 such events, numbered,
-  in its announcements, which every change sends already and every host floods on, so they cost no message of their own;
-  a host logs each it has not yet, as `<owner>: <line>` at the event's own time. Each event is numbered in its owner's
-  run (when that `delishd` started); a host keeps the run and number it logged last from each owner, and takes what an
-  owner holds when first heard as seen, so its own restart logs nothing twice. Clocks never decide what is new: two
-  hosts' differ, and one behind would have its events dropped. A join is logged by the layout's owner alone: an app
-  retries one every 2 s while the owner is out of reach, which would fill its own host's log. Each host so holds the
-  layouts' story locally, and the GUI's Log reads it there: asking each host for its log as the window opens was a wait
-  on the slowest host, and on one not there at all. An event missed past the 32 is not logged.
+  edit, renamed, closed. It keeps its last 32 such events, numbered, in its announcements, which every change sends
+  already and every host floods on, so they cost no message of their own; a host logs each it has not yet, as `<owner>:
+  <line>` at the event's own time. Each event is numbered in its owner's run (when that `delishd` started); a host keeps
+  the run and number it logged last from each owner, and takes what an owner holds when first heard as seen, so its own
+  restart logs nothing twice. Clocks never decide what is new: two hosts' differ, and one behind would have its events
+  dropped. A join is logged by the layout's owner alone: an app retries one every 2 s while the owner is out of reach,
+  which would fill its own host's log. Each host so holds the layouts' story locally, and the GUI's Log reads it there:
+  asking each host for its log as the window opens was a wait on the slowest host, and on one not there at all. An event
+  missed past the 32 is not logged.
 
 ## The GUI
 
@@ -238,6 +238,11 @@ dropped so nothing a client names can forge a line.
   Terminal has it. Copy is the hub's (OSC 52), so only paste is the window's, and only into a pane that has the keys.
   Keys reach only what has focus, and a pane in a tab not shown is not drawn, so a view that hides the focused pane
   gives focus to the pane shown in its place: the shown tab's in the same group, else the first shown.
+- **Which tab each group shows is the window's, as its focus is.** A layout is shared by every window on it to be worked
+  in, so one host types in one tab while another types in another; a switch shown in every window took that away. The
+  owner keeps a group's `active` only as the tab a window starts it on: a window keeps the tab it shows in each group,
+  by id, over each view, until that tab is gone, and shows the tabs above a pane it gave focus, a new one too. It sends
+  no `Show`, which stays in the protocol, unused.
 - **The title bar is the window's** (as browsers draw theirs): the system's bar held only a title, a row of nothing. The
   top row is the side panel's buttons, the layouts' tabs, empty room that moves the window, and gpui-component's window
   buttons, Windows hit-testing them (`WindowControlArea`), Linux drawing client-side decorations, macOS keeping its

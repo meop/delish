@@ -227,6 +227,8 @@ struct Open {
     dragged: HashMap<NodeId, Vec<u16>>,
     /// sessions to put in tabs beside a pane once a view has it
     following: Vec<Following>,
+    /// the tab each group shows in this window, by the group's id: which tab is shown is each window's own
+    shown: HashMap<NodeId, NodeId>,
 }
 
 impl Open {
@@ -242,6 +244,59 @@ impl Open {
             focused: None,
             dragged: HashMap::new(),
             following: Vec::new(),
+            shown: HashMap::new(),
+        }
+    }
+
+    /// each group of the view on the tab this window showed; one new to it, or whose tab is gone, on the owner's
+    fn keep_shown(&mut self) {
+        fn go(n: &mut Node, was: &HashMap<NodeId, NodeId>, now: &mut HashMap<NodeId, NodeId>) {
+            let id = n.id;
+            let parts = match &mut n.kind {
+                Kind::Pane(_) => return,
+                Kind::Split { parts, .. } => parts,
+                Kind::Tabs { active, tabs } => {
+                    if let Some(i) = was
+                        .get(&id)
+                        .and_then(|t| tabs.iter().position(|c| c.id == *t))
+                    {
+                        *active = i;
+                    }
+                    if let Some(t) = tabs.get(*active) {
+                        now.insert(id, t.id);
+                    }
+                    tabs
+                }
+            };
+            for c in parts {
+                go(c, was, now);
+            }
+        }
+        let was = std::mem::take(&mut self.shown);
+        if let Some(r) = self.view.as_mut().and_then(|v| v.root.as_mut()) {
+            go(r, &was, &mut self.shown);
+        }
+    }
+
+    /// a tab of a group shown in this window
+    fn show(&mut self, tabs: NodeId, index: u32) {
+        let tab = self
+            .root()
+            .and_then(|r| r.find(tabs))
+            .and_then(|n| match &n.kind {
+                Kind::Tabs { tabs, .. } => tabs.get(index as usize).map(|t| t.id),
+                _ => None,
+            });
+        if let Some(t) = tab {
+            self.shown.insert(tabs, t);
+            self.keep_shown();
+        }
+    }
+
+    /// the tabs holding a node shown
+    fn reveal(&mut self, id: NodeId) {
+        for (tabs, index) in self.root().map(|r| side::shows(r, id)).unwrap_or_default() {
+            self.show(tabs, index);
         }
     }
 
@@ -886,7 +941,7 @@ impl Workspace {
         }
         o.view = Some(view);
         o.dragged.clear();
-        let ids: HashSet<NodeId> = leaves.iter().map(|(id, _)| *id).collect();
+        o.keep_shown();
         let sids: HashMap<NodeId, Sid> = leaves.iter().map(|(id, l)| (*id, l.sid)).collect();
         for node in o.panes.keys().copied().collect::<Vec<_>>() {
             if sids.get(&node) != Some(&o.panes[&node].read(cx).sid) {
@@ -910,6 +965,25 @@ impl Workspace {
             }
             join.push((node, leaf));
         }
+        if let Some(f) = o.focused {
+            o.reveal(f);
+        }
+        self.settle(id, join, window, cx);
+    }
+
+    /// panes in tabs not shown hidden, and the focus on one shown; `join`'s leaves joined into panes
+    fn settle(
+        &mut self,
+        id: u64,
+        join: Vec<(NodeId, Leaf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.cur().is_some_and(|o| o.id == id);
+        let Some(o) = self.by(id) else { return };
+        let ids: HashSet<NodeId> = o.root().map_or_else(HashSet::new, |r| {
+            r.leaves().into_iter().map(|(id, _)| id).collect()
+        });
         let hidden = o.root().map_or_else(HashSet::new, hidden_leaves);
         if let Some(r) = o.root() {
             match o.focused {
@@ -1330,7 +1404,7 @@ impl Workspace {
                     _ => TabPick::Last,
                 };
                 if let Some((tabs, index)) = tab(pick) {
-                    self.edit(Edit::Show { tabs, index });
+                    self.show_tab(tabs, index, window, cx);
                 }
             }
             Action::Focus(dir) => {
@@ -1347,6 +1421,14 @@ impl Workspace {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// a tab shown in this window, the others on the layout showing what they showed
+    fn show_tab(&mut self, tabs: NodeId, index: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(o) = self.cur_mut() else { return };
+        o.show(tabs, index);
+        let id = o.id;
+        self.settle(id, Vec::new(), window, cx);
     }
 
     fn focus(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {

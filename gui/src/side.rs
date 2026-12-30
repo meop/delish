@@ -621,8 +621,10 @@ impl Workspace {
 
     /// the pane shown, its tabs switched to as it needs, and focused
     pub fn show_pane(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        for (tabs, index) in self.shown_root().map(|r| shows(&r, id)).unwrap_or_default() {
-            self.edit(Edit::Show { tabs, index });
+        if let Some(o) = self.cur_mut() {
+            o.reveal(id);
+            let oid = o.id;
+            self.settle(oid, Vec::new(), window, cx);
         }
         self.focus(id, window, cx);
         cx.notify();

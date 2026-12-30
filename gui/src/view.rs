@@ -1,6 +1,6 @@
 //! What the window draws: the list, the layouts' bar, and the layout shown, its splits, tab groups and panes.
 
-use delish::layout::{Edit, Kind, Leaf, Node, NodeId, WHOLE};
+use delish::layout::{Kind, Leaf, Node, NodeId, WHOLE};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::notification::Notification;
@@ -126,12 +126,8 @@ impl Workspace {
                                 d.child(div().text_color(rgb(p.stirred)).child("•"))
                             })
                             .child(div().truncate().child(title))
-                            .on_click(cx.listener(move |w, _, _, cx| {
-                                w.edit(Edit::Show {
-                                    tabs: group,
-                                    index: i as u32,
-                                });
-                                cx.notify();
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                w.show_tab(group, i as u32, window, cx);
                             }))
                             .on_drag(carried, move |_, _, _, cx| {
                                 cx.new(|_| Carrying(label.clone()))
