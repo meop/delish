@@ -34,7 +34,9 @@ use log::log;
 use open::{Following, Made, Open, followed};
 use owner::Want;
 use place::{first_size, keep_place, onto, seen_place};
-use start::{Asked, PRESENTED, READY, Start, USAGE, asked, detach, drawn, say};
+use start::{Asked, Start, USAGE, asked, say};
+#[cfg(unix)]
+use start::{PRESENTED, READY, detach, drawn};
 use terminal::TerminalView;
 use tree::{
     Place, TabPick, Zone, dragged, filled, focus_instead, focus_toward, hidden_leaves, joined,
